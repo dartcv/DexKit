@@ -96,8 +96,10 @@ Nuke-OSS
   follows those settings.
   - Available: delegates and `provideDelegate`, `fun interface`, sealed interfaces.
   - Avoid: stdlib APIs stabilized after 1.5, such as `buildList` and `kotlin.time`.
-- **Upstream files.** The only existing files that change are the `libVersion` line, `README.md`, `README_zh.md`, the
-  doc-source sidebar config and `KtReadMeTest` (section 12). Everything else is new files.
+- **Upstream files.** The only existing files that change are these, and everything else is new files:
+  - `dexkit-android/build.gradle`: the `libVersion` line, and a guard so `-orm` versions are not signed
+  - `dexkit/build.gradle`: a test-only task that builds the ORM fixture dex
+  - `README.md`, `README_zh.md`, the doc-source sidebar config, and `KtReadMeTest` (section 12)
 - **Why KSP stays in Nuke.** The DexKit build uses Kotlin 1.9.20 and cannot compile a processor against KSP 2.3. The
   rule of one catalog per host package is also a Nuke convention. DexKit only defines `DexCatalog`, which can also be
   written by hand.
@@ -213,8 +215,13 @@ block returns candidates; the node applies the cardinality check. Inside the blo
 - **Inline alternatives.** A query written inline inside `firstOf(...)` or `searchIn = ...` has no name. It is memoized
   per session but not stored, and its failures are not reported separately.
 - **Where nodes can be declared.** Only as owner member properties. A local delegated property does not compile,
-  because `thisRef` must be a `DexOwner`. Binding an existing node again inside an owner (an alias) throws. A node whose
-  owner cannot be reached from the catalog fails with `not in catalog` when it is resolved.
+  because `thisRef` must be a `DexOwner`. Binding an existing node again inside an owner (an alias) does not compile
+  either: only unnamed definitions can be bound with `by`. A node whose owner cannot be reached from the catalog fails
+  with `not in catalog` when it is resolved.
+- **Eager arguments.** A builder argument may reference another owner directly, for example `searchIn = Other`. This
+  only breaks if two objects reference each other eagerly. Kotlin then passes a null `INSTANCE` during initialization,
+  and the failure is loud: the non-null `searchIn` parameter (whose default is a sentinel) fails Kotlin's null check,
+  and `firstOf` checks every alternative for null. Mutual references belong inside lambdas or `locate()`.
 - **Reshaping is allowed.** Because this is a one-shot rewrite, a query that only joined two methods into one value
   (for example `FEED_RESULTS`) becomes two nodes that the consumer binds separately.
 
@@ -533,7 +540,7 @@ internal class VideoBottomInfo(
 | A node is unavailable: stored failure, not located, or not analysed in a child | `DexUnavailableException(node, reason) : IllegalStateException`. Diagnostics use this type to tell it apart from a feature failure; it replaces Nuke's `DexQueryUnavailable` |
 | A descriptor exists but the class loader cannot load it | `DexLoadException(node, cause) : IllegalStateException`, treated as a feature failure; the message includes the node name and descriptor |
 | The native library fails to load, or the dex cannot be opened | `analyze()` throws; the whole analysis fails |
-| API misuse: duplicate names, an object registered twice, a node not in the catalog, an alias binding, `className` or `data` used outside a session, `dex[node]` on an unregistered node, a multi-class entity used as `Class<*>` | `IllegalStateException` or `IllegalArgumentException` immediately, naming the node or owner |
+| API misuse: duplicate names, an object registered twice, a node not in the catalog, `className` or `data` used outside a session, `dex[node]` on an unregistered node, a multi-class entity used as `Class<*>` | `IllegalStateException` or `IllegalArgumentException` immediately, naming the node or owner |
 
 Stored reasons use fixed formats:
 
@@ -555,13 +562,15 @@ DexKit fork, run with `./gradlew :dexkit:test`:
   - Registration order, and names coming from delegates.
   - Child owner names, duplicate detection, alias rejection, catalog validation.
   - `takeIf` returning null.
-- **Engine (demo.apk, real native).**
+- **Engine (real native, fixture dex).** D8 compiles Java fixture classes from the test sources into a dex, the same
+  way `AccessFlagsTest` does. The JVM test can therefore search the dex with DexKit and also load the same classes by
+  reflection.
   - Locating: named entity; matcher entity; navigation (`paramTypes[i]`, `returnType`, `declaringClass`, `superClass`,
     `invokes.single {}`, `callers`); `searchIn`, `firstOf`, `.filter`, `custom*`.
   - Failures: `NotFound`, `Ambiguous` (including the descriptor sample), `DependencyFailed` propagation, `Cycle`.
   - Memoization: a counting custom query shows that a shared owner's locator runs exactly once per session.
   - Rehydration: with the owner already stored and only a member pending, the owner is not searched again.
-  - Fixtures use existing demo classes. Classes are added to `demo/` only if no existing class fits.
+  - The fixtures live in `dexkit/src/test/java/org/luckypray/dexkit/ormfixture/`; `demo/` is not changed.
 - **Repository.**
   - With an in-memory store and `mapAnalyzer`:
     - A scope change clears the store.
@@ -571,7 +580,7 @@ DexKit fork, run with `./gradlew :dexkit:test`:
     - Read-only snapshots work.
     - Progress is monotonic and ends at the total.
     - Reasons are truncated.
-  - The same flows run once with `DexKitAnalyzer` on demo.apk.
+  - The same flows run once with `DexKitAnalyzer` on the fixture dex.
 - **Binding.** Test-only JVM classes plus `mapAnalyzer` cover:
   - loading of every node type, and `isAccessible`
   - memoization, and first-access prefetch as one batch
@@ -627,9 +636,8 @@ Plan 1, DexKit fork:
    and a short section in `README.md` and `README_zh.md`. Keep `KtReadMeTest` in step.
 3. Run `./gradlew :dexkit:cmakeBuild`, `:dexkit:jar`, `:dexkit:test` and `:dexkit-android:assembleRelease`, and build
    the docs site (`cd doc-source && yarn install && yarn docs:build`).
-4. Set `libVersion = "2.3.1-orm"` and run `./gradlew :dexkit-android:publishToMavenLocal`. `dexkit-android` calls
-   `signAllPublications()`, so the local publication must work without release signing keys: skip or disable signing
-   for it.
+4. Set `libVersion = "2.3.1-orm"`, change `signAllPublications()` to `if (!libVersion.endsWith("-orm")) signAllPublications()`
+   so the fork needs no release keys, and run `./gradlew :dexkit-android:publishToMavenLocal`.
 
 Plan 2, Nuke-OSS:
 

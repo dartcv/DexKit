@@ -21,12 +21,16 @@
  */
 package org.luckypray.dexkit.orm
 
+import org.luckypray.dexkit.DexKitBridge
 import org.luckypray.dexkit.orm.internal.ClassLocator
 import org.luckypray.dexkit.orm.internal.FieldLocator
 import org.luckypray.dexkit.orm.internal.MethodLocator
 import org.luckypray.dexkit.query.matchers.ClassMatcher
 import org.luckypray.dexkit.query.matchers.FieldMatcher
 import org.luckypray.dexkit.query.matchers.MethodMatcher
+import org.luckypray.dexkit.result.ClassData
+import org.luckypray.dexkit.result.FieldData
+import org.luckypray.dexkit.result.MethodData
 import kotlin.properties.ReadOnlyProperty
 import kotlin.reflect.KProperty
 
@@ -123,6 +127,53 @@ abstract class DexOwner internal constructor() {
     /** The class with this name, for example `com.example.Foo` or `com.example.Outer$Inner`. */
     protected fun named(className: String): ClassDefinition =
         ClassDefinition(this, ClassLocator.Named(className), many = false)
+
+    /** The first alternative that is located; the reasons of all of them when none is. */
+    protected fun firstOf(vararg alternatives: ClassQuery): ClassDefinition =
+        ClassDefinition(this, ClassLocator.FirstOf(checkAlternatives(alternatives)), many = true)
+
+    /** The first alternative that is located; the reasons of all of them when none is. */
+    protected fun firstOf(vararg alternatives: MethodQuery): MethodDefinition =
+        MethodDefinition(this, MethodLocator.FirstOf(checkAlternatives(alternatives)), emptyList())
+
+    /** The first alternative that is located; the reasons of all of them when none is. */
+    protected fun firstOf(vararg alternatives: MethodsQuery): MethodsDefinition =
+        MethodsDefinition(this, MethodLocator.FirstOf(checkAlternatives(alternatives)), emptyList())
+
+    /** The first alternative that is located; the reasons of all of them when none is. */
+    protected fun firstOf(vararg alternatives: ConstructorQuery): ConstructorDefinition =
+        ConstructorDefinition(this, MethodLocator.FirstOf(checkAlternatives(alternatives)), emptyList())
+
+    /** The first alternative that is located; the reasons of all of them when none is. */
+    protected fun firstOf(vararg alternatives: FieldQuery): FieldDefinition =
+        FieldDefinition(this, FieldLocator.FirstOf(checkAlternatives(alternatives)), emptyList())
+
+    /** Candidates from code of your own; exactly one class must result. Other queries' `data` is available inside. */
+    protected fun customClass(block: (DexKitBridge) -> List<ClassData>): ClassDefinition =
+        ClassDefinition(this, ClassLocator.Custom(block), many = false)
+
+    /** Candidates from code of your own; exactly one method must result. */
+    protected fun customMethod(block: (DexKitBridge) -> List<MethodData>): MethodDefinition =
+        MethodDefinition(this, MethodLocator.Custom(block), emptyList())
+
+    /** Candidates from code of your own; at least one method must result. */
+    protected fun customMethods(block: (DexKitBridge) -> List<MethodData>): MethodsDefinition =
+        MethodsDefinition(this, MethodLocator.Custom(block), emptyList())
+
+    /** Candidates from code of your own; exactly one field must result. */
+    protected fun customField(block: (DexKitBridge) -> List<FieldData>): FieldDefinition =
+        FieldDefinition(this, FieldLocator.Custom(block), emptyList())
+
+    // A null element is an argument read from an object that is still being initialized.
+    private fun <Q : Any> checkAlternatives(alternatives: Array<out Q>): List<Q> {
+        val elements: Array<out Any?> = alternatives
+        elements.forEachIndexed { index, element ->
+            requireNotNull(element) {
+                "firstOf alternative #${index + 1} of $label is null: an object initialization cycle; reference it inside a lambda"
+            }
+        }
+        return alternatives.toList()
+    }
 }
 
 /** A namespace for standalone nodes; its members are searched in the whole dex by default. */

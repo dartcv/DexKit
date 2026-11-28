@@ -117,8 +117,15 @@ internal class DexSession(
 
     private fun resolveNode(node: DexNode<*>): Resolution {
         memo[node]?.let { return it }
-        val known = stored(node)
-        if (known is DexOutcome.Failed) return Resolution(emptyList(), known.reason).also { memo[node] = it }
+        // A stored outcome is reused, never reported again: a failure stays failed for the scope, and a success is
+        // rehydrated from its descriptors instead of searched. Descriptors this dex no longer has mean "search again".
+        when (val known = stored(node)) {
+            is DexOutcome.Failed -> return Resolution(emptyList(), known.reason).also { memo[node] = it }
+            is DexOutcome.Located -> rehydrate(node, known.descriptors)?.let { data ->
+                return Resolution(data, null).also { memo[node] = it }
+            }
+            null -> Unit
+        }
         val start = stack.indexOfFirst { it === node }
         if (start >= 0) {
             // Thrown to the dependent, which records the cycle; nothing is memoized for a node still being resolved.
@@ -177,6 +184,16 @@ internal class DexSession(
                 matcher(locator.matcher)
             })
             is ClassLocator.Named -> listOfNotNull(bridge.getClassData(locator.className))
+            is ClassLocator.DeclaringClassOfMethod -> listOfNotNull(methods(locator.method).single().declaredClass)
+            is ClassLocator.ReturnType -> listOfNotNull(methods(locator.method).single().returnType)
+            is ClassLocator.ParamType -> listOfNotNull(methods(locator.method).single().paramTypes.getOrNull(locator.index))
+            is ClassLocator.DeclaringClassOfField -> listOf(fields(locator.field).single().declaredClass)
+            is ClassLocator.FieldType -> listOf(fields(locator.field).single().type)
+            is ClassLocator.SuperClass -> classes(locator.type).mapNotNull { it.superClass }.distinctBy { it.descriptor }
+            is ClassLocator.DeclaringClasses ->
+                methods(locator.methods).mapNotNull { it.declaredClass }.distinctBy { it.descriptor }
+            is ClassLocator.FirstOf -> firstOf(locator.alternatives) { classes(it) }
+            is ClassLocator.Custom -> locator.block(bridge)
         }
         return counted(found, "class", definition.many)
     }
@@ -192,6 +209,18 @@ internal class DexSession(
                 locator.matcher(this)
             }
         })
+        is MethodLocator.Invokes -> methods(locator.method).single().invokes.distinctBy { it.descriptor }
+        is MethodLocator.Callers -> methods(locator.method).single().callers.distinctBy { it.descriptor }
+        is MethodLocator.DeclaredMethods -> classes(locator.type).flatMap { it.methods }
+        is MethodLocator.FirstOf -> firstOf(locator.alternatives) { alternative ->
+            when (alternative) {
+                is MethodQuery -> methods(alternative)
+                is MethodsQuery -> methods(alternative)
+                is ConstructorQuery -> methods(alternative)
+                else -> throw IllegalStateException("Unexpected firstOf alternative $alternative")
+            }
+        }
+        is MethodLocator.Custom -> locator.block(bridge)
     }
 
     private fun search(owner: DexOwner?, locator: FieldLocator): List<FieldData> = when (locator) {
@@ -200,6 +229,33 @@ internal class DexSession(
             if (locator.inPackages.isNotEmpty()) searchPackages(locator.inPackages)
             matcher(locator.matcher)
         })
+        is FieldLocator.FirstOf -> firstOf(locator.alternatives) { fields(it) }
+        is FieldLocator.Custom -> locator.block(bridge)
+    }
+
+    // The first alternative that resolves wins; inline alternatives are never reported, so their failures only show
+    // up here, as the reason when every alternative fails.
+    private inline fun <Q, D> firstOf(alternatives: List<Q>, resolve: (Q) -> List<D>): List<D> {
+        val reasons = ArrayList<String>()
+        for (alternative in alternatives) {
+            try {
+                return resolve(alternative)
+            } catch (e: ResolutionFailure) {
+                reasons += e.reason
+            }
+        }
+        throw ResolutionFailure("all alternatives failed: " + reasons.mapIndexed { i, r -> "[${i + 1}] $r" }.joinToString("; "))
+    }
+
+    private fun rehydrate(node: DexNode<*>, descriptors: List<String>): List<Any>? {
+        if (descriptors.isEmpty()) return null
+        return descriptors.map { descriptor ->
+            when (node) {
+                is DexEntity -> bridge.getClassData(descriptor)
+                is FieldNode -> bridge.getFieldData(descriptor)
+                is MethodNode, is MethodsNode, is ConstructorNode -> bridge.getMethodData(descriptor)
+            } ?: return null
+        }
     }
 
     // OwnerScope means the declaring entity's classes, or the whole dex for a schema.

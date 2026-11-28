@@ -26,21 +26,23 @@ package org.luckypray.dexkit.orm
  * the owner, and its members are searched in its class by default.
  */
 abstract class DexEntity : DexOwner, ClassQuery, DexNode<Class<*>> {
-    private val className: String?
+    // Not called className: a private member of that name would hide the public ClassQuery.className extension.
+    private val knownClassName: String?
 
     /** An entity that [locate] finds; override it. */
     constructor() : super() {
-        className = null
+        knownClassName = null
     }
 
     /** An entity for the class with this name. */
     constructor(className: String) : super() {
-        this.className = className
+        knownClassName = className
     }
 
     /** How the class is found. It runs only while an analysis resolves the entity, so it may refer to any owner. */
     open fun locate(): ClassQuery =
-        className?.let { named(it) } ?: throw IllegalStateException("$label must override locate() or pass a class name")
+        knownClassName?.let { named(it) }
+            ?: throw IllegalStateException("$label must override locate() or pass a class name")
 
     final override val name: String get() = super.name
 

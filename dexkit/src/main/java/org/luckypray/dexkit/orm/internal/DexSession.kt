@@ -1,0 +1,239 @@
+/*
+ * DexKit - An high-performance runtime parsing library for dex
+ * implemented in C++
+ * Copyright (C) 2022-2023 LuckyPray
+ * https://github.com/LuckyPray/DexKit
+ *
+ * This program is free software: you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation, either
+ * version 3 of the License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see
+ * <https://www.gnu.org/licenses/>.
+ * <https://github.com/LuckyPray/DexKit/blob/master/LICENSE>.
+ */
+package org.luckypray.dexkit.orm.internal
+
+import org.luckypray.dexkit.DexKitBridge
+import org.luckypray.dexkit.orm.ClassDefinition
+import org.luckypray.dexkit.orm.ClassQuery
+import org.luckypray.dexkit.orm.ConstructorDefinition
+import org.luckypray.dexkit.orm.ConstructorNode
+import org.luckypray.dexkit.orm.ConstructorQuery
+import org.luckypray.dexkit.orm.DexEntity
+import org.luckypray.dexkit.orm.DexNode
+import org.luckypray.dexkit.orm.DexOutcome
+import org.luckypray.dexkit.orm.DexOwner
+import org.luckypray.dexkit.orm.FieldDefinition
+import org.luckypray.dexkit.orm.FieldNode
+import org.luckypray.dexkit.orm.FieldQuery
+import org.luckypray.dexkit.orm.MethodDefinition
+import org.luckypray.dexkit.orm.MethodNode
+import org.luckypray.dexkit.orm.MethodQuery
+import org.luckypray.dexkit.orm.MethodsDefinition
+import org.luckypray.dexkit.orm.MethodsNode
+import org.luckypray.dexkit.orm.MethodsQuery
+import org.luckypray.dexkit.orm.OwnerScope
+import org.luckypray.dexkit.query.FindClass
+import org.luckypray.dexkit.query.FindField
+import org.luckypray.dexkit.query.FindMethod
+import org.luckypray.dexkit.result.ClassData
+import org.luckypray.dexkit.result.FieldData
+import org.luckypray.dexkit.result.MethodData
+import java.io.Closeable
+import java.util.IdentityHashMap
+
+// A lookup that cannot produce its result; reason is what the analysis records. It is control flow, so it carries no
+// stack trace.
+internal class ResolutionFailure(val reason: String) : RuntimeException(reason, null, false, false)
+
+/**
+ * One analysis over one open bridge, on one thread. Every named node and inline definition is resolved at most once.
+ * Dependencies are found while matchers are being built: relation extensions reach the session through [current], so
+ * a query refers to another one simply by naming it.
+ */
+internal class DexSession(
+    val bridge: DexKitBridge,
+    private val stored: (DexNode<*>) -> DexOutcome?,
+    private val report: (DexNode<*>, DexOutcome) -> Unit,
+) : Closeable {
+    // data holds ClassData, MethodData or FieldData; failure is the recorded reason.
+    private class Resolution(val data: List<Any>, val failure: String?)
+
+    private val memo = IdentityHashMap<Any, Resolution>()
+    private val stack = ArrayList<DexNode<*>>()
+
+    init {
+        check(active.get() == null) { "A Dex analysis is already running on this thread" }
+        active.set(this)
+    }
+
+    override fun close() {
+        if (active.get() === this) active.remove()
+    }
+
+    fun resolve(node: DexNode<*>): DexOutcome = outcomeOf(resolveNode(node))
+
+    fun classes(query: ClassQuery): List<ClassData> = when (query) {
+        is DexEntity -> dependency(query)
+        is ClassDefinition -> inline(query) { evaluate(query) }
+        OwnerScope -> throw IllegalStateException("OwnerScope only stands for a default and is never resolved")
+    }
+
+    fun methods(query: MethodQuery): List<MethodData> = when (query) {
+        is MethodNode -> dependency(query)
+        is MethodDefinition -> inline(query) {
+            counted(search(query.owner, query.locator).filter { d -> query.filters.all { it(d) } }, "method", false)
+        }
+    }
+
+    fun methods(query: MethodsQuery): List<MethodData> = when (query) {
+        is MethodsNode -> dependency(query)
+        is MethodsDefinition -> inline(query) {
+            counted(search(query.owner, query.locator).filter { d -> query.filters.all { it(d) } }, "method", true)
+        }
+    }
+
+    fun methods(query: ConstructorQuery): List<MethodData> = when (query) {
+        is ConstructorNode -> dependency(query)
+        is ConstructorDefinition -> inline(query) {
+            counted(search(query.owner, query.locator).filter { d -> query.filters.all { it(d) } }, "constructor", false)
+        }
+    }
+
+    fun fields(query: FieldQuery): List<FieldData> = when (query) {
+        is FieldNode -> dependency(query)
+        is FieldDefinition -> inline(query) {
+            counted(search(query.owner, query.locator).filter { d -> query.filters.all { it(d) } }, "field", false)
+        }
+    }
+
+    private fun resolveNode(node: DexNode<*>): Resolution {
+        memo[node]?.let { return it }
+        val known = stored(node)
+        if (known is DexOutcome.Failed) return Resolution(emptyList(), known.reason).also { memo[node] = it }
+        val start = stack.indexOfFirst { it === node }
+        if (start >= 0) {
+            // Thrown to the dependent, which records the cycle; nothing is memoized for a node still being resolved.
+            val path = (stack.subList(start, stack.size) + node).joinToString(" -> ") { it.name }
+            throw ResolutionFailure("cycle: $path")
+        }
+        stack += node
+        val resolution = try {
+            Resolution(locate(node), null)
+        } catch (e: ResolutionFailure) {
+            Resolution(emptyList(), e.reason)
+        } catch (e: Exception) {
+            Resolution(emptyList(), e.toString())
+        } finally {
+            stack.removeAt(stack.lastIndex)
+        }
+        memo[node] = resolution
+        report(node, outcomeOf(resolution))
+        return resolution
+    }
+
+    // An entity takes the cardinality of its locate() query: findClasses may map several classes.
+    private fun locate(node: DexNode<*>): List<Any> = when (node) {
+        is DexEntity -> classes(node.locate())
+        is MethodNode -> methods(node.definition)
+        is MethodsNode -> methods(node.definition)
+        is ConstructorNode -> methods(node.definition)
+        is FieldNode -> fields(node.definition)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun <D> dependency(node: DexNode<*>): List<D> {
+        val resolution = resolveNode(node)
+        resolution.failure?.let { throw ResolutionFailure("depends on ${node.name}: $it") }
+        return resolution.data as List<D>
+    }
+
+    // An unnamed definition fails with its own reason, which its dependent records unchanged.
+    @Suppress("UNCHECKED_CAST")
+    private fun <D : Any> inline(definition: Any, compute: () -> List<D>): List<D> {
+        val resolution = memo[definition] ?: try {
+            Resolution(compute(), null)
+        } catch (e: ResolutionFailure) {
+            Resolution(emptyList(), e.reason)
+        } catch (e: Exception) {
+            Resolution(emptyList(), e.toString())
+        }.also { memo[definition] = it }
+        resolution.failure?.let { throw ResolutionFailure(it) }
+        return resolution.data as List<D>
+    }
+
+    private fun evaluate(definition: ClassDefinition): List<ClassData> {
+        val found = when (val locator = definition.locator) {
+            is ClassLocator.Search -> bridge.findClass(FindClass().apply {
+                if (locator.inPackages.isNotEmpty()) searchPackages(locator.inPackages)
+                matcher(locator.matcher)
+            })
+            is ClassLocator.Named -> listOfNotNull(bridge.getClassData(locator.className))
+        }
+        return counted(found, "class", definition.many)
+    }
+
+    // The query object is built, and the user's matcher run, before the bridge is called, so every dependency the
+    // matcher names is resolved first.
+    private fun search(owner: DexOwner?, locator: MethodLocator): List<MethodData> = when (locator) {
+        is MethodLocator.Search -> bridge.findMethod(FindMethod().apply {
+            scopeOf(locator.searchIn, owner)?.let { searchInClass(it) }
+            if (locator.inPackages.isNotEmpty()) searchPackages(locator.inPackages)
+            matcher {
+                if (locator.constructor) name = "<init>"
+                locator.matcher(this)
+            }
+        })
+    }
+
+    private fun search(owner: DexOwner?, locator: FieldLocator): List<FieldData> = when (locator) {
+        is FieldLocator.Search -> bridge.findField(FindField().apply {
+            scopeOf(locator.searchIn, owner)?.let { searchInClass(it) }
+            if (locator.inPackages.isNotEmpty()) searchPackages(locator.inPackages)
+            matcher(locator.matcher)
+        })
+    }
+
+    // OwnerScope means the declaring entity's classes, or the whole dex for a schema.
+    private fun scopeOf(searchIn: ClassQuery, owner: DexOwner?): List<ClassData>? = when {
+        searchIn !== OwnerScope -> classes(searchIn)
+        owner is DexEntity -> classes(owner)
+        else -> null
+    }
+
+    private fun <D : Any> counted(found: List<D>, kind: String, many: Boolean): List<D> {
+        if (found.isEmpty()) throw ResolutionFailure("found no $kind")
+        if (!many && found.size > 1) {
+            val sample = found.take(SAMPLE).joinToString(", ") { descriptorOf(it) }
+            val more = if (found.size > SAMPLE) ", ..." else ""
+            throw ResolutionFailure("expected one $kind, found ${found.size}: $sample$more")
+        }
+        return found
+    }
+
+    private fun outcomeOf(resolution: Resolution): DexOutcome =
+        resolution.failure?.let { DexOutcome.Failed(it) } ?: DexOutcome.Located(resolution.data.map { descriptorOf(it) })
+
+    private fun descriptorOf(data: Any): String = when (data) {
+        is ClassData -> data.descriptor
+        is MethodData -> data.descriptor
+        is FieldData -> data.descriptor
+        else -> throw IllegalStateException("Unexpected Dex data ${data.javaClass.name}")
+    }
+
+    companion object {
+        private const val SAMPLE = 8
+        private val active = ThreadLocal<DexSession?>()
+
+        fun current(): DexSession =
+            active.get() ?: throw IllegalStateException("Dex queries can only be resolved during a Dex analysis")
+    }
+}

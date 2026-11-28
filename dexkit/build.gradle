@@ -132,6 +132,28 @@ afterEvaluate {
     tasks.test.dependsOn(fixtureDex)
     tasks.test.inputs.dir(fixtureOutput)
     tasks.test.systemProperty("access.flags.dex.path", fixtureOutput.get().file("classes.dex").asFile.absolutePath)
+    // The ORM tests search a dex built the same way and load the same classes by reflection.
+    def ormFixtureOutput = layout.buildDirectory.dir("orm-fixture")
+    def ormFixtureDex = tasks.register("ormFixtureDex", JavaExec) {
+        def compiledTests = tasks.named("compileTestJava", JavaCompile)
+        dependsOn(compiledTests)
+        def classes = compiledTests.get().destinationDirectory.get().asFileTree.matching {
+            include("org/luckypray/dexkit/ormfixture/*.class")
+        }
+        def android = project(":demo").extensions.getByName("android")
+        inputs.files(classes)
+        outputs.dir(ormFixtureOutput)
+        classpath = files("${android.sdkDirectory}/build-tools/${android.buildToolsVersion}/lib/d8.jar")
+        mainClass.set("com.android.tools.r8.D8")
+        doFirst {
+            ormFixtureOutput.get().asFile.mkdirs()
+            args = ["--min-api", "21", "--lib", "${android.sdkDirectory}/platforms/${android.compileSdkVersion}/android.jar",
+                    "--output", ormFixtureOutput.get().asFile.absolutePath] + classes.files.collect { it.absolutePath }.sort()
+        }
+    }
+    tasks.test.dependsOn(ormFixtureDex)
+    tasks.test.inputs.dir(ormFixtureOutput)
+    tasks.test.systemProperty("orm.fixture.dex.path", ormFixtureOutput.get().file("classes.dex").asFile.absolutePath)
     tasks.testClasses.dependsOn(tasks.copyReleaseDemo)
     tasks.testClasses.dependsOn(tasks.copyLibrary)
 }

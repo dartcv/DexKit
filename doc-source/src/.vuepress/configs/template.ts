@@ -7,6 +7,7 @@ const navigationLinks = {
         '/guide/quick-start',
         '/guide/example',
         '/guide/cache-bridge',
+        '/guide/orm',
         '/guide/performance-optimization.md',
         '/guide/structural-zoom-table',
         '/guide/run-on-desktop',

@@ -1,6 +1,11 @@
 package org.luckypray.dexkit
 
 import org.junit.Test
+import org.luckypray.dexkit.orm.DexCatalog
+import org.luckypray.dexkit.orm.DexEntity
+import org.luckypray.dexkit.orm.DexKitAnalyzer
+import org.luckypray.dexkit.orm.DexRepository
+import org.luckypray.dexkit.orm.MemoryDexStore
 import org.luckypray.dexkit.query.enums.MatchType
 import org.luckypray.dexkit.query.enums.StringMatchType
 import java.io.File
@@ -217,5 +222,21 @@ class KtReadMeTest {
         println(classData.name)
         // Get the corresponding class instance
         // val clazz = classData.getInstance(loadPackageParam.classLoader)
+    }
+
+    object PlayActivity : DexEntity("org.luckypray.dexkit.demo.PlayActivity") {
+        val onCreate by method { name = "onCreate"; paramTypes("android.os.Bundle") }
+    }
+
+    @Test
+    fun ormReadmeExample() {
+        val apkPath = File(System.getProperty("apk.path"), "demo.apk").absolutePath
+        val catalog = DexCatalog("readme", "PlayActivity" to PlayActivity)
+        val repository = DexRepository(catalog, MemoryDexStore(), "demo:1.0", DexKitAnalyzer(loadNative = {}) {
+            DexKitBridge.create(apkPath)
+        })
+        repository.analyze()
+        val onCreate = repository.resolve(listOf(PlayActivity.onCreate)).getValue(PlayActivity.onCreate).single()
+        assert(onCreate == "Lorg/luckypray/dexkit/demo/PlayActivity;->onCreate(Landroid/os/Bundle;)V")
     }
 }

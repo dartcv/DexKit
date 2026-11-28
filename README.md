@@ -410,6 +410,31 @@ class `modifiers` uses `InnerClass` annotation flags when available. Raw `access
 remain unchanged. The two matcher conditions are combined with AND and independently
 support `MatchType.Contains` and `MatchType.Equals`.
 
+## ORM Layer
+
+This fork adds `org.luckypray.dexkit.orm`, a declarative layer over the query DSL. Entities map host classes, their
+members are delegated properties, and matchers stay plain DexKit matchers. One analysis resolves each node once,
+shares the lookups that nodes depend on, and stores every outcome, so later launches read descriptors instead of
+searching again.
+
+```kotlin
+object PlayActivity : DexEntity("org.luckypray.dexkit.demo.PlayActivity") {
+    val onCreate by method { name = "onCreate"; paramTypes("android.os.Bundle") }
+}
+
+val catalog = DexCatalog("readme", "PlayActivity" to PlayActivity)
+// loadNative defaults to System.loadLibrary("dexkit"); here the library is already loaded.
+val repository = DexRepository(catalog, MemoryDexStore(), "demo:1.0", DexKitAnalyzer(loadNative = {}) {
+    DexKitBridge.create(apkPath)
+})
+repository.analyze()
+val onCreate = repository.resolve(listOf(PlayActivity.onCreate)).getValue(PlayActivity.onCreate).single()
+// Lorg/luckypray/dexkit/demo/PlayActivity;->onCreate(Landroid/os/Bundle;)V
+```
+
+The [ORM guide](doc-source/src/en/guide/orm.md) covers navigation between entities, relations inside matchers,
+stored analyses, and binding nodes to reflection objects.
+
 ## Third-Party Open Source References
 
 - [slicer](https://cs.android.com/android/platform/superproject/+/main:tools/dexter/slicer/)

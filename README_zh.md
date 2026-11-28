@@ -402,6 +402,30 @@ accessFlags = DexAccessFlags.DECLARED_SYNCHRONIZED
 优先使用 `InnerClass` 注解中的标志。原始 `accessFlags` 不变。两种匹配条件取 AND，
 各自支持 `MatchType.Contains` 和 `MatchType.Equals`。
 
+## ORM 层
+
+本 fork 新增了 `org.luckypray.dexkit.orm`，在查询 DSL 之上提供声明式的一层：实体对应宿主类，成员写成委托属性，
+matcher 仍是 DexKit 原生的 matcher。一次分析中每个节点只解析一次，节点之间共享依赖的查找，所有结果都会存下来，
+之后的启动直接读取描述符，不再重新搜索。
+
+```kotlin
+object PlayActivity : DexEntity("org.luckypray.dexkit.demo.PlayActivity") {
+    val onCreate by method { name = "onCreate"; paramTypes("android.os.Bundle") }
+}
+
+val catalog = DexCatalog("readme", "PlayActivity" to PlayActivity)
+// loadNative 默认调用 System.loadLibrary("dexkit")；这里库已经加载过了。
+val repository = DexRepository(catalog, MemoryDexStore(), "demo:1.0", DexKitAnalyzer(loadNative = {}) {
+    DexKitBridge.create(apkPath)
+})
+repository.analyze()
+val onCreate = repository.resolve(listOf(PlayActivity.onCreate)).getValue(PlayActivity.onCreate).single()
+// Lorg/luckypray/dexkit/demo/PlayActivity;->onCreate(Landroid/os/Bundle;)V
+```
+
+[ORM 指南](doc-source/src/zh-cn/guide/orm.md)介绍实体之间的导航、matcher 里的关系、分析结果的存储，
+以及如何把节点绑定成反射对象。
+
 ## 第三方开源引用
 
 - [slicer](https://cs.android.com/android/platform/superproject/+/main:tools/dexter/slicer/)

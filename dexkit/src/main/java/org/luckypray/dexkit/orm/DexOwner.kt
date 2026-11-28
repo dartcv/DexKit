@@ -1,0 +1,136 @@
+/*
+ * DexKit - An high-performance runtime parsing library for dex
+ * implemented in C++
+ * Copyright (C) 2022-2023 LuckyPray
+ * https://github.com/LuckyPray/DexKit
+ *
+ * This program is free software: you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation, either
+ * version 3 of the License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see
+ * <https://www.gnu.org/licenses/>.
+ * <https://github.com/LuckyPray/DexKit/blob/master/LICENSE>.
+ */
+package org.luckypray.dexkit.orm
+
+import org.luckypray.dexkit.orm.internal.ClassLocator
+import org.luckypray.dexkit.orm.internal.FieldLocator
+import org.luckypray.dexkit.orm.internal.MethodLocator
+import org.luckypray.dexkit.query.matchers.ClassMatcher
+import org.luckypray.dexkit.query.matchers.FieldMatcher
+import org.luckypray.dexkit.query.matchers.MethodMatcher
+import kotlin.properties.ReadOnlyProperty
+import kotlin.reflect.KProperty
+
+/**
+ * Holds named nodes, declared with `by` in the order they appear. A top-level owner gets its name from a [DexCatalog];
+ * an owner declared with `by` inside another one is named `<parent>.<property>`.
+ */
+abstract class DexOwner internal constructor() {
+    private var boundName: String? = null
+    private var parent: DexOwner? = null
+    private var parentProperty: String? = null
+    private val declared = ArrayList<Any>()
+
+    open val name: String
+        get() {
+            parent?.let { return "${it.name}.$parentProperty" }
+            return boundName ?: throw IllegalStateException("${javaClass.simpleName} is not in a DexCatalog")
+        }
+
+    // Nodes and child owners, in declaration order.
+    internal val members: List<Any> get() = declared
+
+    // The name when there is one, for messages that must not throw themselves.
+    internal val label: String
+        get() = try {
+            name
+        } catch (e: IllegalStateException) {
+            javaClass.simpleName
+        }
+
+    internal fun memberName(property: String): String = "$name.$property"
+
+    internal fun memberLabel(property: String): String = "$label.$property"
+
+    internal fun <M : Any> register(member: M): M {
+        declared += member
+        return member
+    }
+
+    internal fun checkBindable(name: String) {
+        val parent = parent
+        check(parent == null) { "$label is declared inside ${parent?.label} and cannot be listed in a DexCatalog" }
+        val bound = boundName
+        check(bound == null || bound == name) { "$label is already named $bound and cannot also be named $name" }
+    }
+
+    internal fun bindName(name: String) {
+        checkBindable(name)
+        boundName = name
+    }
+
+    internal fun bindParent(parent: DexOwner, property: String) {
+        check(this.parent == null && boundName == null) { "$label is already declared as $label" }
+        this.parent = parent
+        parentProperty = property
+    }
+
+    /** Exactly one method; inside an entity it is searched in the entity's class unless [searchIn] says otherwise. */
+    protected fun method(
+        searchIn: ClassQuery = OwnerScope,
+        inPackages: List<String> = emptyList(),
+        matcher: MethodMatcher.() -> Unit,
+    ): MethodDefinition = MethodDefinition(this, MethodLocator.Search(searchIn, inPackages, false, matcher), emptyList())
+
+    /** One or more methods, searched like [method]. */
+    protected fun methods(
+        searchIn: ClassQuery = OwnerScope,
+        inPackages: List<String> = emptyList(),
+        matcher: MethodMatcher.() -> Unit,
+    ): MethodsDefinition = MethodsDefinition(this, MethodLocator.Search(searchIn, inPackages, false, matcher), emptyList())
+
+    /** Exactly one constructor; the name `<init>` is implied. */
+    protected fun constructor(
+        searchIn: ClassQuery = OwnerScope,
+        matcher: MethodMatcher.() -> Unit = {},
+    ): ConstructorDefinition =
+        ConstructorDefinition(this, MethodLocator.Search(searchIn, emptyList(), true, matcher), emptyList())
+
+    /** Exactly one field, searched like [method]. */
+    protected fun field(
+        searchIn: ClassQuery = OwnerScope,
+        inPackages: List<String> = emptyList(),
+        matcher: FieldMatcher.() -> Unit,
+    ): FieldDefinition = FieldDefinition(this, FieldLocator.Search(searchIn, inPackages, matcher), emptyList())
+
+    /** Exactly one class matching [matcher]. */
+    protected fun findClass(inPackages: List<String> = emptyList(), matcher: ClassMatcher.() -> Unit): ClassDefinition =
+        ClassDefinition(this, ClassLocator.Search(inPackages, matcher), many = false)
+
+    /** One or more classes matching [matcher]. */
+    protected fun findClasses(inPackages: List<String> = emptyList(), matcher: ClassMatcher.() -> Unit): ClassDefinition =
+        ClassDefinition(this, ClassLocator.Search(inPackages, matcher), many = true)
+
+    /** The class with this name, for example `com.example.Foo` or `com.example.Outer$Inner`. */
+    protected fun named(className: String): ClassDefinition =
+        ClassDefinition(this, ClassLocator.Named(className), many = false)
+}
+
+/** A namespace for standalone nodes; its members are searched in the whole dex by default. */
+abstract class DexSchema : DexOwner()
+
+/** Declares [this] owner inside [thisRef]: `val appApi by RewardAdApi(APP)` names its nodes `<parent>.appApi.<node>`. */
+operator fun <O : DexOwner> O.provideDelegate(thisRef: DexOwner, property: KProperty<*>): ReadOnlyProperty<DexOwner, O> {
+    bindParent(thisRef, property.name)
+    thisRef.register(this)
+    return ReadOnlyProperty { _, _ -> this }
+}

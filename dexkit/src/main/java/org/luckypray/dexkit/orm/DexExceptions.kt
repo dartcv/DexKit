@@ -27,3 +27,10 @@ package org.luckypray.dexkit.orm
  */
 class DexUnavailableException(val node: DexNode<*>, val reason: String) :
     IllegalStateException("Dex node ${node.name} is unavailable: $reason")
+
+/**
+ * The analysis located [descriptor], but the class loader cannot load it, for example because the loader is not the
+ * one of the analyzed dex. This is a failure of the user, not a missing node.
+ */
+class DexLoadException(val node: DexNode<*>, val descriptor: String, cause: Throwable) :
+    IllegalStateException("Dex node ${node.name} located $descriptor but it cannot be loaded", cause)

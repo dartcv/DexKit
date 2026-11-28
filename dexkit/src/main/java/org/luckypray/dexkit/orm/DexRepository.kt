@@ -109,9 +109,16 @@ class DexRepository private constructor(
         }
     }
 
+    /** A new, empty scope whose nodes load through [classLoader], typically the host's. */
+    fun scope(classLoader: ClassLoader): DexScope = DexScope(this, classLoader)
+
+    internal fun requireInCatalog(node: DexNode<*>) {
+        require(node in catalog) { "Dex node ${nameOf(node)} is not in the catalog" }
+    }
+
     // Like resolve, but reports failures instead of throwing, so a scope can prefetch all of its nodes at once.
     internal fun resolveAll(nodes: Collection<DexNode<*>>): Map<DexNode<*>, DexOutcome> = synchronized(lock) {
-        for (node in nodes) require(node in catalog) { "Dex node ${nameOf(node)} is not in the catalog" }
+        nodes.forEach { requireInCatalog(it) }
         val result = IdentityHashMap<DexNode<*>, DexOutcome>()
         val missing = ArrayList<DexNode<*>>()
         for (node in nodes) {

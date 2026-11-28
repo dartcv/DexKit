@@ -218,10 +218,14 @@ block returns candidates; the node applies the cardinality check. Inside the blo
   because `thisRef` must be a `DexOwner`. Binding an existing node again inside an owner (an alias) does not compile
   either: only unnamed definitions can be bound with `by`. A node whose owner cannot be reached from the catalog fails
   with `not in catalog` when it is resolved.
-- **Eager arguments.** A builder argument may reference another owner directly, for example `searchIn = Other`. This
-  only breaks if two objects reference each other eagerly. Kotlin then passes a null `INSTANCE` during initialization,
-  and the failure is loud: the non-null `searchIn` parameter (whose default is a sentinel) fails Kotlin's null check,
-  and `firstOf` checks every alternative for null. Mutual references belong inside lambdas or `locate()`.
+- **Eager arguments.** A builder argument may reference another owner object directly, for example
+  `searchIn = Other`. Kotlin assigns an object's `INSTANCE` before it runs the property initializers, so this works
+  even when two objects refer to each other.
+  - Reading a *property* of an object that is still being initialized, for example `searchIn = Other.types`, yields
+    null.
+  - That failure is loud: `searchIn` is non-null with a sentinel default, so it fails Kotlin's null check, and
+    `firstOf` checks every alternative for null.
+  - Property references that could form a cycle belong inside lambdas or `locate()`.
 - **Reshaping is allowed.** Because this is a one-shot rewrite, a query that only joined two methods into one value
   (for example `FEED_RESULTS`) becomes two nodes that the consumer binds separately.
 

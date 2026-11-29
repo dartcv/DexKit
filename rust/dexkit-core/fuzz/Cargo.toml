@@ -29,3 +29,10 @@ path = "fuzz_targets/zip_open.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "encoded_parse"
+path = "fuzz_targets/encoded_parse.rs"
+test = false
+doc = false
+bench = false

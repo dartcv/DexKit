@@ -18,9 +18,8 @@
 // <https://www.gnu.org/licenses/>.
 // <https://github.com/LuckyPray/DexKit/blob/master/LICENSE>.
 
-//! `class_data_item` and `annotations_directory_item`, decoded lazily.
+//! `class_data_item`, decoded lazily.
 
-use super::header::u32_at;
 use super::leb::read_uleb128;
 
 /// `encoded_field`, with `field_idx` already resolved from the stored delta.
@@ -225,78 +224,3 @@ impl Iterator for MethodIter<'_> {
         (0, Some(self.remaining as usize))
     }
 }
-
-/// An `annotations_directory_item`. The three arrays were bounds-checked when
-/// it was created.
-#[derive(Debug, Clone, Copy)]
-pub struct AnnotationsDirectory<'a> {
-    pub class_annotations_off: u32,
-    fields: &'a [u8],
-    methods: &'a [u8],
-    parameters: &'a [u8],
-}
-
-impl<'a> AnnotationsDirectory<'a> {
-    pub(crate) fn parse(data: &'a [u8], off: usize) -> Option<Self> {
-        let class_annotations_off = u32_at(data, off)?;
-        let fields_size = u32_at(data, off.checked_add(4)?)? as usize;
-        let methods_size = u32_at(data, off.checked_add(8)?)? as usize;
-        let parameters_size = u32_at(data, off.checked_add(12)?)? as usize;
-        let mut pos = off.checked_add(16)?;
-        let mut take = |count: usize| -> Option<&'a [u8]> {
-            let end = pos.checked_add(count.checked_mul(8)?)?;
-            let s = data.get(pos..end)?;
-            pos = end;
-            Some(s)
-        };
-        let fields = take(fields_size)?;
-        let methods = take(methods_size)?;
-        let parameters = take(parameters_size)?;
-        Some(AnnotationsDirectory {
-            class_annotations_off,
-            fields,
-            methods,
-            parameters,
-        })
-    }
-
-    /// `(field_idx, annotation_set_off)` pairs.
-    pub fn fields(&self) -> PairIter<'a> {
-        PairIter { data: self.fields }
-    }
-
-    /// `(method_idx, annotation_set_off)` pairs.
-    pub fn methods(&self) -> PairIter<'a> {
-        PairIter { data: self.methods }
-    }
-
-    /// `(method_idx, annotation_set_ref_list_off)` pairs.
-    pub fn parameters(&self) -> PairIter<'a> {
-        PairIter {
-            data: self.parameters,
-        }
-    }
-}
-
-/// Iterator over `(idx, off)` pairs of an annotations directory array.
-#[derive(Debug, Clone)]
-pub struct PairIter<'a> {
-    data: &'a [u8],
-}
-
-impl Iterator for PairIter<'_> {
-    type Item = (u32, u32);
-
-    fn next(&mut self) -> Option<(u32, u32)> {
-        let pair = (u32_at(self.data, 0)?, u32_at(self.data, 4)?);
-        self.data = &self.data[8..];
-        Some(pair)
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let n = self.data.len() / 8;
-        (n, Some(n))
-    }
-}
-
-impl ExactSizeIterator for PairIter<'_> {}

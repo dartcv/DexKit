@@ -49,6 +49,7 @@ fn walk(dex: &DexFile<'_>) {
         }
         if let Some(dir) = dex.annotations_directory(def.annotations_off) {
             let _ = dir.fields().count() + dir.methods().count() + dir.parameters().count();
+            let _ = dir.class_set();
         }
         let Some(data) = dex.class_data(&def) else {
             continue;

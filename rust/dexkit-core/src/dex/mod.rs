@@ -33,18 +33,25 @@
 //! code items, type lists, annotation directories) is checked when accessed
 //! and reads as empty / `None` when it is out of bounds.
 
+pub mod annotations;
 pub mod class_data;
 pub mod code;
+pub mod encoded;
 pub mod header;
 pub mod ids;
 pub mod leb;
 pub mod mutf8;
 pub mod opcodes;
 
-pub use class_data::{
-    AnnotationsDirectory, ClassData, EncodedField, EncodedMethod, FieldIter, MethodIter, PairIter,
+pub use annotations::{
+    AnnotationSet, AnnotationSetIter, AnnotationSetRefList, AnnotationsDirectory, ParameterSets,
+    RefListIter, SetPairs,
 };
+pub use class_data::{ClassData, EncodedField, EncodedMethod, FieldIter, MethodIter};
 pub use code::{insn_width, CodeItem, InsnIter, Units, UnitsIter};
+pub use encoded::{
+    AnnotationElement, ArrayIter, ElementIter, EncodedAnnotation, EncodedArray, EncodedValue,
+};
 pub use header::Header;
 pub use ids::{ClassDef, ClassDefIter, ClassDefs, FieldId, MethodId, ProtoId, NO_INDEX};
 pub use mutf8::{mutf8_cmp, mutf8_to_string};
@@ -422,5 +429,12 @@ impl<'a> DexFile<'a> {
             return None;
         }
         AnnotationsDirectory::parse(self.data, off as usize)
+    }
+
+    /// The `annotation_set_item` at `off` with every annotation validated;
+    /// `off == 0` is the empty set. `Err` for a misaligned offset or a
+    /// malformed set or annotation.
+    pub fn annotation_set(&self, off: u32) -> Result<AnnotationSet<'a>> {
+        AnnotationSet::parse(self.data, off)
     }
 }

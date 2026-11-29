@@ -272,10 +272,16 @@ fn class_data_and_annotations_are_consistent() {
         with_ifaces += usize::from(!ifaces.is_empty());
         if let Some(dir) = dex.annotations_directory(def.annotations_off) {
             with_ann += 1;
-            for (field_idx, _) in dir.fields() {
+            for pair in dir.fields() {
+                let (field_idx, _) = pair.expect("field annotation set");
                 assert!((field_idx as usize) < dex.field_count());
             }
-            for (method_idx, _) in dir.methods().chain(dir.parameters()) {
+            for pair in dir.methods() {
+                let (method_idx, _) = pair.expect("method annotation set");
+                assert!((method_idx as usize) < dex.method_count());
+            }
+            for pair in dir.parameters() {
+                let (method_idx, _) = pair.expect("parameter annotation list");
                 assert!((method_idx as usize) < dex.method_count());
             }
         }

@@ -28,6 +28,7 @@ pub mod flags;
 mod gate;
 pub mod getters;
 pub mod index;
+pub mod matcher;
 pub mod mmap;
 pub mod results;
 pub mod schema;

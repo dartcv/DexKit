@@ -219,6 +219,17 @@ impl<'a> AnnotationEncodeArrayMatcher<'a> {
     }
 }
 
+impl<'a> AnnotationEncodeArrayMatcher<'a> {
+    /// Like [`AnnotationEncodeArrayMatcher::checked_values`], but `Ok(None)` when the field is
+    /// absent (neither vector present), which the matchers tell apart from an empty list.
+    pub fn checked_values_opt(&self) -> Result<Option<Vec<MatcherValue<'a>>>, InvalidUnionVector> {
+        if self.values_type().is_none() && self.values().is_none() {
+            return Ok(None);
+        }
+        self.checked_values().map(Some)
+    }
+}
+
 impl<'a> MethodMatcher<'a> {
     /// Reads `using_numbers` with full verification. See the module docs; this is the only
     /// safe way to read this field.

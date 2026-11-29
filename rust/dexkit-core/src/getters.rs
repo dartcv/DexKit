@@ -132,7 +132,7 @@ fn lazy_directory(
 }
 
 /// `GetClassAnnotationBeans`: the class annotation set.
-fn class_annotation_set(item: &DexItem, type_idx: u32) -> Option<AnnotationSet<'_>> {
+pub(crate) fn class_annotation_set(item: &DexItem, type_idx: u32) -> Option<AnnotationSet<'_>> {
     if let Some(table) = item.class_annotations() {
         let off = *table.get(type_idx as usize)?;
         return item.dex().annotation_set(off).ok();
@@ -142,7 +142,7 @@ fn class_annotation_set(item: &DexItem, type_idx: u32) -> Option<AnnotationSet<'
 }
 
 /// `GetMethodAnnotationBeans`.
-fn method_annotation_set(item: &DexItem, method_idx: u32) -> Option<AnnotationSet<'_>> {
+pub(crate) fn method_annotation_set(item: &DexItem, method_idx: u32) -> Option<AnnotationSet<'_>> {
     if let Some(table) = item.method_annotations() {
         let off = *table.get(method_idx as usize)?;
         return item.dex().annotation_set(off).ok();
@@ -154,7 +154,7 @@ fn method_annotation_set(item: &DexItem, method_idx: u32) -> Option<AnnotationSe
 }
 
 /// `GetFieldAnnotationBeans`.
-fn field_annotation_set(item: &DexItem, field_idx: u32) -> Option<AnnotationSet<'_>> {
+pub(crate) fn field_annotation_set(item: &DexItem, field_idx: u32) -> Option<AnnotationSet<'_>> {
     if let Some(table) = item.field_annotations() {
         let off = *table.get(field_idx as usize)?;
         return item.dex().annotation_set(off).ok();

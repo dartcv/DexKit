@@ -1,0 +1,408 @@
+// DexKit - An high-performance runtime parsing library for dex
+// implemented in Rust.
+// Copyright (C) 2022-2023 LuckyPray
+// https://github.com/LuckyPray/DexKit
+//
+// This program is free software: you can redistribute it and/or
+// modify it under the terms of the GNU Lesser General Public
+// License as published by the Free Software Foundation, either
+// version 3 of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see
+// <https://www.gnu.org/licenses/>.
+// <https://github.com/LuckyPray/DexKit/blob/master/LICENSE>.
+
+//! The query matchers: a port of `Core/dexkit/dex_item_matcher.cpp`.
+//!
+//! Every `DexItem::Is*Matched` of the C++ core is a free function here taking a [`MatchCtx`]
+//! (the `this` dex, the engine and the per-worker cache) in place of `this`. The functions
+//! keep the C++ names in snake_case and the C++ order within each file, so the two can be read
+//! side by side.
+//!
+//! ## Errors
+//!
+//! A matcher returns [`MatchResult`] = `Result<bool, MatchError>`. `Ok` is the C++ outcome;
+//! `Err` is a malformed query that C++ would read without checks or recurse into without bound:
+//!
+//! - a union read through the `schema::union_vec` checked accessors that does not verify or
+//!   carries an unknown tag ([`MatchError::UnionVector`], [`MatchError::UnknownTag`], ruling
+//!   R33);
+//! - matchers nested deeper than [`MAX_MATCHER_DEPTH`] ([`MatchError::TooDeep`], ruling R11).
+//!   Each recursive matcher (annotation, encode array, class, field, method) takes one level.
+//!   `analyze` walks the same tree with one level per matcher table and the same bound, so a
+//!   query it accepted never reaches this error; the bound here is the backstop for callers
+//!   that match without analysing first.
+//!
+//! The find entry points map every `MatchError` to `IllegalArgumentException` (a malformed
+//! query), like a FlatBuffers verification failure.
+
+pub mod access;
+pub mod annotation;
+pub mod class;
+pub mod encode_value;
+pub mod field;
+pub mod method;
+pub mod number;
+
+#[cfg(test)]
+mod tests;
+
+use flatbuffers::{Follow, ForwardsUOffset, Vector};
+use thiserror::Error;
+
+pub use crate::analyze::MAX_MATCHER_DEPTH;
+use crate::schema::{IntRange, InvalidUnionVector, UnknownUnionTag};
+use crate::{DexItem, DexKit};
+
+/// Per-worker matcher scratch space (`matcher_thread_cache_registry.h`). Empty for now; the
+/// member matchers fill it.
+#[derive(Debug, Default)]
+pub struct WorkerCache {}
+
+/// What a matcher runs against: the dex it is evaluated in (`this` of `DexItem::Is*Matched`),
+/// the engine for cross-dex lookups and the worker's cache.
+#[derive(Clone, Copy)]
+pub struct MatchCtx<'q> {
+    pub kit: &'q DexKit,
+    pub item: &'q DexItem,
+    pub cache: &'q WorkerCache,
+    /// Nesting level of the matcher being evaluated.
+    depth: u32,
+}
+
+impl<'q> MatchCtx<'q> {
+    pub fn new(kit: &'q DexKit, item: &'q DexItem, cache: &'q WorkerCache) -> Self {
+        MatchCtx {
+            kit,
+            item,
+            cache,
+            depth: 0,
+        }
+    }
+
+    /// Nesting level of the matcher being evaluated (0 at the root).
+    pub fn depth(&self) -> u32 {
+        self.depth
+    }
+
+    /// The context of a nested matcher: one level deeper, an error past [`MAX_MATCHER_DEPTH`].
+    pub(crate) fn nested(&self) -> Result<Self, MatchError> {
+        if self.depth >= MAX_MATCHER_DEPTH {
+            return Err(MatchError::TooDeep);
+        }
+        Ok(MatchCtx {
+            depth: self.depth + 1,
+            ..*self
+        })
+    }
+
+    /// The same context on another dex (`dexkit->GetDexItem(id)->Is*Matched(...)`).
+    pub(crate) fn on<'a>(&self, item: &'a DexItem) -> MatchCtx<'a>
+    where
+        'q: 'a,
+    {
+        MatchCtx {
+            kit: self.kit,
+            item,
+            cache: self.cache,
+            depth: self.depth,
+        }
+    }
+}
+
+/// A query the matchers cannot evaluate. See the module docs.
+#[derive(Debug, Error)]
+pub enum MatchError {
+    /// The matchers nest deeper than [`MAX_MATCHER_DEPTH`].
+    #[error("matchers nest deeper than {MAX_MATCHER_DEPTH}")]
+    TooDeep,
+    /// A union vector does not verify.
+    #[error(transparent)]
+    UnionVector(#[from] InvalidUnionVector),
+    /// A single union field has a tag that names no variant (ruling R33).
+    #[error(transparent)]
+    UnknownTag(#[from] UnknownUnionTag),
+    /// A sub-matcher whose port has not landed yet (Task 15). Never returned once the member
+    /// matchers are complete.
+    #[error("matcher {0} is not supported yet")]
+    Unported(&'static str),
+}
+
+/// The outcome of a matcher.
+pub type MatchResult = Result<bool, MatchError>;
+
+pub(crate) type Vec_<'a, T> = Vector<'a, ForwardsUOffset<T>>;
+
+/// `size < range->min() || size > range->max()` negated, with the C++ conversions: the
+/// `int32` bounds are compared against a `size_t`, so a negative bound converts to a huge
+/// unsigned value (a negative `min` rejects every size, a negative `max` accepts every size
+/// that passes `min`). No range accepts every size.
+pub(crate) fn in_count_range(size: usize, range: Option<IntRange<'_>>) -> bool {
+    let Some(range) = range else {
+        return true;
+    };
+    let size = size as u64;
+    // `int` -> `size_t`: sign extension, then reinterpretation.
+    let min = i64::from(range.min()) as u64;
+    let max = i64::from(range.max()) as u64;
+    !(size < min || size > max)
+}
+
+/// `Hungarian<T, U>::solve()`: `matchers` if every matcher can be given a distinct target it
+/// accepts, else 0. `judge(target, matcher)` is called at most once per pair (the C++ `map`
+/// memo) and in the C++ visiting order.
+///
+/// The C++ augmenting search recurses once per matcher on the path; this one keeps the path
+/// on an explicit stack, so a query with many matchers cannot overflow the stack.
+pub(crate) fn hungarian(
+    targets: usize,
+    matchers: usize,
+    mut judge: impl FnMut(usize, usize) -> MatchResult,
+) -> Result<usize, MatchError> {
+    if matchers > targets || matchers == 0 || targets == 0 {
+        return Ok(0);
+    }
+    let mut memo = Memo::new(matchers, targets);
+    // `p[j]`: the matcher holding target `j`.
+    let mut owner: Vec<Option<usize>> = vec![None; targets];
+    let mut visited = vec![false; targets];
+    // The augmenting path: frame `k` is matcher `stack[k].0` scanning targets from
+    // `stack[k].1`, and `path[k]` is the target it descended through.
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut path: Vec<usize> = Vec::new();
+    for root in 0..matchers {
+        visited.fill(false);
+        stack.clear();
+        path.clear();
+        stack.push((root, 0));
+        let augmented = loop {
+            let Some(&mut (i, ref mut next)) = stack.last_mut() else {
+                break false;
+            };
+            let mut found = None;
+            while *next < targets {
+                let j = *next;
+                *next += 1;
+                if visited[j] {
+                    continue;
+                }
+                let accepts = match memo.get(i, j) {
+                    Some(accepts) => accepts,
+                    None => {
+                        let accepts = judge(j, i)?;
+                        memo.set(i, j, accepts);
+                        accepts
+                    }
+                };
+                if accepts {
+                    visited[j] = true;
+                    found = Some(j);
+                    break;
+                }
+            }
+            match found {
+                // `dfs(i)` fails: back to the parent's loop.
+                None => {
+                    stack.pop();
+                    path.pop();
+                }
+                Some(j) => {
+                    path.push(j);
+                    match owner[j] {
+                        Some(holder) => stack.push((holder, 0)),
+                        None => {
+                            // `p[j] = i` for every frame, from the innermost out.
+                            for (&(i, _), &j) in stack.iter().zip(&path) {
+                                owner[j] = Some(i);
+                            }
+                            break true;
+                        }
+                    }
+                }
+            }
+        };
+        if !augmented {
+            return Ok(0);
+        }
+    }
+    Ok(matchers)
+}
+
+/// The judged pairs of [`hungarian`]: a dense matrix (the C++ `map`) unless it would be large,
+/// then a hash map of the pairs actually judged.
+enum Memo {
+    /// 0 = not judged yet, 1 = accepts, -1 = rejects.
+    Dense {
+        cells: Vec<i8>,
+        targets: usize,
+    },
+    Sparse(hashbrown::HashMap<(usize, usize), bool>),
+}
+
+impl Memo {
+    const DENSE_LIMIT: usize = 1 << 22;
+
+    fn new(matchers: usize, targets: usize) -> Self {
+        match matchers.checked_mul(targets) {
+            Some(cells) if cells <= Self::DENSE_LIMIT => Memo::Dense {
+                cells: vec![0; cells],
+                targets,
+            },
+            _ => Memo::Sparse(hashbrown::HashMap::new()),
+        }
+    }
+
+    fn get(&self, i: usize, j: usize) -> Option<bool> {
+        match self {
+            Memo::Dense { cells, targets } => match cells[i * targets + j] {
+                0 => None,
+                c => Some(c > 0),
+            },
+            Memo::Sparse(map) => map.get(&(i, j)).copied(),
+        }
+    }
+
+    fn set(&mut self, i: usize, j: usize, accepts: bool) {
+        match self {
+            Memo::Dense { cells, targets } => {
+                cells[i * *targets + j] = if accepts { 1 } else { -1 }
+            }
+            Memo::Sparse(map) => {
+                map.insert((i, j), accepts);
+            }
+        }
+    }
+}
+
+/// `HasNonEmptyVector`.
+pub(crate) fn has_non_empty<'a, T: Follow<'a> + 'a>(v: Option<Vec_<'a, T>>) -> bool {
+    v.is_some_and(|v| !v.is_empty())
+}
+
+/// `MatchAllOf`.
+pub(crate) fn match_all_of<'a, T: Follow<'a> + 'a>(
+    matchers: Option<Vec_<'a, T>>,
+    mut f: impl FnMut(T::Inner) -> MatchResult,
+) -> MatchResult {
+    for m in matchers.into_iter().flatten() {
+        if !f(m)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// `MatchAnyOf`: true for an absent or empty list.
+pub(crate) fn match_any_of<'a, T: Follow<'a> + 'a>(
+    matchers: Option<Vec_<'a, T>>,
+    mut f: impl FnMut(T::Inner) -> MatchResult,
+) -> MatchResult {
+    let Some(matchers) = matchers.filter(|v| !v.is_empty()) else {
+        return Ok(true);
+    };
+    for m in matchers {
+        if f(m)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// `MatchNoneOf`.
+pub(crate) fn match_none_of<'a, T: Follow<'a> + 'a>(
+    matchers: Option<Vec_<'a, T>>,
+    mut f: impl FnMut(T::Inner) -> MatchResult,
+) -> MatchResult {
+    for m in matchers.into_iter().flatten() {
+        if f(m)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod hungarian_tests {
+    use super::*;
+
+    fn solve(targets: usize, accepts: &[&[usize]]) -> usize {
+        hungarian(targets, accepts.len(), |j, i| Ok(accepts[i].contains(&j))).unwrap()
+    }
+
+    #[test]
+    fn needs_a_distinct_target_per_matcher() {
+        assert_eq!(solve(2, &[&[0, 1], &[0]]), 2);
+        assert_eq!(solve(2, &[&[0], &[0]]), 0);
+        assert_eq!(solve(3, &[&[0], &[0, 1], &[1, 2]]), 3);
+        assert_eq!(solve(1, &[&[0], &[0]]), 0);
+        assert_eq!(solve(0, &[]), 0);
+        assert_eq!(solve(3, &[]), 0);
+    }
+
+    #[test]
+    fn long_augmenting_path_does_not_recurse() {
+        // Matcher i accepts targets i and i + 1; matcher 0 is added last and only accepts 0,
+        // so it pushes everyone one to the right along a path as long as the input. A
+        // recursive search would need thousands of frames; the stack here is 64 KiB.
+        let n = 3000;
+        let count = std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                let order: Vec<usize> = (1..n).chain([0]).collect();
+                hungarian(n, n, |j, i| {
+                    let m = order[i];
+                    Ok(if m == 0 { j == 0 } else { j == m - 1 || j == m })
+                })
+                .unwrap()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(count, n);
+    }
+
+    #[test]
+    fn sparse_memo_remembers_pairs() {
+        let mut memo = Memo::new(1 << 20, 1 << 20);
+        assert!(matches!(memo, Memo::Sparse(_)));
+        assert_eq!(memo.get(3, 5), None);
+        memo.set(3, 5, true);
+        memo.set(5, 3, false);
+        assert_eq!(memo.get(3, 5), Some(true));
+        assert_eq!(memo.get(5, 3), Some(false));
+        let mut dense = Memo::new(4, 4);
+        dense.set(3, 2, false);
+        assert_eq!(dense.get(3, 2), Some(false));
+        assert_eq!(dense.get(2, 3), None);
+    }
+
+    #[test]
+    fn judge_errors_propagate() {
+        let r = hungarian(2, 1, |_, _| Err(MatchError::TooDeep));
+        assert!(matches!(r, Err(MatchError::TooDeep)));
+    }
+
+    #[test]
+    fn count_range_uses_unsigned_conversions() {
+        let mut b = flatbuffers::FlatBufferBuilder::new();
+        let mut range = |min, max| {
+            b.reset();
+            let r = IntRange::create(&mut b, &crate::schema::IntRangeArgs { min, max });
+            b.finish(r, None);
+            let buf = b.finished_data().to_vec();
+            move |size| in_count_range(size, Some(flatbuffers::root::<IntRange>(&buf).unwrap()))
+        };
+        assert!(range(1, 3)(2));
+        assert!(!range(1, 3)(0));
+        assert!(!range(1, 3)(4));
+        assert!(!range(-1, 3)(2));
+        assert!(range(0, -1)(usize::MAX >> 1));
+        assert!(in_count_range(7, None));
+    }
+}

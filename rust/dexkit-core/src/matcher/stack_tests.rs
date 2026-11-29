@@ -417,9 +417,9 @@ fn verified(query: &[u8], class: bool) -> Root<'_> {
     .0
 }
 
-fn run(kit: &DexKit, item: &DexItem, idx: u32, root: Root<'_>) -> MatchResult {
+fn run(kit: &DexKit, item: &DexItem, idx: u32, query: &[u8], root: Root<'_>) -> MatchResult {
     let cache = WorkerCache::default();
-    let ctx = MatchCtx::new(kit, item, &cache);
+    let ctx = MatchCtx::new(kit, item, cache.bind(next_query_id(), query));
     match root {
         Root::Class(m) => class_matches(&ctx, idx, Some(m)),
         Root::Method(m) => method_matches(&ctx, idx, Some(m)),
@@ -432,7 +432,7 @@ fn deepest_matchers_fit_the_smallest_worker_stack() {
         let query = chain(MAX_MATCHER_DEPTH);
         let root = verified(&query, class);
         // Measured on a roomy stack first, so a regression reports numbers, not a crash.
-        let (r, used) = on_stack(64 << 20, || run(kit, &item, idx, root));
+        let (r, used) = on_stack(64 << 20, || run(kit, &item, idx, &query, root));
         assert!(r.unwrap(), "{name}: the full-depth chain matches");
         eprintln!(
             "{name}: {used} bytes for {MAX_MATCHER_DEPTH} levels ({} per level)",
@@ -445,12 +445,14 @@ fn deepest_matchers_fit_the_smallest_worker_stack() {
             used + CALLER_RESERVE <= WORKER_STACK,
             "{name}: {used} bytes of stack at full depth"
         );
-        let (r, _) = on_stack(WORKER_STACK - CALLER_RESERVE, || run(kit, &item, idx, root));
+        let (r, _) = on_stack(WORKER_STACK - CALLER_RESERVE, || {
+            run(kit, &item, idx, &query, root)
+        });
         assert!(r.unwrap(), "{name}");
         // One level more is a malformed query.
-        let deeper = chain(MAX_MATCHER_DEPTH + 1);
-        let deeper = verified(&deeper, class);
-        let (r, _) = on_stack(WORKER_STACK, || run(kit, &item, idx, deeper));
+        let deeper_query = chain(MAX_MATCHER_DEPTH + 1);
+        let deeper = verified(&deeper_query, class);
+        let (r, _) = on_stack(WORKER_STACK, || run(kit, &item, idx, &deeper_query, deeper));
         assert!(matches!(r, Err(MatchError::TooDeep)), "{name}: {r:?}");
     }
 }

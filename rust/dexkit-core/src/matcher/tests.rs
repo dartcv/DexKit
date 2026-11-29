@@ -61,8 +61,8 @@ fn with_class<R>(desc: &str, f: impl FnOnce(&MatchCtx<'_>, Option<AnnotationSet<
     let kit = demo();
     let (dex, type_idx) = kit.class_decl(desc.as_bytes()).expect("class is defined");
     let item = kit.dex_item(dex).unwrap();
-    let cache = WorkerCache::default();
-    let ctx = MatchCtx::new(kit, &item, &cache);
+    // The queries are built inside `f`, after the context: no cache.
+    let ctx = MatchCtx::new(kit, &item, BoundCache::disabled());
     let set = crate::getters::class_annotation_set(&item, type_idx);
     f(&ctx, set)
 }

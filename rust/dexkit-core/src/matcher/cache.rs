@@ -28,18 +28,44 @@
 //! (`Rebind(query_id)`) or exits (`ReleaseCurrentThreadLocalCaches`).
 //!
 //! [`WorkerCache`] is the same arena: a `RefCell` map keyed by `(scope, table address)`,
-//! holding owned values only (nothing borrows the query buffer). It is purely an optimization:
-//! a cached value is a function of the bytes at its key, so a matcher returns the same result
-//! on a cold, warm or shared cache. That holds as long as the key still names the same bytes,
-//! which is the one rule a user of the cache must keep: **a cache is used with one set of live
-//! query buffers at a time**; before matching against a buffer that may reuse the address of
-//! a dropped one, [`WorkerCache::detach`] it or [`WorkerCache::rebind`] it to a new query id
-//! (what the find entry points do through [`with_worker_cache`]).
+//! holding owned values only. It is purely an optimization: a cached value is a function of
+//! the bytes at its key, so a matcher returns the same result on a cold or a warm cache.
+//!
+//! # Binding (the reset contract, enforced)
+//!
+//! A key is an address, so an entry is only valid while the buffer it came from is alive and
+//! unchanged. The types make that hold:
+//!
+//! - matchers only see a cache through a [`BoundCache`], and [`MatchCtx::new`](super::MatchCtx::new)
+//!   only takes one;
+//! - [`WorkerCache::bind`]`(query_id, buf)` borrows the query buffer for as long as the
+//!   binding (and every context built on it) lives, so the buffer cannot be dropped or
+//!   mutated meanwhile;
+//! - binding to another query id, or to another buffer (address or length), drops every entry
+//!   and starts a new generation; a binding of an older generation (still alive after the
+//!   cache was rebound) no longer reads or writes entries, and neither does a lookup whose key
+//!   lies outside the bound buffer. Such lookups just build the value.
+//!
+//! [`BoundCache::disabled`] never caches, for callers without a query buffer at hand.
+//!
+//! # Call protocol (find and batch entry points, Tasks 16 / 20)
+//!
+//! 1. Take one id per find or batch call: `let id = next_query_id();`.
+//! 2. Inside each job (on whatever thread runs it), get the thread's cache bound to that id
+//!    and the call's query buffer: `with_worker_cache(id, query_bytes, |cache| { let ctx =
+//!    MatchCtx::new(kit, item, cache); ... })`.
+//! 3. On the caller thread, hold a [`WorkerCacheGuard`] (`let _g = WorkerCacheGuard::new();`)
+//!    for the call, so the caller's entries are dropped when it returns or unwinds. Helper
+//!    threads of `ScopedExecutor` exit with the call, which drops theirs.
+//!
+//! # R36: no `TypeNameDescriptor` sharing
 //!
 //! The C++ cache of the `TypeNameDescriptor` scope is keyed by the class name *string*, not
-//! by its `StringMatcher`, so two matchers sharing one (deduplicated) string under different
-//! match types share the first one's descriptor there. The Kotlin builder never shares
-//! strings; here the key is the matcher, which gives every matcher its own descriptor.
+//! by its `StringMatcher`, so two matchers sharing one deduplicated string under different
+//! match types share the first one's descriptor there. That key is incomplete; ruling R36
+//! keeps the Rust key (the matcher), which gives every matcher its own descriptor. Kotlin
+//! never builds shared strings (`createSharedString` has no use in `dexkit/src/main/java`),
+//! so no Kotlin query can tell the two apart. Intentional divergence.
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
@@ -71,17 +97,28 @@ pub(crate) fn table_key(t: &Table<'_>) -> usize {
     t.buf().as_ptr() as usize + t.loc()
 }
 
+/// What a cache is bound to: the query id and the address range of its buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Binding {
+    query_id: u64,
+    begin: usize,
+    end: usize,
+}
+
 /// Per-worker matcher scratch space; see the module docs. Not `Sync`: each worker owns one.
 #[derive(Default)]
 pub struct WorkerCache {
-    query_id: Cell<u64>,
+    binding: Cell<Binding>,
+    /// Bumped on every reset; a [`BoundCache`] of another generation bypasses the entries.
+    generation: Cell<u64>,
     entries: RefCell<hashbrown::HashMap<(CacheScope, usize), Rc<dyn Any>>>,
 }
 
 impl std::fmt::Debug for WorkerCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WorkerCache")
-            .field("query_id", &self.query_id.get())
+            .field("binding", &self.binding.get())
+            .field("generation", &self.generation.get())
             .field("entries", &self.len())
             .finish()
     }
@@ -92,17 +129,31 @@ impl WorkerCache {
         Self::default()
     }
 
-    /// `Rebind(query_id)`: drops every entry if the cache was last used by another query.
-    pub fn rebind(&self, query_id: u64) {
-        if self.query_id.get() != query_id {
+    /// Binds the cache to query `query_id` and its buffer `buf` (`Rebind(query_id)`): every
+    /// entry is dropped unless the cache was last bound to the same id and the same buffer.
+    pub fn bind<'b>(&'b self, query_id: u64, buf: &'b [u8]) -> BoundCache<'b> {
+        let binding = Binding {
+            query_id,
+            begin: buf.as_ptr() as usize,
+            end: buf.as_ptr() as usize + buf.len(),
+        };
+        if self.binding.get() != binding {
             self.detach();
-            self.query_id.set(query_id);
+            self.binding.set(binding);
+        }
+        BoundCache {
+            cache: Some(self),
+            generation: self.generation.get(),
+            begin: binding.begin,
+            end: binding.end,
         }
     }
 
-    /// Drops every entry (the query this worker ran is over).
+    /// Drops every entry (the query this worker ran is over) and invalidates every binding.
     pub fn detach(&self) {
         self.entries.borrow_mut().clear();
+        self.binding.set(Binding::default());
+        self.generation.set(self.generation.get() + 1);
     }
 
     /// Number of cached values.
@@ -113,6 +164,46 @@ impl WorkerCache {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+/// A [`WorkerCache`] bound to one query buffer (see the module docs); what the matchers use.
+#[derive(Clone, Copy)]
+pub struct BoundCache<'b> {
+    cache: Option<&'b WorkerCache>,
+    generation: u64,
+    begin: usize,
+    end: usize,
+}
+
+impl std::fmt::Debug for BoundCache<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoundCache")
+            .field("enabled", &self.cache.is_some())
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+impl BoundCache<'static> {
+    /// A binding that caches nothing: every lookup builds its value.
+    pub fn disabled() -> Self {
+        BoundCache {
+            cache: None,
+            generation: 0,
+            begin: 0,
+            end: 0,
+        }
+    }
+}
+
+impl BoundCache<'_> {
+    /// The cache, if this binding is still the cache's current one and `key` lies in the
+    /// bound buffer.
+    fn usable(&self, key: usize) -> Option<&WorkerCache> {
+        let cache = self.cache?;
+        (cache.generation.get() == self.generation && (self.begin..self.end).contains(&key))
+            .then_some(cache)
+    }
 
     /// The value cached under `(scope, key)`, built by `build` on a miss. An error of `build`
     /// is returned and nothing is cached.
@@ -122,15 +213,21 @@ impl WorkerCache {
         key: usize,
         build: impl FnOnce() -> Result<T, E>,
     ) -> Result<Rc<T>, E> {
-        let hit = self.entries.borrow().get(&(scope, key)).cloned();
+        let Some(cache) = self.usable(key) else {
+            return build().map(Rc::new);
+        };
+        let hit = cache.entries.borrow().get(&(scope, key)).cloned();
         if let Some(value) = hit.and_then(|v| v.downcast::<T>().ok()) {
             return Ok(value);
         }
         // Built without holding the borrow: `build` may use the cache itself.
         let value = Rc::new(build()?);
-        self.entries
-            .borrow_mut()
-            .insert((scope, key), value.clone() as Rc<dyn Any>);
+        if cache.generation.get() == self.generation {
+            cache
+                .entries
+                .borrow_mut()
+                .insert((scope, key), value.clone() as Rc<dyn Any>);
+        }
         Ok(value)
     }
 
@@ -159,18 +256,32 @@ pub fn next_query_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Runs `f` with the current thread's cache rebound to `query_id` (`GetMatcherCache` ->
-/// `GetMatcherThreadLocalQueryCache().Rebind(query_id)`).
-pub fn with_worker_cache<R>(query_id: u64, f: impl FnOnce(&WorkerCache) -> R) -> R {
-    WORKER_CACHE.with(|cache| {
-        cache.rebind(query_id);
-        f(cache)
-    })
+/// Runs `f` with the current thread's cache bound to `query_id` and its buffer `buf`
+/// (`GetMatcherCache` -> `GetMatcherThreadLocalQueryCache().Rebind(query_id)`).
+pub fn with_worker_cache<R>(query_id: u64, buf: &[u8], f: impl FnOnce(BoundCache<'_>) -> R) -> R {
+    WORKER_CACHE.with(|cache| f(cache.bind(query_id, buf)))
 }
 
 /// Drops the current thread's entries (the query it worked for detached).
 pub fn detach_worker_cache() {
     WORKER_CACHE.with(WorkerCache::detach);
+}
+
+/// Calls [`detach_worker_cache`] on drop: held by a find or batch call on its caller thread.
+#[derive(Debug)]
+pub struct WorkerCacheGuard(std::marker::PhantomData<*const ()>);
+
+impl WorkerCacheGuard {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        WorkerCacheGuard(std::marker::PhantomData)
+    }
+}
+
+impl Drop for WorkerCacheGuard {
+    fn drop(&mut self) {
+        detach_worker_cache();
+    }
 }
 
 #[cfg(test)]
@@ -180,48 +291,86 @@ mod tests {
     #[test]
     fn entries_live_until_rebound_or_detached() {
         let cache = WorkerCache::new();
-        cache.rebind(7);
-        let built = std::cell::Cell::new(0);
-        let get = |key| {
-            cache.get_or_insert(CacheScope::OpCodes, key, || {
+        let buf = vec![0u8; 64];
+        let key = buf.as_ptr() as usize + 3;
+        let built = Cell::new(0);
+        let get = |bound: BoundCache<'_>| {
+            *bound.get_or_insert(CacheScope::OpCodes, key, || {
                 built.set(built.get() + 1);
-                key * 2
+                7u32
             })
         };
-        assert_eq!(*get(3), 6);
-        assert_eq!(*get(3), 6);
+        assert_eq!(get(cache.bind(7, &buf)), 7);
+        assert_eq!(get(cache.bind(7, &buf)), 7);
         assert_eq!(built.get(), 1);
-        cache.rebind(7);
         assert_eq!(cache.len(), 1);
-        cache.rebind(8);
+        // Another query id, the same buffer: a reset.
+        let bound = cache.bind(8, &buf);
         assert!(cache.is_empty());
-        assert_eq!(*get(3), 6);
+        assert_eq!(get(bound), 7);
         assert_eq!(built.get(), 2);
+        // Another buffer under the same id: a reset too.
+        let other = vec![0u8; 32];
+        let _ = cache.bind(8, &other);
+        assert!(cache.is_empty());
         cache.detach();
         assert!(cache.is_empty());
     }
 
     #[test]
+    fn stale_bindings_and_foreign_keys_bypass_the_entries() {
+        let cache = WorkerCache::new();
+        let a = vec![0u8; 16];
+        let b = vec![0u8; 16];
+        let old = cache.bind(1, &a);
+        let _new = cache.bind(2, &b);
+        // `old` is of a dropped generation: it neither reads nor writes entries.
+        old.get_or_insert(CacheScope::OpCodes, a.as_ptr() as usize, || 1u8);
+        assert!(cache.is_empty());
+        // A key outside the bound buffer is not cached either.
+        let bound = cache.bind(2, &b);
+        bound.get_or_insert(CacheScope::OpCodes, a.as_ptr() as usize, || 1u8);
+        assert!(cache.is_empty());
+        bound.get_or_insert(CacheScope::OpCodes, b.as_ptr() as usize, || 1u8);
+        assert_eq!(cache.len(), 1);
+        // The disabled binding never caches.
+        let built = BoundCache::disabled().get_or_insert(CacheScope::OpCodes, 0, || 5u8);
+        assert_eq!(*built, 5);
+    }
+
+    #[test]
     fn a_failed_build_caches_nothing() {
         let cache = WorkerCache::new();
-        let r: Result<Rc<u32>, &str> =
-            cache.get_or_try_insert(CacheScope::UsingNumbers, 1, || Err("bad"));
+        let buf = [0u8; 4];
+        let r: Result<Rc<u32>, &str> = cache.bind(1, &buf).get_or_try_insert(
+            CacheScope::UsingNumbers,
+            buf.as_ptr() as usize,
+            || Err("bad"),
+        );
         assert!(r.is_err());
         assert!(cache.is_empty());
     }
 
     #[test]
-    fn thread_cache_rebinds_per_query() {
+    fn thread_cache_rebinds_per_query_and_detaches_on_guard_drop() {
+        let buf = vec![0u8; 8];
+        let key = buf.as_ptr() as usize;
         let q1 = next_query_id();
-        with_worker_cache(q1, |c| {
-            c.get_or_insert(CacheScope::OpCodes, 1, || 1u8);
-        });
-        with_worker_cache(q1, |c| assert_eq!(c.len(), 1));
-        with_worker_cache(next_query_id(), |c| assert!(c.is_empty()));
-        with_worker_cache(q1, |c| {
-            c.get_or_insert(CacheScope::OpCodes, 1, || 1u8);
-        });
-        detach_worker_cache();
-        with_worker_cache(q1, |c| assert!(c.is_empty()));
+        let len = || WORKER_CACHE.with(WorkerCache::len);
+        {
+            let _guard = WorkerCacheGuard::new();
+            with_worker_cache(q1, &buf, |c| {
+                c.get_or_insert(CacheScope::OpCodes, key, || 1u8);
+            });
+            with_worker_cache(q1, &buf, |_| ());
+            assert_eq!(len(), 1);
+            with_worker_cache(next_query_id(), &buf, |_| ());
+            assert_eq!(len(), 0);
+            with_worker_cache(q1, &buf, |c| {
+                c.get_or_insert(CacheScope::OpCodes, key, || 1u8);
+            });
+            assert_eq!(len(), 1);
+        }
+        assert_eq!(len(), 0);
     }
 }

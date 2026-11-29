@@ -49,7 +49,7 @@ use dexkit_core::index::NumberLiteral;
 use dexkit_core::matcher::class::class_matches;
 use dexkit_core::matcher::field::field_matches;
 use dexkit_core::matcher::method::method_matches;
-use dexkit_core::matcher::{MatchCtx, WorkerCache};
+use dexkit_core::matcher::{next_query_id, BoundCache, MatchCtx, WorkerCache};
 use dexkit_core::schema::*;
 use dexkit_core::{DexItem, DexKit};
 use dexkit_diff::cpp_matcher::{cpp_init_cache, cpp_match_members, MemberKind};
@@ -2122,7 +2122,7 @@ fn rust_match(
     kind: MemberKind,
     idx: u32,
     query: &[u8],
-    cache: &WorkerCache,
+    cache: BoundCache<'_>,
 ) -> bool {
     let ctx = MatchCtx::new(kit, item, cache);
     let r = match kind {
@@ -2180,7 +2180,9 @@ fn run(name: &str, path: std::path::PathBuf) -> Vec<&'static str> {
     for (category, spec) in &specs {
         let query = spec.query();
         let kind = spec.kind();
-        let cache = WorkerCache::default();
+        // One worker cache per matcher, bound to its buffer under one query id.
+        let worker = WorkerCache::default();
+        let cache = worker.bind(next_query_id(), &query);
         let entry = stats.entry(category).or_default();
         for (dex, item) in items.iter().enumerate() {
             let n = targets(item, kind);
@@ -2191,7 +2193,7 @@ fn run(name: &str, path: std::path::PathBuf) -> Vec<&'static str> {
                 if sampled(n) && idx % STRIDE != 0 && !cpp_got {
                     continue;
                 }
-                let got = rust_match(kit, item, kind, idx, &query, &cache);
+                let got = rust_match(kit, item, kind, idx, &query, cache);
                 entry.0 += 1;
                 entry.1 += usize::from(got);
                 entry.2 += usize::from(cpp_got);

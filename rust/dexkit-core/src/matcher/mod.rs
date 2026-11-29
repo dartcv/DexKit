@@ -46,7 +46,7 @@
 
 pub mod access;
 pub mod annotation;
-mod cache;
+pub mod cache;
 pub mod class;
 pub mod encode_value;
 pub mod field;
@@ -63,7 +63,10 @@ mod test_support;
 #[cfg(test)]
 mod tests;
 
-pub use cache::{detach_worker_cache, next_query_id, with_worker_cache, WorkerCache};
+pub use cache::{
+    detach_worker_cache, next_query_id, with_worker_cache, BoundCache, WorkerCache,
+    WorkerCacheGuard,
+};
 
 use flatbuffers::{Follow, ForwardsUOffset, Vector};
 use thiserror::Error;
@@ -73,18 +76,19 @@ use crate::schema::{IntRange, InvalidUnionVector, UnknownUnionTag};
 use crate::{DexItem, DexKit};
 
 /// What a matcher runs against: the dex it is evaluated in (`this` of `DexItem::Is*Matched`),
-/// the engine for cross-dex lookups and the worker's cache.
+/// the engine for cross-dex lookups and the worker's cache, bound to the query buffer (see
+/// [`cache`](self::cache) for the protocol).
 #[derive(Clone, Copy)]
 pub struct MatchCtx<'q> {
     pub kit: &'q DexKit,
     pub item: &'q DexItem,
-    pub cache: &'q WorkerCache,
+    pub(crate) cache: BoundCache<'q>,
     /// Nesting level of the matcher being evaluated.
     depth: u32,
 }
 
 impl<'q> MatchCtx<'q> {
-    pub fn new(kit: &'q DexKit, item: &'q DexItem, cache: &'q WorkerCache) -> Self {
+    pub fn new(kit: &'q DexKit, item: &'q DexItem, cache: BoundCache<'q>) -> Self {
         MatchCtx {
             kit,
             item,

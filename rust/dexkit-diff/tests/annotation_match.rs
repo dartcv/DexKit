@@ -45,7 +45,7 @@ use std::sync::Arc;
 use dexkit_core::dex::{AnnotationSet, EncodedAnnotation, EncodedValue};
 use dexkit_core::flags::*;
 use dexkit_core::matcher::annotation::annotations_match;
-use dexkit_core::matcher::{MatchCtx, WorkerCache};
+use dexkit_core::matcher::{next_query_id, MatchCtx, WorkerCache};
 use dexkit_core::schema::*;
 use dexkit_core::{DexItem, DexKit};
 use dexkit_diff::cpp_matcher::{cpp_init_cache, cpp_match_annotations, AnnotationOwner};
@@ -1146,11 +1146,12 @@ fn run(name: &str, path: std::path::PathBuf) {
     let mut examples = Vec::new();
     let mut oracle_checked = 0usize;
     for m in &matchers {
+        let query_id = next_query_id();
         let root = flatbuffers::root::<FindClass>(&m.query).expect("verifies");
         let am = root.matcher().unwrap().annotations();
         for (&(dex, owner), idxs) in &by_owner {
             let item = &items[dex];
-            let ctx = MatchCtx::new(kit, item, &cache);
+            let ctx = MatchCtx::new(kit, item, cache.bind(query_id, &m.query));
             let want = cpp_match_annotations(&cpp, dex, owner, idxs, &m.query).unwrap();
             let entry = stats.entry(m.category).or_default();
             for (k, &idx) in idxs.iter().enumerate() {

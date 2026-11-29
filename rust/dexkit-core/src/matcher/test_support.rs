@@ -29,6 +29,7 @@ use flatbuffers::{FlatBufferBuilder, WIPOffset};
 
 use super::{MatchCtx, WorkerCache};
 use crate::flags::*;
+use crate::matcher::next_query_id;
 use crate::schema::*;
 use crate::{DexItem, DexKit};
 
@@ -118,10 +119,15 @@ pub(crate) fn field_typed<'a>(b: &mut B<'a>, ty: &str) -> WIPOffset<FieldMatcher
     )
 }
 
-/// Runs `f` on a fresh context on `item`.
-pub(crate) fn with_ctx<R>(kit: &DexKit, item: &DexItem, f: impl FnOnce(&MatchCtx<'_>) -> R) -> R {
+/// Runs `f` on a fresh context on `item`, its cache bound to the query buffer `buf`.
+pub(crate) fn with_ctx<R>(
+    kit: &DexKit,
+    item: &DexItem,
+    buf: &[u8],
+    f: impl FnOnce(&MatchCtx<'_>) -> R,
+) -> R {
     let cache = WorkerCache::default();
-    f(&MatchCtx::new(kit, item, &cache))
+    f(&MatchCtx::new(kit, item, cache.bind(next_query_id(), buf)))
 }
 
 pub(crate) fn string<'a>(
@@ -246,21 +252,21 @@ pub(crate) fn field_of(buf: &[u8]) -> FieldMatcher<'_> {
 
 /// `method_matches` of the `FindMethod` query `buf` on method `idx` of `item`.
 pub(crate) fn method_hit(kit: &DexKit, item: &DexItem, idx: u32, buf: &[u8]) -> bool {
-    with_ctx(kit, item, |ctx| {
+    with_ctx(kit, item, buf, |ctx| {
         super::method::method_matches(ctx, idx, Some(method_of(buf))).unwrap()
     })
 }
 
 /// `class_matches` of the `FindClass` query `buf` on type `idx` of `item`.
 pub(crate) fn class_hit(kit: &DexKit, item: &DexItem, idx: u32, buf: &[u8]) -> bool {
-    with_ctx(kit, item, |ctx| {
+    with_ctx(kit, item, buf, |ctx| {
         super::class::class_matches(ctx, idx, Some(class_of(buf))).unwrap()
     })
 }
 
 /// `field_matches` of the `FindField` query `buf` on field `idx` of `item`.
 pub(crate) fn field_hit(kit: &DexKit, item: &DexItem, idx: u32, buf: &[u8]) -> bool {
-    with_ctx(kit, item, |ctx| {
+    with_ctx(kit, item, buf, |ctx| {
         super::field::field_matches(ctx, idx, Some(field_of(buf))).unwrap()
     })
 }

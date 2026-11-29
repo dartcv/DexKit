@@ -518,6 +518,45 @@ mod tests {
     }
 
     #[test]
+    fn a_new_query_id_drops_entries_of_a_reused_buffer_address() {
+        use crate::matcher::cache::table_key;
+        use crate::matcher::{next_query_id, MatchCtx, WorkerCache};
+        let kit = multidex();
+        let (main, main_idx) = class_in(kit, "Lp1/Main;");
+        let (base, base_idx) = class_in(kit, "Lp2/Base;");
+        // Two queries of the same layout: their class name matchers sit at the same offset.
+        let query_a = class_query(|b| class_named(b, "p1.Main"));
+        let query_b = class_query(|b| class_named(b, "p2.Base"));
+        assert_eq!(query_a.len(), query_b.len());
+        let name_key = |buf: &[u8]| table_key(&class_of(buf).class_name().unwrap()._tab);
+        let cache = WorkerCache::new();
+        let hit = |query_id, buf: &[u8], item: &crate::DexItem, idx| {
+            let ctx = MatchCtx::new(kit, item, cache.bind(query_id, buf));
+            super::class_matches(&ctx, idx, Some(class_of(buf))).unwrap()
+        };
+        let mut buf = Vec::with_capacity(query_a.len());
+        buf.extend_from_slice(&query_a);
+        let q1 = next_query_id();
+        assert!(hit(q1, &buf, &main, main_idx));
+        assert_eq!(cache.len(), 1);
+        let key = name_key(&buf);
+        // The same allocation now holds query B: the address of every table is reused.
+        buf.clear();
+        buf.extend_from_slice(&query_b);
+        assert_eq!(name_key(&buf), key);
+        // Under a new id the entry of query A is gone.
+        let q2 = next_query_id();
+        assert!(!hit(q2, &buf, &main, main_idx));
+        assert!(hit(q2, &buf, &base, base_idx));
+        // Reusing an id for new bytes is what the protocol forbids: the stale descriptor of
+        // query B would answer for query A.
+        buf.clear();
+        buf.extend_from_slice(&query_a);
+        assert!(!hit(q2, &buf, &main, main_idx));
+        assert!(hit(next_query_id(), &buf, &main, main_idx));
+    }
+
+    #[test]
     fn superclass_matcher_crosses_dex() {
         let kit = multidex();
         // p1.Main (classes.dex) extends p2.Base (classes2.dex): Base has 2 fields

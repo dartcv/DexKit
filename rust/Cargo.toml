@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["dexkit-core", "dexkit-jni", "dexkit-diff", "dexkit-bench"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-3.0-or-later"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+panic = "unwind"
+strip = true

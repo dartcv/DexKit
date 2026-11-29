@@ -31,9 +31,13 @@
 //!
 //! Inputs on which C++ is undefined are not generated: a policy or target matcher only names
 //! (case-sensitively) an annotation class that has `@Retention` / `@Target`, and no set matcher
-//! has an empty `annotations` vector. `target_element_types` matchers are counted apart: C++
-//! reads `@Target.value` (an array) as an enum value (see `matcher::annotation`), so they are
-//! reported, not asserted.
+//! has an empty `annotations` vector.
+//!
+//! `target_element_types` matchers are where the two cores differ on purpose: C++ reads
+//! `@Target.value` (an array) as an enum value (see `matcher::annotation`, ruling R35), which
+//! in effect makes every `@Target` `{TYPE}`. For them both cores are checked against an oracle
+//! written here from the dex ([`target_oracle`]): Rust against the real `@Target` constants,
+//! C++ against `{TYPE}`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -562,6 +566,7 @@ fn using_strings(item: &DexItem, a: &EncodedAnnotation<'_>) -> Vec<Vec<u8>> {
 struct Matcher {
     category: &'static str,
     spec: String,
+    set: SetM,
     query: Vec<u8>,
 }
 
@@ -988,8 +993,91 @@ fn generate(
             category,
             spec: format!("{m:?}"),
             query: build_query(&m),
+            set: m,
         })
         .collect()
+}
+
+// ---- target element type oracle ---------------------------------------------------------------
+
+/// `ElementType` constants in `TargetElementType` order.
+const ELEMENT_TYPES: [&[u8]; 10] = [
+    b"TYPE",
+    b"FIELD",
+    b"METHOD",
+    b"PARAMETER",
+    b"CONSTRUCTOR",
+    b"LOCAL_VARIABLE",
+    b"ANNOTATION_TYPE",
+    b"PACKAGE",
+    b"TYPE_PARAMETER",
+    b"TYPE_USE",
+];
+
+/// The `TargetElementType` bits of the `@Target` of type `type_idx`, read from its class
+/// annotations in `item` by descriptor and constant name; `None` if `item` does not define the
+/// type or it has no `@Target`.
+fn real_target_flags(item: &DexItem, type_idx: u32) -> Option<u32> {
+    if !item.is_type_defined(type_idx) {
+        return None;
+    }
+    let set = annotation_set(item, AnnotationOwner::Class, type_idx)?;
+    let dex = item.dex();
+    let (_, target) = set
+        .iter()
+        .find(|(_, a)| item.type_name(a.type_idx) == b"Ljava/lang/annotation/Target;")?;
+    let mut flags = 0u32;
+    let mut add = |field_idx: u32| {
+        let Some(f) = dex.try_field(field_idx) else {
+            return;
+        };
+        if item.type_name(u32::from(f.class_idx)) != b"Ljava/lang/annotation/ElementType;" {
+            return;
+        }
+        let name = item.string(f.name_idx);
+        if let Some(bit) = ELEMENT_TYPES.iter().position(|&n| n == name) {
+            flags |= 1 << bit;
+        }
+    };
+    for e in target.elements() {
+        match e.value {
+            EncodedValue::Enum(f) => add(f),
+            EncodedValue::Array(vs) => vs.iter().for_each(|v| {
+                if let EncodedValue::Enum(f) = v {
+                    add(f)
+                }
+            }),
+            _ => {}
+        }
+    }
+    Some(flags)
+}
+
+/// What a `target` set matcher (one annotation matcher: an `Equal` type name and a targets
+/// matcher) must answer on `set` of `item`, when the `@Target` of a type with real flags `f`
+/// reads as `model(f)`: some annotation of the named type, defined in `item`, whose flags
+/// satisfy the matcher.
+fn target_oracle(
+    item: &DexItem,
+    set: Option<AnnotationSet<'_>>,
+    m: &SetM,
+    model: impl Fn(u32) -> u32,
+) -> bool {
+    let a = &m.annotations.as_ref().unwrap()[0];
+    let name = a.type_.as_ref().unwrap().value.as_deref().unwrap();
+    let (types, match_type) = a.targets.as_ref().unwrap();
+    let wanted = types.iter().fold(0u32, |acc, &t| acc | 1 << t);
+    set.into_iter().flat_map(|s| s.iter()).any(|(_, ann)| {
+        descriptor_to_name(item.type_name(ann.type_idx)).as_deref() == Some(name)
+            && real_target_flags(item, ann.type_idx).is_some_and(|f| {
+                let f = model(f);
+                if *match_type == MatchType::Equal {
+                    f == wanted
+                } else {
+                    f & wanted == wanted
+                }
+            })
+    })
 }
 
 // ---- evaluation --------------------------------------------------------------------------------
@@ -1056,6 +1144,7 @@ fn run(name: &str, path: std::path::PathBuf) {
     // (evaluated, Rust matched, C++ matched, mismatched)
     let mut stats: BTreeMap<&str, (usize, usize, usize, usize)> = BTreeMap::new();
     let mut examples = Vec::new();
+    let mut oracle_checked = 0usize;
     for m in &matchers {
         let root = flatbuffers::root::<FindClass>(&m.query).expect("verifies");
         let am = root.matcher().unwrap().annotations();
@@ -1065,8 +1154,26 @@ fn run(name: &str, path: std::path::PathBuf) {
             let want = cpp_match_annotations(&cpp, dex, owner, idxs, &m.query).unwrap();
             let entry = stats.entry(m.category).or_default();
             for (k, &idx) in idxs.iter().enumerate() {
-                let got = annotations_match(&ctx, annotation_set(item, owner, idx), am)
-                    .unwrap_or_else(|e| panic!("{}: {e}", m.spec));
+                let set = annotation_set(item, owner, idx);
+                let got =
+                    annotations_match(&ctx, set, am).unwrap_or_else(|e| panic!("{}: {e}", m.spec));
+                if m.category == "target" {
+                    let cpp_got = want[k] != 0;
+                    let rust_want = target_oracle(item, set, &m.set, |f| f);
+                    // R35: C++ reads every `@Target` as `{TYPE}`.
+                    let cpp_want = target_oracle(item, set, &m.set, |_| 1);
+                    assert_eq!(
+                        got, rust_want,
+                        "Rust, dex {dex} {owner:?} {idx}: {}",
+                        m.spec
+                    );
+                    assert_eq!(
+                        cpp_got, cpp_want,
+                        "C++, dex {dex} {owner:?} {idx}: {}",
+                        m.spec
+                    );
+                    oracle_checked += 1;
+                }
                 entry.0 += 1;
                 entry.1 += usize::from(got);
                 entry.2 += usize::from(want[k] != 0);
@@ -1083,6 +1190,8 @@ fn run(name: &str, path: std::path::PathBuf) {
         }
     }
     eprintln!("{name}: {} matchers x {} sets", matchers.len(), sets.len());
+    eprintln!("  target oracle checks: {oracle_checked}");
+    assert!(oracle_checked > 0, "{name}: no target matcher was checked");
     for (category, (evaluated, matched, cpp_matched, mismatched)) in &stats {
         eprintln!(
             "  {category}: {evaluated} evaluated, {matched} matched (C++ {cpp_matched}), \

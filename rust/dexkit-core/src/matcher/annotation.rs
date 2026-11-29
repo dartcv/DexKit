@@ -34,8 +34,8 @@
 //!
 //! - an annotation class without `@Retention` (resp. `@Target`) does not match a policy (resp.
 //!   target) matcher; C++ dereferences a null annotation;
-//! - `@Target.value` is an `ElementType[]` and is read as such (each enum constant of the
-//!   array, or a lone enum constant); C++ reads the array as an enum value (`u.enum_value` of
+//! - (ruling R35) `@Target.value` is an `ElementType[]` and is read as such (each enum
+//!   constant of the array, or a lone enum constant); C++ reads the array as an enum value (`u.enum_value` of
 //!   an array value) and uses whatever index that yields, which in practice is no known
 //!   constant and becomes `TargetElementType::Type` through `operator[]` (inserting into a
 //!   map shared between query threads). An `ElementType` constant the schema does not know

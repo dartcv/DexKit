@@ -273,8 +273,7 @@ fn enum_encode_value_matches_by_field_name() {
     );
 }
 
-/// `@kotlin.Metadata(mv = <array matcher>)`; `nested` wraps the `mv` matcher in an outer
-/// `Contains` array of one array, which never matches the flat `mv`.
+/// `@kotlin.Metadata(mv = <array matcher>)`.
 fn metadata_mv(values: &[i32], match_type: MatchType, count: Option<(i32, i32)>) -> Vec<u8> {
     let mut b = B::new();
     let values: Vec<_> = values
@@ -351,8 +350,10 @@ fn float_range_default(from: f64, to: f64) -> Vec<u8> {
     finish_annotations(b, m)
 }
 
+/// Array value matchers with count ranges, and an annotation nested in an annotation value
+/// (the demo has no array nested in an array: Java annotation values cannot be one).
 #[test]
-fn nested_array_count_range() {
+fn array_count_range_and_nested_annotation() {
     with_class(
         "Landroidx/activity/BackEventCompat$SwipeEdge;",
         |ctx, set| {
@@ -509,5 +510,102 @@ fn over_deep_annotation_matcher_is_an_error() {
             annotation::annotations_match(ctx, set, Some(annotations(&deep))),
             Err(MatchError::TooDeep)
         ));
+    });
+}
+
+/// `@<annotation>` whose type has the given `@Target` matcher.
+fn with_targets(annotation: &str, types: &[TargetElementType], match_type: MatchType) -> Vec<u8> {
+    let mut b = B::new();
+    let ty = named(&mut b, annotation);
+    let types = Some(b.create_vector(types));
+    let targets = TargetElementTypesMatcher::create(
+        &mut b,
+        &TargetElementTypesMatcherArgs { types, match_type },
+    );
+    let ann = AnnotationMatcher::create(
+        &mut b,
+        &AnnotationMatcherArgs {
+            type_: Some(ty),
+            target_element_types: Some(targets),
+            ..Default::default()
+        },
+    );
+    let m = one_annotation(&mut b, ann);
+    finish_annotations(b, m)
+}
+
+/// The first class of the demo whose class annotations include `desc`.
+fn class_annotated_with(desc: &str) -> String {
+    let kit = demo();
+    let item = kit.dex_item(0).unwrap();
+    let target = item
+        .type_idx(desc.as_bytes())
+        .expect("annotation type is referenced");
+    let class = item
+        .class_def_types()
+        .find(|&t| {
+            crate::getters::class_annotation_set(&item, t)
+                .is_some_and(|set| set.iter().any(|(_, a)| a.type_idx == target))
+        })
+        .expect("an annotated class");
+    String::from_utf8(item.type_name(class).to_vec()).unwrap()
+}
+
+/// `TargetElementType` matchers against the real `@Target` of the annotation class:
+/// `RestrictTo` is `@Target({ANNOTATION_TYPE, TYPE, METHOD, CONSTRUCTOR, FIELD, PACKAGE})`,
+/// `Router` is `@Target({TYPE})`.
+#[test]
+fn target_element_types_match_the_real_target() {
+    use TargetElementType as T;
+    let restrict_to = "androidx.annotation.RestrictTo";
+    let all = [
+        T::AnnotationType,
+        T::Type,
+        T::Method,
+        T::Constructor,
+        T::Field,
+        T::Package,
+    ];
+    let cases: [(&[T], MatchType, bool); 8] = [
+        (&all, MatchType::Equal, true),
+        (
+            &[
+                T::Package,
+                T::Field,
+                T::Method,
+                T::Type,
+                T::Constructor,
+                T::AnnotationType,
+            ],
+            MatchType::Equal,
+            true,
+        ),
+        (&[T::Method, T::Field], MatchType::Contains, true),
+        (&[], MatchType::Contains, true),
+        (&[T::Method, T::Parameter], MatchType::Contains, false),
+        (&[T::Type], MatchType::Equal, false),
+        (&all[..5], MatchType::Equal, false),
+        (&[T::TypeUse], MatchType::Contains, false),
+    ];
+    with_class(
+        &class_annotated_with("Landroidx/annotation/RestrictTo;"),
+        |ctx, set| {
+            for (types, match_type, want) in cases {
+                let buf = with_targets(restrict_to, types, match_type);
+                let got =
+                    annotation::annotations_match(ctx, set, Some(annotations_of(&buf))).unwrap();
+                assert_eq!(got, want, "{types:?} {match_type:?}");
+            }
+        },
+    );
+    let router = "org.luckypray.dexkit.demo.annotations.Router";
+    with_class("Lorg/luckypray/dexkit/demo/PlayActivity;", |ctx, set| {
+        let check = |types: &[T], match_type| {
+            let buf = with_targets(router, types, match_type);
+            annotation::annotations_match(ctx, set, Some(annotations_of(&buf))).unwrap()
+        };
+        assert!(check(&[T::Type], MatchType::Equal));
+        assert!(!check(&[T::Type, T::Method], MatchType::Equal));
+        assert!(!check(&[T::Field], MatchType::Contains));
     });
 }

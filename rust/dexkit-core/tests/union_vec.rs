@@ -408,3 +408,33 @@ fn single_union_unknown_tag_is_rejected() {
         }
     );
 }
+
+#[test]
+fn single_union_none_tag_with_a_value_is_rejected() {
+    use dexkit_core::schema::{AnnotationElementMatcher, UnknownUnionTag};
+    // Without an explicit tag the verifier already rejects the value (`InconsistentUnion`).
+    assert!(flatbuffers::root::<AnnotationElementMatcher>(&build_element(0, true)).is_err());
+    // With the NONE tag written out, it accepts the value without looking at it...
+    let mut fbb = FlatBufferBuilder::new();
+    fbb.force_defaults(true);
+    let value = EncodeValueInt::create(&mut fbb, &EncodeValueIntArgs { value: 5 }).as_union_value();
+    let root = AnnotationElementMatcher::create(
+        &mut fbb,
+        &dexkit_core::schema::AnnotationElementMatcherArgs {
+            name: None,
+            value_type: AnnotationEncodeValueMatcher::NONE,
+            value: Some(value),
+        },
+    );
+    fbb.finish(root, None);
+    let bytes = fbb.finished_data().to_vec();
+    let m = flatbuffers::root::<AnnotationElementMatcher>(&bytes).expect("verifies");
+    // ...the checked accessor treats it as malformed instead of as "no value".
+    assert_eq!(
+        m.checked_value().unwrap_err(),
+        UnknownUnionTag {
+            field: "AnnotationElementMatcher.value",
+            tag: 0
+        }
+    );
+}

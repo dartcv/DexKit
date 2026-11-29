@@ -261,7 +261,8 @@ impl<'a> MethodMatcher<'a> {
 
 impl<'a> AnnotationElementMatcher<'a> {
     /// Reads `value` (union `AnnotationEncodeValueMatcher`). `Ok(None)` when there is no
-    /// value (tag NONE); an unknown tag is an [`UnknownUnionTag`] error. See the module docs;
+    /// value (tag NONE and no value table); an unknown tag, or a value table under tag NONE,
+    /// is an [`UnknownUnionTag`] error. See the module docs;
     /// this is the only way matcher code may read this field.
     ///
     /// The matcher must come from a buffer verified with `flatbuffers::root`, which has
@@ -271,6 +272,14 @@ impl<'a> AnnotationElementMatcher<'a> {
         use AnnotationEncodeValueMatcher as T;
         let tag = self.value_type();
         let value = match tag {
+            // A value table under the NONE tag is malformed, like an unknown tag (R33), not
+            // "no value".
+            T::NONE if self.value().is_some() => {
+                return Err(UnknownUnionTag {
+                    field: "AnnotationElementMatcher.value",
+                    tag: tag.0,
+                })
+            }
             T::NONE => None,
             T::EncodeValueByte => self.value_as_encode_value_byte().map(MatcherValue::Byte),
             T::EncodeValueShort => self.value_as_encode_value_short().map(MatcherValue::Short),

@@ -76,7 +76,15 @@ fn find_mismatch_with(
         .iter()
         .find(|(o, _)| *o == op)
         .map_or(&[], |(_, paths)| paths);
-    first_diff(&canonical(cpp, paths, ""), &canonical(rust, paths, ""), "")
+    let (cpp, rust) = (canonical(cpp, paths, ""), canonical(rust, paths, ""));
+    let found = first_diff(&cpp, &rust, "");
+    // The oracle must never call two different trees the same (or the other way round).
+    debug_assert_eq!(
+        found.is_none(),
+        cpp == rust,
+        "first_diff disagrees with == on:\n{cpp}\nvs\n{rust}"
+    );
+    found
 }
 
 /// Compares two decoded results; `None` when they are the same.
@@ -122,12 +130,14 @@ fn brief(value: &Value) -> String {
     }
 }
 
-/// The first difference between two trees, in document order.
+/// The first difference between two trees, in document order. Returns `None` exactly when the
+/// trees are equal: differing key sets and differing list lengths are differences, an explicit
+/// `Null` is not a missing key, and a trailing `Null` is not a missing element.
 fn first_diff(cpp: &Value, rust: &Value, at: &str) -> Option<Mismatch> {
-    let leaf = |path: &str| Mismatch {
+    let mismatch = |path: &str, cpp: String, rust: String| Mismatch {
         path: path.to_owned(),
-        cpp: brief(cpp),
-        rust: brief(rust),
+        cpp,
+        rust,
         row: None,
     };
     match (cpp, rust) {
@@ -141,30 +151,43 @@ fn first_diff(cpp: &Value, rust: &Value, at: &str) -> Option<Mismatch> {
                 } else {
                     format!("{at}.{name}")
                 };
-                first_diff(
-                    a.get(name).unwrap_or(&Value::Null),
-                    b.get(name).unwrap_or(&Value::Null),
-                    &child,
-                )
+                match (a.get(name), b.get(name)) {
+                    (Some(x), Some(y)) => first_diff(x, y, &child),
+                    (x, y) => Some(mismatch(
+                        &child,
+                        x.map_or("no such key".to_owned(), brief),
+                        y.map_or("no such key".to_owned(), brief),
+                    )),
+                }
             })
         }
         (Value::List(a), Value::List(b)) => {
-            for i in 0..a.len().max(b.len()) {
-                let (x, y) = (
-                    a.get(i).unwrap_or(&Value::Null),
-                    b.get(i).unwrap_or(&Value::Null),
-                );
+            let common = a.len().min(b.len());
+            for i in 0..common {
                 let element = format!("{at}[{i}]");
-                if let Some(mut found) = first_diff(x, y, &element) {
+                if let Some(mut found) = first_diff(&a[i], &b[i], &element) {
                     // Each enclosing list overwrites this, so the outermost row wins.
-                    found.row = Some((element, x.clone(), y.clone()));
+                    found.row = Some((element, a[i].clone(), b[i].clone()));
                     return Some(found);
                 }
             }
-            None
+            (a.len() != b.len()).then(|| {
+                let mut found = mismatch(
+                    at,
+                    format!("a list of {}", a.len()),
+                    format!("a list of {}", b.len()),
+                );
+                // Show the first extra element, with `null` for the side that has none.
+                found.row = Some((
+                    format!("{at}[{common}]"),
+                    a.get(common).cloned().unwrap_or(Value::Null),
+                    b.get(common).cloned().unwrap_or(Value::Null),
+                ));
+                found
+            })
         }
         (a, b) if a == b => None,
-        _ => Some(leaf(at)),
+        (a, b) => Some(mismatch(at, brief(a), brief(b))),
     }
 }
 
@@ -496,11 +519,15 @@ mod tests {
             ]),
         )]);
         let found = find_mismatch(Op::FindClass, &short, &long).expect("must differ");
-        assert_eq!(found.path, "classes[1]");
+        assert_eq!(found.path, "classes");
         assert_eq!(
             (found.cpp.as_str(), found.rust.as_str()),
-            ("null", "a table")
+            ("a list of 1", "a list of 2")
         );
+        let (row, cpp_row, rust_row) = found.row.expect("the first extra element");
+        assert_eq!(row, "classes[1]");
+        assert_eq!(cpp_row, Value::Null);
+        assert!(rust_row.pretty().contains("\"1\""));
     }
 
     #[test]
@@ -540,5 +567,149 @@ mod tests {
         // Not a valid FindClass buffer: flatc rejects it (or is missing); either way no panic.
         let rendered = render_query(Op::FindClass, &[1, 2, 3, 4]);
         assert!(!rendered.is_empty());
+    }
+
+    #[test]
+    fn trailing_null_list_element_is_a_mismatch() {
+        let short = table([("items", list(vec![scalar("x")]))]);
+        let padded = table([("items", list(vec![scalar("x"), Value::Null]))]);
+        for (a, b) in [(&short, &padded), (&padded, &short)] {
+            let found = find_mismatch(Op::FindClass, a, b).expect("must differ");
+            assert_eq!(found.path, "items");
+            assert_ne!(found.cpp, found.rust);
+        }
+        // Also at the root, and for an empty list against a list holding only a null.
+        assert!(find_mismatch(Op::FindClass, &list(vec![]), &list(vec![Value::Null])).is_some());
+        assert!(find_mismatch(Op::GetMethodUsingStrings, &short, &short).is_none());
+    }
+
+    #[test]
+    fn missing_key_vs_null_is_a_mismatch() {
+        let missing = table([("id", scalar("1"))]);
+        let explicit = table([("id", scalar("1")), ("source_file", Value::Null)]);
+        for (a, b) in [(&missing, &explicit), (&explicit, &missing)] {
+            let found = find_mismatch(Op::GetClassData, a, b).expect("must differ");
+            assert_eq!(found.path, "source_file");
+            assert!(
+                found.cpp == "no such key" || found.rust == "no such key",
+                "{found:?}"
+            );
+        }
+        // A key present on both sides with Null is the same.
+        assert!(find_mismatch(Op::GetClassData, &explicit, &explicit).is_none());
+    }
+
+    /// A tiny deterministic generator (xorshift64*), so the property test needs no dependency.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    fn random_value(rng: &mut Rng, depth: u32) -> Value {
+        match rng.below(if depth == 0 { 3 } else { 6 }) {
+            0 => Value::Null,
+            1 | 2 => Value::Scalar(["0", "1", "a"][rng.below(3) as usize].to_owned()),
+            3 | 4 => Value::List(
+                (0..rng.below(4))
+                    .map(|_| random_value(rng, depth - 1))
+                    .collect(),
+            ),
+            _ => Value::Table(
+                (0..rng.below(4))
+                    .map(|_| {
+                        (
+                            ["classes", "id", "items"][rng.below(3) as usize].to_owned(),
+                            random_value(rng, depth - 1),
+                        )
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    /// A copy of `value` with one small change somewhere (or none).
+    fn mutate(rng: &mut Rng, value: &Value) -> Value {
+        match value {
+            Value::List(items) => {
+                let mut items = items.clone();
+                match rng.below(5) {
+                    0 => items.push(Value::Null),
+                    1 if !items.is_empty() => {
+                        items.pop();
+                    }
+                    2 if !items.is_empty() => {
+                        let i = rng.below(items.len() as u64) as usize;
+                        items[i] = mutate(rng, &items[i]);
+                    }
+                    3 if items.len() > 1 => items.swap(0, 1),
+                    _ => {}
+                }
+                Value::List(items)
+            }
+            Value::Table(fields) => {
+                let mut fields = fields.clone();
+                match rng.below(5) {
+                    0 => {
+                        fields.insert("extra".to_owned(), Value::Null);
+                    }
+                    1 if !fields.is_empty() => {
+                        let key = fields.keys().next().unwrap().clone();
+                        fields.remove(&key);
+                    }
+                    2 if !fields.is_empty() => {
+                        let key = fields.keys().nth(rng.below(fields.len() as u64) as usize);
+                        let key = key.unwrap().clone();
+                        let changed = mutate(rng, &fields[&key]);
+                        fields.insert(key, changed);
+                    }
+                    _ => {}
+                }
+                Value::Table(fields)
+            }
+            Value::Scalar(_) if rng.below(2) == 0 => Value::Null,
+            other => other.clone(),
+        }
+    }
+
+    #[test]
+    fn find_mismatch_agrees_with_equality_on_random_trees() {
+        let unordered: &[(Op, &[&str])] = &[(Op::FindClass, &["classes", "items"])];
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let (mut equal, mut different) = (0, 0);
+        for _ in 0..20_000 {
+            let a = random_value(&mut rng, 3);
+            let b = if rng.below(4) == 0 {
+                random_value(&mut rng, 3)
+            } else {
+                mutate(&mut rng, &a)
+            };
+            // Ordered comparison: no mismatch exactly when the trees are equal.
+            let found = find_mismatch_with(&[], Op::FindClass, &a, &b);
+            assert_eq!(found.is_none(), a == b, "{a:?}\nvs\n{b:?}");
+            // Path-restricted comparison: no mismatch exactly when the canonical forms are.
+            let found = find_mismatch_with(unordered, Op::FindClass, &a, &b);
+            let (ca, cb) = (
+                canonical(&a, &["classes", "items"], ""),
+                canonical(&b, &["classes", "items"], ""),
+            );
+            assert_eq!(found.is_none(), ca == cb, "{a:?}\nvs\n{b:?}");
+            if a == b {
+                equal += 1;
+            } else {
+                different += 1;
+            }
+        }
+        // The generator exercises both outcomes.
+        assert!(equal > 1000 && different > 1000, "{equal} / {different}");
     }
 }

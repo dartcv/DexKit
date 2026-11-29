@@ -130,7 +130,15 @@ impl UsingStrings {
                 if remaining == 0 {
                     return true;
                 }
-                let mut hit = vec![false; keywords.len()];
+                // Up to 64 keywords (every real query) without allocating per candidate.
+                let mut small = [false; 64];
+                let mut large = Vec::new();
+                let hit: &mut [bool] = if keywords.len() <= small.len() {
+                    &mut small[..keywords.len()]
+                } else {
+                    large.resize(keywords.len(), false);
+                    &mut large
+                };
                 let empty_string_id = item.empty_string_id();
                 for id in ids {
                     let s = item.string(id);

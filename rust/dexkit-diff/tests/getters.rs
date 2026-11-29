@@ -18,8 +18,12 @@
 // <https://www.gnu.org/licenses/>.
 
 //! Getter parity: every `Get*` operation of the Rust core must return what the C++ core returns,
-//! for every class, method and field of every dex of the demo APK (and of the bench APK when
-//! `$DEXKIT_BENCH_APK` is set).
+//! for every class, method and field of every dex of the demo APK, of the multi-dex fixture
+//! (`fixtures/multidex`) and of the bench APK when `$DEXKIT_BENCH_APK` is set.
+//!
+//! Each APK is diffed twice: fresh, and warm, i.e. after queries that build the cross-ref
+//! tables (field identities, caller and field read/write aggregates) on both cores. Several
+//! getters redirect a member another dex defines to that dex once those tables exist.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,12 +31,36 @@ use std::sync::Arc;
 use dexkit_core::index::encode_id;
 use dexkit_core::DexItem;
 use dexkit_diff::backend::{encode_id as id_bytes, encode_ids};
-use dexkit_diff::{assert_same, bench_apk, demo_apk, Backend, CppBackend, Op, RustBackend};
+use dexkit_diff::{
+    assert_same, bench_apk, demo_apk, multidex_apk, Backend, CppBackend, Op, RustBackend,
+};
 
-fn apks() -> Vec<(&'static str, PathBuf)> {
-    let mut v = vec![("demo", demo_apk())];
+/// Whether the cross-ref tables are built before diffing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Fresh,
+    Warm,
+}
+
+/// Every APK in both states, as `(label, path, state)`.
+fn apks() -> Vec<(String, PathBuf, State)> {
+    let mut paths = vec![("demo", demo_apk()), ("multidex", multidex_apk())];
     if let Some(bench) = bench_apk() {
-        v.push(("bench", bench));
+        paths.push(("bench", bench));
+    }
+    let mut v = Vec::new();
+    for (name, path) in paths {
+        for state in [State::Fresh, State::Warm] {
+            let label = format!(
+                "{name}/{}",
+                if state == State::Fresh {
+                    "fresh"
+                } else {
+                    "warm"
+                }
+            );
+            v.push((label, path.clone(), state));
+        }
     }
     v
 }
@@ -67,8 +95,25 @@ fn check(cpp: &CppBackend, rust: &RustBackend, op: Op, input: &[u8]) {
     assert_same(op, input, &c, &r);
 }
 
-fn open(path: &PathBuf) -> (CppBackend, RustBackend) {
-    (CppBackend::open(path), RustBackend::open(path))
+fn open(path: &PathBuf, state: State) -> (CppBackend, RustBackend) {
+    let (cpp, rust) = (CppBackend::open(path), RustBackend::open(path));
+    if state == State::Warm {
+        warm(&cpp, &rust);
+    }
+    (cpp, rust)
+}
+
+/// Builds the cross-ref tables on both cores: field identities (`GetUsingFields`), the field
+/// read/write aggregates (`FieldGetMethods`) and the caller aggregates (`GetCallMethods`).
+fn warm(cpp: &CppBackend, rust: &RustBackend) {
+    let id = id_bytes(encode_id(0, 0));
+    for op in [
+        Op::GetMethodUsingFields,
+        Op::FieldGetMethods,
+        Op::GetCallMethods,
+    ] {
+        check(cpp, rust, op, &id);
+    }
 }
 
 fn items(rust: &RustBackend) -> Vec<Arc<DexItem>> {
@@ -116,8 +161,8 @@ fn field_count(item: &DexItem) -> u32 {
 
 #[test]
 fn every_class_data_matches() {
-    for (name, path) in apks() {
-        let (cpp, rust) = open(&path);
+    for (name, path, state) in apks() {
+        let (cpp, rust) = open(&path, state);
         let mut tally = Tally::new();
         for item in items(&rust) {
             // Every defined class by descriptor.
@@ -148,14 +193,14 @@ fn every_class_data_matches() {
             check(&cpp, &rust, Op::GetClassData, d);
         }
         check(&cpp, &rust, Op::GetClassByIds, &encode_ids(&[]));
-        tally.report(name);
+        tally.report(&name);
     }
 }
 
 #[test]
 fn every_method_data_matches() {
-    for (name, path) in apks() {
-        let (cpp, rust) = open(&path);
+    for (name, path, state) in apks() {
+        let (cpp, rust) = open(&path, state);
         let mut tally = Tally::new();
         for item in items(&rust) {
             let n = method_count(&item);
@@ -196,14 +241,14 @@ fn every_method_data_matches() {
             check(&cpp, &rust, Op::GetMethodData, d);
         }
         check(&cpp, &rust, Op::GetMethodByIds, &encode_ids(&[]));
-        tally.report(name);
+        tally.report(&name);
     }
 }
 
 #[test]
 fn every_field_data_matches() {
-    for (name, path) in apks() {
-        let (cpp, rust) = open(&path);
+    for (name, path, state) in apks() {
+        let (cpp, rust) = open(&path, state);
         let mut tally = Tally::new();
         for item in items(&rust) {
             let n = field_count(&item);
@@ -242,14 +287,14 @@ fn every_field_data_matches() {
             check(&cpp, &rust, Op::GetFieldData, d);
         }
         check(&cpp, &rust, Op::GetFieldByIds, &encode_ids(&[]));
-        tally.report(name);
+        tally.report(&name);
     }
 }
 
 #[test]
 fn every_annotation_getter_matches() {
-    for (name, path) in apks() {
-        let (cpp, rust) = open(&path);
+    for (name, path, state) in apks() {
+        let (cpp, rust) = open(&path, state);
         let mut tally = Tally::new();
         for item in items(&rust) {
             // Every type id, defined or not: C++ reads class_def 0 for an undefined type.
@@ -281,14 +326,14 @@ fn every_annotation_getter_matches() {
             }
             tally.add(Op::GetMethodAnnotations, method_count(&item) as usize);
         }
-        tally.report(name);
+        tally.report(&name);
     }
 }
 
 #[test]
 fn every_param_names_and_annotations_match() {
-    for (name, path) in apks() {
-        let (cpp, rust) = open(&path);
+    for (name, path, state) in apks() {
+        let (cpp, rust) = open(&path, state);
         let mut tally = Tally::new();
         for item in items(&rust) {
             for m in 0..method_count(&item) {
@@ -299,14 +344,14 @@ fn every_param_names_and_annotations_match() {
             tally.add(Op::GetParameterNames, method_count(&item) as usize);
             tally.add(Op::GetParameterAnnotations, method_count(&item) as usize);
         }
-        tally.report(name);
+        tally.report(&name);
     }
 }
 
 #[test]
 fn every_opcodes_strings_numbers_fields_match() {
-    for (name, path) in apks() {
-        let (cpp, rust) = open(&path);
+    for (name, path, state) in apks() {
+        let (cpp, rust) = open(&path, state);
         let mut tally = Tally::new();
         for item in items(&rust) {
             for m in 0..method_count(&item) {
@@ -326,14 +371,20 @@ fn every_opcodes_strings_numbers_fields_match() {
                 tally.add(op, n);
             }
         }
-        tally.report(name);
+        tally.report(&name);
     }
 }
 
 /// Ids come from callers and can be hostile; the Rust core must never panic on them.
 #[test]
 fn hostile_ids_never_panic() {
-    let (_, rust) = open(&demo_apk());
+    for (_, path, state) in apks() {
+        let (_, rust) = open(&path, state);
+        hostile_ids_on(&rust);
+    }
+}
+
+fn hostile_ids_on(rust: &RustBackend) {
     let hostile = [
         -1i64,
         i64::MIN,
@@ -354,6 +405,10 @@ fn hostile_ids_never_panic() {
         Op::GetMethodUsingStrings,
         Op::GetMethodUsingNumbers,
         Op::GetMethodUsingFields,
+        Op::GetCallMethods,
+        Op::GetInvokeMethods,
+        Op::FieldGetMethods,
+        Op::FieldPutMethods,
     ];
     for id in hostile {
         for op in single {
@@ -378,7 +433,7 @@ fn demo_exercises_every_getter() {
     use dexkit_diff::normalize::decode;
     use std::collections::BTreeSet;
 
-    let (_, rust) = open(&demo_apk());
+    let (_, rust) = open(&demo_apk(), State::Fresh);
     let mut non_empty = std::collections::BTreeMap::<&str, usize>::new();
     let mut kinds = BTreeSet::new();
     for item in items(&rust) {

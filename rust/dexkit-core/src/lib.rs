@@ -24,11 +24,13 @@ pub mod dexkit;
 pub mod error;
 pub mod exec;
 pub mod flags;
+mod gate;
 pub mod getters;
 pub mod index;
 pub mod mmap;
 pub mod results;
 pub mod schema;
+pub mod xref;
 pub mod zip;
 
 pub use dex_item::DexItem;

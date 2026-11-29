@@ -33,6 +33,8 @@
 //! Where C++ consults `method_cross_info` / `field_cross_info` (filled by the
 //! cross-ref phase, Task 12) the beans here describe the declaring dex as is.
 
+use std::sync::Arc;
+
 use flatbuffers::{FlatBufferBuilder, UnionWIPOffset, WIPOffset};
 
 use crate::dex::encoded::{EncodedAnnotation, EncodedValue};
@@ -259,7 +261,34 @@ pub fn default_method_meta<'a>(b: &mut FlatBufferBuilder<'a>) -> WIPOffset<Metho
 }
 
 /// `MethodBean::CreateMethodMeta` of `GetMethodBean(method_idx)`.
+///
+/// A method of a type another dex defines, once bound to its definition by the cross-ref
+/// phase (`method_cross_info`), is described by the defining dex (dex_item.cpp:720-728).
 pub fn method_meta<'a>(
+    b: &mut FlatBufferBuilder<'a>,
+    kit: &DexKit,
+    item: &DexItem,
+    method_idx: u32,
+) -> WIPOffset<MethodMeta<'a>> {
+    let binding = item
+        .dex()
+        .try_method(method_idx)
+        .filter(|m| !item.is_type_defined(u32::from(m.class_idx)))
+        .and_then(|_| item.method_cross_info(method_idx));
+    if let Some((origin, idx)) = origin_of(kit, binding) {
+        return method_meta_here(b, &origin, idx);
+    }
+    method_meta_here(b, item, method_idx)
+}
+
+/// The defining dex and idx a cross-ref binding names (`GetDexItem(dex)`).
+fn origin_of(kit: &DexKit, binding: Option<(u16, u32)>) -> Option<(Arc<DexItem>, u32)> {
+    let (dex_id, idx) = binding?;
+    Some((kit.dex_item(dex_id)?, idx))
+}
+
+/// `GetMethodBean` without the cross-dex redirect.
+fn method_meta_here<'a>(
     b: &mut FlatBufferBuilder<'a>,
     item: &DexItem,
     method_idx: u32,
@@ -313,7 +342,28 @@ pub fn default_field_meta<'a>(b: &mut FlatBufferBuilder<'a>) -> WIPOffset<FieldM
 }
 
 /// `FieldBean::CreateFieldMeta` of `GetFieldBean(field_idx)`.
+///
+/// A field of a type another dex defines, once bound to its definition by the cross-ref phase
+/// (`field_cross_info`), is described by the defining dex (dex_item.cpp:750-758).
 pub fn field_meta<'a>(
+    b: &mut FlatBufferBuilder<'a>,
+    kit: &DexKit,
+    item: &DexItem,
+    field_idx: u32,
+) -> WIPOffset<FieldMeta<'a>> {
+    let binding = item
+        .dex()
+        .try_field(field_idx)
+        .filter(|f| !item.is_type_defined(u32::from(f.class_idx)))
+        .and_then(|_| item.field_cross_info(field_idx));
+    if let Some((origin, idx)) = origin_of(kit, binding) {
+        return field_meta_here(b, &origin, idx);
+    }
+    field_meta_here(b, item, field_idx)
+}
+
+/// `GetFieldBean` without the cross-dex redirect.
+fn field_meta_here<'a>(
     b: &mut FlatBufferBuilder<'a>,
     item: &DexItem,
     field_idx: u32,
@@ -343,11 +393,12 @@ pub fn field_meta<'a>(
 /// `UsingFieldBean::CreateUsingFieldMeta`.
 pub fn using_field_meta<'a>(
     b: &mut FlatBufferBuilder<'a>,
+    kit: &DexKit,
     item: &DexItem,
     field_idx: u32,
     is_getting: bool,
 ) -> WIPOffset<UsingFieldMeta<'a>> {
-    let field = field_meta(b, item, field_idx);
+    let field = field_meta(b, kit, item, field_idx);
     UsingFieldMeta::create(
         b,
         &UsingFieldMetaArgs {
@@ -375,8 +426,12 @@ pub fn using_number_meta(number: &EncodeNumber) -> UsingNumberMeta {
 
 /// `AnnotationEncodeValueBean::CreateAnnotationEncodeValueMeta`.
 ///
-/// A method type, method handle or field value cannot occur in an
-/// annotation; slicer aborts on them, so they are written as `null` here.
+/// `GetAnnotationEncodeValueBean` has no case for a field value (0x19):
+/// slicer parses it (reader.cc, `kEncodedField`), but the C++ bean then takes
+/// the default branch of both switches, which leaves `bean.type`
+/// uninitialized (undefined behavior). Method type (0x15) and method handle
+/// (0x16) values make slicer abort (`unexpected value type`). All three are
+/// written as `NullValue` here (ruling R27).
 pub fn encode_value_meta<'a>(
     b: &mut FlatBufferBuilder<'a>,
     kit: &DexKit,
@@ -426,11 +481,11 @@ pub fn encode_value_meta<'a>(
         ),
         EncodedValue::Method(idx) => (
             AnnotationEncodeValueType::MethodValue,
-            method_meta(b, item, idx).as_union_value(),
+            method_meta(b, kit, item, idx).as_union_value(),
         ),
         EncodedValue::Enum(idx) => (
             AnnotationEncodeValueType::EnumValue,
-            field_meta(b, item, idx).as_union_value(),
+            field_meta(b, kit, item, idx).as_union_value(),
         ),
         EncodedValue::Array(array) => {
             let values: Vec<_> = array

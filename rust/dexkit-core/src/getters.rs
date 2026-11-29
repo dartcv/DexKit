@@ -240,7 +240,7 @@ impl DexKit {
             .copied()
             .find(|&m| matches_method(&item, m, &view))?;
         let mut b = FlatBufferBuilder::new();
-        let root = method_meta(&mut b, &item, method_idx);
+        let root = method_meta(&mut b, self, &item, method_idx);
         Some(finish(b, root))
     }
 
@@ -259,7 +259,7 @@ impl DexKit {
             .iter()
             .find(|&f| matches_field(&item, f, &view))?;
         let mut b = FlatBufferBuilder::new();
-        let root = field_meta(&mut b, &item, field_idx);
+        let root = field_meta(&mut b, self, &item, field_idx);
         Some(finish(b, root))
     }
 
@@ -291,7 +291,7 @@ impl DexKit {
         let rows: Vec<_> = ids
             .iter()
             .map(|&id| match dex_of(&guard, id) {
-                Some((item, idx)) => method_meta(&mut b, item, idx),
+                Some((item, idx)) => method_meta(&mut b, self, item, idx),
                 None => default_method_meta(&mut b),
             })
             .collect();
@@ -312,7 +312,7 @@ impl DexKit {
         let rows: Vec<_> = ids
             .iter()
             .map(|&id| match dex_of(&guard, id) {
-                Some((item, idx)) => field_meta(&mut b, item, idx),
+                Some((item, idx)) => field_meta(&mut b, self, item, idx),
                 None => default_field_meta(&mut b),
             })
             .collect();
@@ -468,7 +468,7 @@ impl DexKit {
                 .iter()
                 .map(|&field_use| {
                     let (field, is_getting) = decode_field_use(field_use);
-                    using_field_meta(&mut b, item, field, is_getting)
+                    using_field_meta(&mut b, self, item, field, is_getting)
                 })
                 .collect(),
             None => Vec::new(),

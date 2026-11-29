@@ -112,6 +112,10 @@ impl Backend for RustBackend {
             Op::GetParameterAnnotations => kit.get_parameter_annotations(id(op, input)),
             Op::GetMethodUsingNumbers => kit.get_using_numbers(id(op, input)),
             Op::GetMethodUsingFields => kit.get_using_fields(id(op, input)),
+            Op::GetCallMethods => kit.get_call_methods(id(op, input)),
+            Op::GetInvokeMethods => kit.get_invoke_methods(id(op, input)),
+            Op::FieldGetMethods => kit.field_get_methods(id(op, input)),
+            Op::FieldPutMethods => kit.field_put_methods(id(op, input)),
             Op::GetParameterNames => match kit.get_parameter_names(id(op, input)) {
                 None => Vec::new(),
                 Some(names) => {

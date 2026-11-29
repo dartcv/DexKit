@@ -4,7 +4,10 @@
 #
 #   classes.dex   p1.Main, p1.User, pdup.Dup
 #   classes2.dex  p2.*, p1.Main$1 (so its EnclosingMethod names a method of classes.dex)
-#   classes3.dex  p3.Far, pdup.Dup (a duplicate class: declared by the highest dex id)
+#   classes3.dex  p3.Far
+#
+# No class is defined twice: C++ registers declared classes while it builds the dex items in
+# parallel, so which dex declares a duplicate is nondeterministic there (ruling R30).
 #
 # Usage: ./build.sh   (override BUILD_TOOLS / ANDROID_JAR if your SDK lives elsewhere)
 set -eu
@@ -22,7 +25,7 @@ javac --release 8 -g -nowarn -Xlint:-options -d "$work/classes" $(find "$here/sr
 # Class files of each dex, relative to the javac output.
 set1='p1/Main.class p1/User.class pdup/Dup.class'
 set2='p2/Base.class p2/Derived.class p2/Iface.class p2/Color.class p2/Tag.class p2/Helper.class p2/Caller.class p1/Main$1.class'
-set3='p3/Far.class pdup/Dup.class'
+set3='p3/Far.class'
 
 (cd "$work/classes" && jar cf "$work/all.jar" $(find . -name '*.class' | sort))
 

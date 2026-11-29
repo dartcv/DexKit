@@ -36,7 +36,8 @@ use crate::dex::{check_dex_magic, Header};
 use crate::dex_item::DexItem;
 use crate::error::{Error, Result};
 use crate::exec::{run_all, Executor, ScopedExecutor, SerialExecutor};
-use crate::flags::{normalize_init_flags, K_CROSS_REF_IDENTITY_FLAGS, K_FIELD_IDENTITY};
+use crate::flags::{normalize_init_flags, K_FIELD_IDENTITY};
+use crate::gate::FlagGate;
 use crate::index::ClassDeclMap;
 use crate::mmap::{map_file, Image};
 use crate::zip::extract_dex_images;
@@ -129,6 +130,14 @@ pub struct DexKit {
     state: RwLock<State>,
     thread_num: AtomicU32,
     max_concurrent_queries: AtomicU32,
+    /// `cross_ref_aggregate_flag` and its claims (`cross_ref_aggregate_inflight_flags`).
+    aggregate_gate: FlagGate,
+    /// Aggregate builds per flag bit, to prove each is built once.
+    #[cfg(test)]
+    aggregate_builds: [AtomicU32; 32],
+    /// Makes the next aggregate build panic, to test that its claim is released.
+    #[cfg(test)]
+    fail_next_aggregate: std::sync::atomic::AtomicBool,
 }
 
 impl Default for DexKit {
@@ -146,7 +155,45 @@ impl DexKit {
             state: RwLock::new(State::default()),
             thread_num: AtomicU32::new(u32::try_from(threads).unwrap_or(u32::MAX)),
             max_concurrent_queries: AtomicU32::new(0),
+            aggregate_gate: FlagGate::default(),
+            #[cfg(test)]
+            aggregate_builds: Default::default(),
+            #[cfg(test)]
+            fail_next_aggregate: Default::default(),
         }
+    }
+
+    /// `cross_ref_aggregate_flag` and its claims.
+    pub(crate) fn aggregate_gate(&self) -> &FlagGate {
+        &self.aggregate_gate
+    }
+
+    /// Aggregate flags (`K_CALLER_METHOD`, `K_RW_FIELD_METHOD`) whose cross-dex rows are built
+    /// (`cross_ref_aggregate_flag`).
+    pub fn cross_ref_aggregate_flags(&self) -> u32 {
+        self.aggregate_gate.ready()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count_aggregate_build(&self, flags: u32) {
+        for (bit, count) in self.aggregate_builds.iter().enumerate() {
+            if flags & (1 << bit) != 0 {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        if self.fail_next_aggregate.swap(false, Ordering::SeqCst) {
+            panic!("injected aggregate build failure");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn aggregate_builds_of(&self, flag: u32) -> u32 {
+        self.aggregate_builds[flag.trailing_zeros() as usize].load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_aggregate(&self) {
+        self.fail_next_aggregate.store(true, Ordering::SeqCst);
     }
 
     /// Loads an APK, zip or dex file (`DexKit(path, unzip_thread_num)`).
@@ -192,6 +239,10 @@ impl DexKit {
     /// before any table is built. Dex files are warmed in parallel on up to
     /// `thread_num` threads, like the `ThreadPool` of `InitDexCache`;
     /// concurrent queries needing the same table wait for its one build.
+    ///
+    /// As in `InitDexCache`, the per-dex caches come first (`required` minus
+    /// `K_FIELD_IDENTITY`), then the cross-ref phase (`xref`), which splits
+    /// the normalized flags into per-dex bindings and cross-dex aggregates.
     pub fn enter_query(&self, required: u32) -> QueryGuard {
         let required = normalize_init_flags(required);
         let items = self.dex_items();
@@ -199,10 +250,7 @@ impl DexKit {
         if cache_flags != 0 {
             self.warm_up(&items, cache_flags);
         }
-        let cross_ref_flags = required & K_CROSS_REF_IDENTITY_FLAGS;
-        if cross_ref_flags != 0 {
-            self.warm_up_cross_ref(&items, cross_ref_flags);
-        }
+        self.warm_up_cross_ref(&items, required);
         QueryGuard {
             items,
             executor: SerialExecutor::new(),
@@ -221,12 +269,6 @@ impl DexKit {
             run_all(&ScopedExecutor::new(self.thread_num() as usize), pending);
         }
     }
-
-    /// Hook for the cross-ref phase of `InitDexCache` (`PutCrossRef` and
-    /// `BuildCrossRefAggregates`), implemented by Task 12. The per-dex local
-    /// counts it consumes are built by `warm_up` (`K_CALLER_METHOD`,
-    /// `K_RW_FIELD_METHOD`).
-    fn warm_up_cross_ref(&self, _items: &[Arc<DexItem>], _flags: u32) {}
 
     /// The dex with the given id (`GetDexItem`).
     pub fn dex_item(&self, id: u16) -> Option<Arc<DexItem>> {

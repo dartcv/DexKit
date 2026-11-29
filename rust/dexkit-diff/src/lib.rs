@@ -39,6 +39,12 @@ pub fn demo_apk() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dexkit/apk/demo.apk")
 }
 
+/// The three-dex fixture of `fixtures/multidex` (rebuilt by its `build.sh`), whose classes
+/// call methods, use fields and extend classes of the other dex files.
+pub fn multidex_apk() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/multidex/multidex.apk")
+}
+
 /// A larger APK for benchmarks, taken from `$DEXKIT_BENCH_APK`. A path that is set but wrong is
 /// returned as is, so that opening it fails loudly instead of silently skipping the benchmark.
 pub fn bench_apk() -> Option<PathBuf> {

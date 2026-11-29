@@ -36,11 +36,12 @@
 //! of bounds (only `DEXKIT_CHECK`ed in debug builds), the offending entry is
 //! skipped instead (ruling R27).
 
+#[cfg(test)]
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use hashbrown::HashMap;
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
 
 use crate::dex::code::Units;
 use crate::dex::header::u32_at;
@@ -48,6 +49,7 @@ use crate::dex::opcodes::{format_of, Format};
 use crate::dex::{ClassDef, CodeItem, DexFile, DexLayout, NO_INDEX};
 use crate::error::Result;
 use crate::flags::*;
+use crate::gate::FlagGate;
 use crate::index::{
     encode_field_use, ClassDefIndex, CompactIdIndex, CompactMethodIndex, DescTable, EncodeNumber,
     FieldUse, InvokeOperandId, MemberIdRange, NumberLiteral,
@@ -130,6 +132,44 @@ struct Lazy {
     method_parameter_annotations: OnceLock<CompactIdIndex<u32>>,
 }
 
+/// `PendingAggregate{Method,Field}WorkItem`: a row of this dex bound to its definition in
+/// another dex, whose local edges the aggregation moves to that definition's row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AggregateWork {
+    /// The bound method or field idx of this dex.
+    pub source: u32,
+    pub target_dex: u16,
+    /// The definition's idx in `target_dex`.
+    pub target: u32,
+}
+
+/// What `PutCrossRef` computes for one member kind: the binding of every member id
+/// (`*_cross_info`) and the pending work items.
+pub(crate) type CrossBindings = (Vec<Option<(u16, u32)>>, Vec<AggregateWork>);
+
+/// The cross-dex tables: the bindings of `PutCrossRef` and the aggregated reverse rows of
+/// `BuildCrossRefAggregates`, built by `DexKit` (see `xref`).
+#[derive(Default)]
+struct Cross {
+    /// `dex_cross_flag` and its claims (`K_CALLER_METHOD`, `K_FIELD_IDENTITY`).
+    gate: FlagGate,
+    /// K_CALLER_METHOD: `method_cross_info`, the definition of each method of a type another
+    /// dex defines.
+    method_cross_info: OnceLock<Vec<Option<(u16, u32)>>>,
+    /// K_FIELD_IDENTITY: `field_cross_info`.
+    field_cross_info: OnceLock<Vec<Option<(u16, u32)>>>,
+    /// `pending_aggregate_method_work_items`, consumed by the caller aggregation.
+    pending_method_work: Mutex<Vec<AggregateWork>>,
+    /// `pending_aggregate_field_work_items`, consumed by the field aggregation.
+    pending_field_work: Mutex<Vec<AggregateWork>>,
+    /// Aggregated `method_caller_ids`.
+    method_caller_ids: OnceLock<CompactMethodIndex>,
+    /// Aggregated `field_get_method_ids`.
+    field_get_method_ids: OnceLock<CompactMethodIndex>,
+    /// Aggregated `field_put_method_ids`.
+    field_put_method_ids: OnceLock<CompactMethodIndex>,
+}
+
 /// One logical dex of a loaded image (`DexItem` in the C++ core). Several
 /// items can share one image when it holds concatenated dex files or a v41
 /// container.
@@ -143,12 +183,9 @@ pub struct DexItem {
     layout: DexLayout,
     base: Base,
     lazy: Lazy,
-    /// `dex_flag`: init flags whose tables are published.
-    dex_flag: AtomicU32,
-    /// `init_cache_inflight_flags`, under `init_cache_state_mutex`.
-    init_inflight: Mutex<u32>,
-    /// `init_cache_state_cv`.
-    init_cv: Condvar,
+    /// `dex_flag` and its claims (`init_cache_inflight_flags`, `init_cache_state_cv`).
+    init_gate: FlagGate,
+    cross: Cross,
     /// Table builds per flag bit, to prove each table is built once.
     #[cfg(test)]
     builds: [AtomicU32; 32],
@@ -224,22 +261,6 @@ fn encode_number(op: u8, insn: Units<'_>) -> Option<EncodeNumber> {
     Some(EncodeNumber { op, value })
 }
 
-/// Clears the claim of a build that unwound, so other callers can retry
-/// instead of waiting forever. A finished build disarms it.
-struct ClaimGuard<'a> {
-    item: &'a DexItem,
-    flags: u32,
-}
-
-impl Drop for ClaimGuard<'_> {
-    fn drop(&mut self) {
-        if self.flags != 0 {
-            *self.item.init_inflight.lock() &= !self.flags;
-            self.item.init_cv.notify_all();
-        }
-    }
-}
-
 impl DexItem {
     /// Validates the dex whose header sits at `header_off` inside `image`
     /// and builds its base tables (`InitBaseCache`). Fails with
@@ -257,9 +278,8 @@ impl DexItem {
             layout,
             base,
             lazy: Lazy::default(),
-            dex_flag: AtomicU32::new(0),
-            init_inflight: Mutex::new(0),
-            init_cv: Condvar::new(),
+            init_gate: FlagGate::default(),
+            cross: Cross::default(),
             #[cfg(test)]
             builds: Default::default(),
         })
@@ -289,7 +309,7 @@ impl DexItem {
 
     /// Init flags whose tables are built (`dex_flag`).
     pub fn ready_flags(&self) -> u32 {
-        self.dex_flag.load(Ordering::Acquire)
+        self.init_gate.ready()
     }
 
     /// `NeedInitCache`: whether some of `flags` is not built yet.
@@ -309,54 +329,15 @@ impl DexItem {
         if !self.need_init(flags) {
             return;
         }
-        let claimed = self.begin_init(flags);
-        if claimed != 0 {
-            let mut guard = ClaimGuard {
-                item: self,
-                flags: claimed,
-            };
-            self.init_cache(claimed);
-            guard.flags = 0;
-            self.finish_init(claimed);
+        // `BeginInitCache` / `InitCache` / `FinishInitCache` / `WaitInitCache`.
+        let claim = self.init_gate.begin(flags);
+        if claim.flags() != 0 {
+            self.init_cache(claim.flags());
+            claim.finish();
             // Task 13 hook: C++ builds the inverted string index here when
-            // `claimed & K_USING_STRING != 0` (`EnsureInvertedStrings`).
+            // the claimed flags hold `K_USING_STRING` (`EnsureInvertedStrings`).
         }
-        self.wait_init(flags);
-    }
-
-    /// `BeginInitCache`: claims the flags of `flags` that are missing, or
-    /// returns 0 when all are ready. While another build is in flight it
-    /// waits, then looks again.
-    fn begin_init(&self, flags: u32) -> u32 {
-        let mut inflight = self.init_inflight.lock();
-        loop {
-            let missing = flags & !self.ready_flags();
-            if missing == 0 {
-                return 0;
-            }
-            if *inflight == 0 {
-                *inflight = missing;
-                return missing;
-            }
-            self.init_cv.wait_while(&mut inflight, |f| *f != 0);
-        }
-    }
-
-    /// `FinishInitCache`: marks `flags` ready and releases the claim.
-    fn finish_init(&self, flags: u32) {
-        {
-            let mut inflight = self.init_inflight.lock();
-            self.dex_flag.fetch_or(flags, Ordering::Release);
-            *inflight &= !flags;
-        }
-        self.init_cv.notify_all();
-    }
-
-    /// `WaitInitCache`: blocks until every flag of `flags` is ready.
-    fn wait_init(&self, flags: u32) {
-        let mut inflight = self.init_inflight.lock();
-        self.init_cv
-            .wait_while(&mut inflight, |_| self.ready_flags() & flags != flags);
+        self.init_gate.wait(flags);
     }
 
     #[cfg(test)]
@@ -633,6 +614,86 @@ impl DexItem {
     /// kParamAnnotation: per-parameter annotation set offsets by method idx.
     pub fn method_parameter_annotations(&self) -> Option<&CompactIdIndex<u32>> {
         self.lazy.method_parameter_annotations.get()
+    }
+
+    // ---- cross-dex tables (built by `DexKit`, see `xref`) ---------------------
+
+    /// `dex_cross_flag` and its claims.
+    pub(crate) fn cross_gate(&self) -> &FlagGate {
+        &self.cross.gate
+    }
+
+    /// Cross-ref flags whose bindings are built (`dex_cross_flag`).
+    pub fn cross_ready_flags(&self) -> u32 {
+        self.cross.gate.ready()
+    }
+
+    /// `method_cross_info[idx]`: `(dex_id, method_idx)` of the definition of method `idx`, a
+    /// method of a type another dex defines. `None` until the `K_CALLER_METHOD` bindings are
+    /// built, for a method of a type defined here, and for one the binding did not match.
+    #[inline]
+    pub fn method_cross_info(&self, idx: u32) -> Option<(u16, u32)> {
+        *self.cross.method_cross_info.get()?.get(idx as usize)?
+    }
+
+    /// `field_cross_info[idx]`, like [`DexItem::method_cross_info`] for the
+    /// `K_FIELD_IDENTITY` bindings.
+    #[inline]
+    pub fn field_cross_info(&self, idx: u32) -> Option<(u16, u32)> {
+        *self.cross.field_cross_info.get()?.get(idx as usize)?
+    }
+
+    /// Publishes what `PutCrossRef` computed for this dex.
+    pub(crate) fn publish_cross_ref(
+        &self,
+        methods: Option<CrossBindings>,
+        fields: Option<CrossBindings>,
+    ) {
+        if let Some((info, work)) = methods {
+            self.cross.pending_method_work.lock().extend(work);
+            let _ = self.cross.method_cross_info.set(info);
+        }
+        if let Some((info, work)) = fields {
+            self.cross.pending_field_work.lock().extend(work);
+            let _ = self.cross.field_cross_info.set(info);
+        }
+    }
+
+    /// The pending caller (`fields == false`) or field work items, in push order.
+    pub(crate) fn pending_work(&self, fields: bool) -> Vec<AggregateWork> {
+        if fields {
+            self.cross.pending_field_work.lock().clone()
+        } else {
+            self.cross.pending_method_work.lock().clone()
+        }
+    }
+
+    /// Publishes the aggregated caller rows and drops the consumed work items.
+    pub(crate) fn publish_callers(&self, callers: CompactMethodIndex) {
+        let _ = self.cross.method_caller_ids.set(callers);
+        std::mem::take(&mut *self.cross.pending_method_work.lock());
+    }
+
+    /// Publishes the aggregated field reader / writer rows and drops the consumed work items.
+    pub(crate) fn publish_field_rw(&self, get: CompactMethodIndex, put: CompactMethodIndex) {
+        let _ = self.cross.field_get_method_ids.set(get);
+        let _ = self.cross.field_put_method_ids.set(put);
+        std::mem::take(&mut *self.cross.pending_field_work.lock());
+    }
+
+    /// Aggregated `method_caller_ids`: every `(dex, method)` invoking each method of this dex.
+    pub fn method_callers(&self) -> Option<&CompactMethodIndex> {
+        self.cross.method_caller_ids.get()
+    }
+
+    /// Aggregated `field_get_method_ids`: every `(dex, method)` reading each field.
+    pub fn field_get_methods(&self) -> Option<&CompactMethodIndex> {
+        self.cross.field_get_method_ids.get()
+    }
+
+    /// Aggregated `field_put_method_ids`: every `(dex, method)` writing each field.
+    pub fn field_put_methods(&self) -> Option<&CompactMethodIndex> {
+        self.cross.field_put_method_ids.get()
     }
 
     // ---- per-method getters (table when built, else read the code) ----------

@@ -75,11 +75,19 @@ for path in files:
 UNION_VEC_RE = re.compile(r'^(\s*)(\w+)\s*:\s*\[\s*(\w+)\s*\]\s*;', re.MULTILINE)
 
 
+EXPECTED_UNION_VECTORS = 2  # AnnotationEncodeArrayMatcher.values, MethodMatcher.using_numbers
+rewritten_union_vectors = []
+
+
 def _rewrite_union_vectors(match):
     indent, name, elem = match.groups()
     if elem not in unions:
         return match.group(0)
-    return f'{indent}{name}_type: [ubyte];\n{indent}{name}: [UnionVectorElement];'
+    rewritten_union_vectors.append(f'{name}: [{elem}]')
+    return (f'{indent}/// Raw type tags of `{name}`; read only through the checked accessor.\n'
+            f'{indent}{name}_type: [ubyte];\n'
+            f'{indent}/// Raw elements of `{name}`; read only through the checked accessor.\n'
+            f'{indent}{name}: [UnionVectorElement];')
 
 
 os.makedirs(RUST_OUT_DIR, exist_ok=True)
@@ -94,8 +102,17 @@ with tempfile.TemporaryDirectory() as tmp:
             content = 'include "union_vector_element.fbs";\n' + content
         with open(os.path.join(tmp, os.path.basename(path)), 'w', encoding='utf-8', newline='\n') as f:
             f.write(content)
+    if len(rewritten_union_vectors) != EXPECTED_UNION_VECTORS:
+        raise SystemExit(f'Expected {EXPECTED_UNION_VECTORS} union vector fields to rewrite for Rust, '
+                         f'found {len(rewritten_union_vectors)}: {rewritten_union_vectors}')
     with open(os.path.join(tmp, 'union_vector_element.fbs'), 'w', encoding='utf-8', newline='\n') as f:
-        f.write('namespace dexkit.schema;\n\ntable UnionVectorElement {}\n')
+        f.write('namespace dexkit.schema;\n\n'
+                '/// Placeholder element of a rewritten vector of unions.\n'
+                '///\n'
+                '/// WARNING: root verification only checks the table header. Never read the raw\n'
+                '/// fields; use `checked_values` / `checked_using_numbers` (schema/union_vec.rs),\n'
+                '/// which verify every element as the concrete table named by its tag.\n'
+                'table UnionVectorElement {}\n')
     # A single umbrella schema yields one self-contained Rust file; generating the files
     # separately with --gen-all would duplicate every included type in each output.
     umbrella = os.path.join(tmp, 'schema.fbs')

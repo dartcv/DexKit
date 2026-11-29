@@ -1,0 +1,9 @@
+{
+  "values_type": ["EncodeValueInt", "StringMatcher", "EncodeValueBoolean", "EncodeValueDouble"],
+  "values": [
+    {"value": 7},
+    {"value": "abc", "ignore_case": true},
+    {"value": true},
+    {"value": 1.5}
+  ]
+}

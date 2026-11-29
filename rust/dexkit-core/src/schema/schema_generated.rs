@@ -2320,6 +2320,11 @@ impl core::fmt::Debug for EncodeValueBoolean<'_> {
 pub enum UnionVectorElementOffset {}
 #[derive(Copy, Clone, PartialEq)]
 
+/// Placeholder element of a rewritten vector of unions.
+///
+/// WARNING: root verification only checks the table header. Never read the raw
+/// fields; use `checked_values` / `checked_using_numbers` (schema/union_vec.rs),
+/// which verify every element as the concrete table named by its tag.
 pub struct UnionVectorElement<'a> {
   pub _tab: flatbuffers::Table<'a>,
 }
@@ -3022,6 +3027,7 @@ impl<'a> AnnotationEncodeArrayMatcher<'a> {
   }
 
 
+  /// Raw type tags of `values`; read only through the checked accessor.
   #[inline]
   pub fn values_type(&self) -> Option<flatbuffers::Vector<'a, u8>> {
     // Safety:
@@ -3029,6 +3035,7 @@ impl<'a> AnnotationEncodeArrayMatcher<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'a, u8>>>(AnnotationEncodeArrayMatcher::VT_VALUES_TYPE, None)}
   }
+  /// Raw elements of `values`; read only through the checked accessor.
   #[inline]
   pub fn values(&self) -> Option<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<UnionVectorElement<'a>>>> {
     // Safety:
@@ -4652,6 +4659,7 @@ impl<'a> MethodMatcher<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<UsingFieldMatcher>>>>(MethodMatcher::VT_USING_FIELDS, None)}
   }
+  /// Raw type tags of `using_numbers`; read only through the checked accessor.
   #[inline]
   pub fn using_numbers_type(&self) -> Option<flatbuffers::Vector<'a, u8>> {
     // Safety:
@@ -4659,6 +4667,7 @@ impl<'a> MethodMatcher<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'a, u8>>>(MethodMatcher::VT_USING_NUMBERS_TYPE, None)}
   }
+  /// Raw elements of `using_numbers`; read only through the checked accessor.
   #[inline]
   pub fn using_numbers(&self) -> Option<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<UnionVectorElement<'a>>>> {
     // Safety:

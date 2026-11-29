@@ -40,3 +40,7 @@
 mod schema_generated;
 
 pub use self::schema_generated::dexkit::schema::*;
+
+mod union_vec;
+
+pub use self::union_vec::{InvalidUnionVector, MatcherValue, NumberValue};

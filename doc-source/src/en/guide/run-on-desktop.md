@@ -24,7 +24,7 @@ DexKit will use `ninja` as the default build system by default. If you need to u
 in mingw for building, you need to execute `pacman -S mingw-w64-x86_64-make`, after installation,
 you need to rename `msys64\mingw64\bin\mingw32-make.exe` to `make.exe` or add it as a shortcut,
 otherwise the build will fail due to `gradle-cmake-plugin` not finding the make command.
-Additionally, delete `generator.set(generators.ninja)` in `:dexkit/build.gradle`,
+Additionally, delete `generator.set(generators.ninja)` in `:dexkit/build.gradle.kts`,
 or modify it to `generator.set(generators.unixMakefiles)`.
 :::
 

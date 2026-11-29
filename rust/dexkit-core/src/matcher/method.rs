@@ -145,3 +145,171 @@ fn method_annotation_matches(
     let set = crate::getters::method_annotation_set(ctx.item, method_idx);
     annotations_match(ctx, set, m)
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::matcher::test_support::*;
+    use crate::schema::*;
+
+    const PLAY: &str = "Lorg/luckypray/dexkit/demo/PlayActivity;";
+
+    /// `{ name, proto_shorty, return_type, declaring_class, modifiers }`, each optional.
+    fn basic_query(
+        name: Option<&'static str>,
+        shorty: Option<&'static str>,
+        ret: Option<&'static str>,
+        declaring: Option<&'static str>,
+        modifiers: Option<(u32, MatchType)>,
+    ) -> Vec<u8> {
+        method_query(move |b| {
+            let method_name = name.map(|n| eq(b, n));
+            let proto_shorty = shorty.map(|s| b.create_string(s));
+            let return_type = ret.map(|r| class_named(b, r));
+            let declaring_class = declaring.map(|d| class_named(b, d));
+            let modifiers = modifiers.map(|(flags, match_type)| {
+                AccessFlagsMatcher::create(b, &AccessFlagsMatcherArgs { flags, match_type })
+            });
+            MethodMatcher::create(
+                b,
+                &MethodMatcherArgs {
+                    method_name,
+                    proto_shorty,
+                    return_type,
+                    declaring_class,
+                    modifiers,
+                    ..Default::default()
+                },
+            )
+        })
+    }
+
+    #[test]
+    fn name_proto_return_declaring_and_modifiers() {
+        let kit = demo();
+        let (item, on_create) = method_in(kit, PLAY, "onCreate");
+        let hit = |q: &[u8]| method_hit(kit, &item, on_create, q);
+        let play = "org.luckypray.dexkit.demo.PlayActivity";
+        assert!(hit(&basic_query(
+            Some("onCreate"),
+            Some("VL"),
+            Some("void"),
+            Some(play),
+            None
+        )));
+        assert!(!hit(&basic_query(Some("onStart"), None, None, None, None)));
+        assert!(!hit(&basic_query(None, Some("V"), None, None, None)));
+        assert!(!hit(&basic_query(None, None, Some("int"), None, None)));
+        assert!(!hit(&basic_query(
+            None,
+            None,
+            None,
+            Some("android.app.Activity"),
+            None
+        )));
+        // `protected` in the source; R8 made it `public` (0x1) in the demo.
+        assert!(hit(&basic_query(
+            None,
+            None,
+            None,
+            None,
+            Some((0x1, MatchType::Contains))
+        )));
+        assert!(!hit(&basic_query(
+            None,
+            None,
+            None,
+            None,
+            Some((0x4, MatchType::Contains))
+        )));
+        assert!(hit(&basic_query(
+            None,
+            None,
+            None,
+            None,
+            Some((0x1, MatchType::Equal))
+        )));
+        assert!(!hit(&basic_query(
+            None,
+            None,
+            None,
+            None,
+            Some((0x9, MatchType::Equal))
+        )));
+    }
+
+    #[test]
+    fn logical_groups() {
+        let kit = demo();
+        let (item, on_create) = method_in(kit, PLAY, "onCreate");
+        let group = |all: &'static [&'static str],
+                     any: &'static [&'static str],
+                     none: &'static [&'static str]| {
+            method_query(move |b| {
+                let mut list = |names: &[&str]| {
+                    (!names.is_empty()).then(|| {
+                        let v: Vec<_> = names.iter().map(|n| method_named(b, n)).collect();
+                        b.create_vector(&v)
+                    })
+                };
+                let all_of = list(all);
+                let any_of = list(any);
+                let none_of = list(none);
+                MethodMatcher::create(
+                    b,
+                    &MethodMatcherArgs {
+                        all_of,
+                        any_of,
+                        none_of,
+                        ..Default::default()
+                    },
+                )
+            })
+        };
+        let hit = |q: &[u8]| method_hit(kit, &item, on_create, q);
+        assert!(hit(&group(&["onCreate"], &["x", "onCreate"], &["x"])));
+        assert!(!hit(&group(&["onCreate", "x"], &[], &[])));
+        assert!(!hit(&group(&[], &["x", "y"], &[])));
+        assert!(!hit(&group(&[], &[], &["onCreate"])));
+    }
+
+    #[test]
+    fn method_ref_of_another_dex_is_matched_at_its_definition() {
+        let kit = multidex();
+        // classes.dex refers to p2.Helper.staticCall (int) -> int, defined in classes2.dex,
+        // whose code reads `Helper.sField`.
+        let (main, _) = class_in(kit, "Lp1/Main;");
+        let dex = main.dex();
+        let idx = (0..dex.method_count() as u32)
+            .find(|&m| {
+                let id = dex.try_method(m).unwrap();
+                main.type_name(u32::from(id.class_idx)) == b"Lp2/Helper;"
+                    && main.string(id.name_idx) == b"staticCall"
+            })
+            .expect("Main's dex refers to Helper.staticCall");
+        let (definer, _) = class_in(kit, "Lp2/Helper;");
+        assert_eq!(
+            main.method_cross_info(idx).map(|(d, _)| d),
+            Some(definer.id())
+        );
+        assert!(main.method_code(idx).is_none());
+        let reads = |using_type| {
+            method_query(move |b| {
+                let field = Some(field_typed(b, "int"));
+                let uses =
+                    UsingFieldMatcher::create(b, &UsingFieldMatcherArgs { field, using_type });
+                let using_fields = Some(b.create_vector(&[uses]));
+                let method_name = Some(eq(b, "staticCall"));
+                MethodMatcher::create(
+                    b,
+                    &MethodMatcherArgs {
+                        method_name,
+                        using_fields,
+                        ..Default::default()
+                    },
+                )
+            })
+        };
+        assert!(method_hit(kit, &main, idx, &reads(UsingType::Get)));
+        assert!(!method_hit(kit, &main, idx, &reads(UsingType::Put)));
+    }
+}

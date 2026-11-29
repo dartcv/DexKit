@@ -22,7 +22,7 @@
 //!
 //! Every symbol and Java signature mirrors `dexkit/src/main/cpp/native-bridge.cpp`
 //! and the `external fun` declarations in `DexKitBridge.kt`. The loading,
-//! lifecycle and configuration entry points are implemented; the rest still
+//! lifecycle, class-loader and configuration entry points are implemented; the rest still
 //! throw `IllegalStateException("not implemented")`.
 
 use std::collections::HashMap;
@@ -36,6 +36,7 @@ use jni::objects::{JByteArray, JClass, JLongArray, JObject, JObjectArray, JStrin
 use jni::sys::{jboolean, jbyteArray, jint, jintArray, jlong, jobjectArray};
 use jni::JNIEnv;
 
+use crate::classloader::init_by_class_loader;
 use crate::exceptions::{guard, guard_obj, jni_fail, JniFail};
 
 /// Process-global table of live engines, keyed by the token handed to Java.
@@ -210,7 +211,8 @@ jni_exports! {
         => |env| init_by_path(env, &apk_path);
     val fn Java_org_luckypray_dexkit_DexKitBridge_nativeInitDexKitByBytesArray(dex_bytes_array: JObjectArray) -> jlong
         => |env| init_by_bytes_array(env, &dex_bytes_array);
-    val fn Java_org_luckypray_dexkit_DexKitBridge_nativeInitDexKitByClassLoader(_loader: JObject, _use_memory_dex_file: jboolean) -> jlong;
+    val fn Java_org_luckypray_dexkit_DexKitBridge_nativeInitDexKitByClassLoader(loader: JObject, use_memory_dex_file: jboolean) -> jlong
+        => |env| init_by_class_loader(env, &loader, use_memory_dex_file != 0);
     val fn Java_org_luckypray_dexkit_DexKitBridge_nativeSetThreadNum(ptr: jlong, thread_num: jint) -> ()
         => |_| set_thread_num(ptr, thread_num);
     val fn Java_org_luckypray_dexkit_DexKitBridge_nativeSetMaxConcurrentQueries(ptr: jlong, max_concurrent_queries: jint) -> ()

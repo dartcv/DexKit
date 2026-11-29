@@ -38,6 +38,8 @@ pub enum JniFail {
     Core(Error),
     /// An invalid native state; thrown as `IllegalStateException`.
     State(&'static str),
+    /// Like [`JniFail::State`] with a message built at run time.
+    StateMsg(String),
     /// An invalid argument or malformed query; thrown as `IllegalArgumentException`.
     Arg(String),
     /// A failed JNI call; thrown as `RuntimeException` unless an exception is
@@ -63,6 +65,7 @@ impl JniFail {
         match self {
             JniFail::Core(e) => (ILLEGAL_STATE, e.message()),
             JniFail::State(m) => (ILLEGAL_STATE, m),
+            JniFail::StateMsg(m) => (ILLEGAL_STATE, m),
             JniFail::Arg(m) => (ILLEGAL_ARGUMENT, m),
             JniFail::Jni(m) | JniFail::Panic(m) => (RUNTIME, m),
         }
@@ -150,6 +153,7 @@ mod tests {
                 ILLEGAL_STATE,
                 "not implemented",
             ),
+            (JniFail::StateMsg("owned".into()), ILLEGAL_STATE, "owned"),
             (JniFail::Arg("bad".into()), ILLEGAL_ARGUMENT, "bad"),
             (JniFail::Jni("jni".into()), RUNTIME, "jni"),
             (JniFail::Panic("boom".into()), RUNTIME, "boom"),

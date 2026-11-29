@@ -25,6 +25,7 @@ use std::ffi::c_void;
 use jni::sys::{jint, JNI_VERSION_1_6};
 
 pub mod bridge;
+mod classloader;
 pub mod exceptions;
 mod logging;
 

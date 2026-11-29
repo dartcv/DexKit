@@ -194,6 +194,15 @@ int dk_build_candidates(void *dk, int dex_index, const uint8_t *const *keywords,
                         const uint32_t *group_offsets, const uint32_t *group_keywords,
                         size_t group_count, int classes, dk_buf *out);
 
+// `InitDexCache(flags)`.
+int dk_init_cache(void *dk, uint32_t flags);
+
+// `DexItem::IsAnnotationsMatched` of dex `dex_index` on the class (kind 0, by type idx), field
+// (1) or method (2) annotation sets `idxs`, against `matcher()->annotations()` of the
+// `FindClass` query `query`, under one query context. `out[i]` is 1 for a match.
+int dk_match_annotations(void *dk, int dex_index, int kind, const uint32_t *idxs, size_t count,
+                         const uint8_t *query, size_t len, uint8_t *out);
+
 #ifdef __cplusplus
 }
 #endif

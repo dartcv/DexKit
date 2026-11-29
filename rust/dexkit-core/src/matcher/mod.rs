@@ -34,10 +34,12 @@
 //!   carries an unknown tag ([`MatchError::UnionVector`], [`MatchError::UnknownTag`], ruling
 //!   R33);
 //! - matchers nested deeper than [`MAX_MATCHER_DEPTH`] ([`MatchError::TooDeep`], ruling R11).
-//!   Each recursive matcher (annotation, encode array, class, field, method) takes one level.
-//!   `analyze` walks the same tree with one level per matcher table and the same bound, so a
-//!   query it accepted never reaches this error; the bound here is the backstop for callers
-//!   that match without analysing first.
+//!   Each recursive matcher (annotation, encode array, class, field, method) takes one level;
+//!   a cross-dex redirect takes none. `analyze` takes at least one level for each of these
+//!   matcher tables (and more for the lists between them) under the same bound, so a path it
+//!   walked never reaches this error here; the bound is the backstop for paths `analyze` does
+//!   not walk (e.g. the method values of annotation elements) and for callers that match
+//!   without analysing first.
 //!
 //! The find entry points map every `MatchError` to `IllegalArgumentException` (a malformed
 //! query), like a FlatBuffers verification failure.

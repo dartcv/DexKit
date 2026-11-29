@@ -23,6 +23,7 @@
 pub mod backend;
 pub mod compare;
 pub mod cpp;
+pub mod cpp_matcher;
 pub mod cpp_strings;
 pub mod normalize;
 pub mod rust;

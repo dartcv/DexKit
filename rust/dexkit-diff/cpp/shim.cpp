@@ -638,4 +638,40 @@ int dk_build_candidates(void *dk, int dex_index, const uint8_t *const *keywords,
     }
 }
 
+int dk_init_cache(void *dk, uint32_t flags) {
+    try {
+        static_cast<dexkit::DexKit *>(dk)->InitDexCache(flags);
+        return DK_OK;
+    } catch (...) {
+        return DK_EXCEPTION;
+    }
+}
+
+int dk_match_annotations(void *dk, int dex_index, int kind, const uint32_t *idxs, size_t count,
+                         const uint8_t *query, size_t len, uint8_t *out) {
+    try {
+        auto *kit = static_cast<dexkit::DexKit *>(dk);
+        if (dex_index < 0 || dex_index >= kit->GetDexNum()) return DK_BAD_INPUT;
+        if (kind < 0 || kind > 2) return DK_BAD_KIND;
+        auto buf = Copy(query, len);
+        if (!VerifyRoot<dexkit::schema::FindClass>(buf)) return DK_UNVERIFIED;
+        auto *root = flatbuffers::GetRoot<dexkit::schema::FindClass>(buf.data());
+        auto *matcher = root->matcher() == nullptr ? nullptr : root->matcher()->annotations();
+        auto *item = kit->GetDexItem(static_cast<uint16_t>(dex_index));
+        const auto &sets = kind == 0 ? item->class_annotations
+                         : kind == 1 ? item->field_annotations
+                                     : item->method_annotations;
+        // The matcher caches (GetMatcherCache) live in the current query context.
+        dexkit::QueryContext context(dexkit::QueryKind::FindClass);
+        dexkit::QueryContext::ScopedBinding binding(context);
+        for (size_t i = 0; i < count; ++i) {
+            if (idxs[i] >= sets.size()) return DK_BAD_INPUT;
+            out[i] = item->IsAnnotationsMatched(sets[idxs[i]], matcher) ? 1 : 0;
+        }
+        return DK_OK;
+    } catch (...) {
+        return DK_EXCEPTION;
+    }
+}
+
 } // extern "C"

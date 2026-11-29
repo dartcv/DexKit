@@ -60,9 +60,15 @@ pub fn field_matches(
     let ctx = ctx.nested()?;
     if let Some((dex_id, idx)) = ctx.item.field_cross_info(field_idx) {
         if let Some(declared) = ctx.kit.dex_item(dex_id) {
-            return field_matches(&ctx.on(&declared), idx, Some(m));
+            // The definition is not bound again there; the redirect takes no extra level.
+            return field_matches_here(&ctx.on(&declared), idx, m);
         }
     }
+    field_matches_here(&ctx, field_idx, m)
+}
+
+/// The body of `IsFieldMatched` after the cross-dex redirect.
+fn field_matches_here(ctx: &MatchCtx<'_>, field_idx: u32, m: FieldMatcher<'_>) -> MatchResult {
     if let Some(name) = unported(&m) {
         return Err(MatchError::Unported(name));
     }
@@ -79,25 +85,25 @@ pub fn field_matches(
     {
         return Ok(false);
     }
-    if !class_matches(&ctx, u32::from(field.class_idx), m.declaring_class())? {
+    if !class_matches(ctx, u32::from(field.class_idx), m.declaring_class())? {
         return Ok(false);
     }
-    if !class_matches(&ctx, u32::from(field.type_idx), m.type_class())? {
+    if !class_matches(ctx, u32::from(field.type_idx), m.type_class())? {
         return Ok(false);
     }
-    if !field_annotation_matches(&ctx, field_idx, m.annotations())? {
+    if !field_annotation_matches(ctx, field_idx, m.annotations())? {
         return Ok(false);
     }
     if !has_logical_groups(&m) {
         return Ok(true);
     }
-    if !match_all_of(m.all_of(), |f| field_matches(&ctx, field_idx, Some(f)))? {
+    if !match_all_of(m.all_of(), |f| field_matches(ctx, field_idx, Some(f)))? {
         return Ok(false);
     }
-    if !match_any_of(m.any_of(), |f| field_matches(&ctx, field_idx, Some(f)))? {
+    if !match_any_of(m.any_of(), |f| field_matches(ctx, field_idx, Some(f)))? {
         return Ok(false);
     }
-    if !match_none_of(m.none_of(), |f| field_matches(&ctx, field_idx, Some(f)))? {
+    if !match_none_of(m.none_of(), |f| field_matches(ctx, field_idx, Some(f)))? {
         return Ok(false);
     }
     Ok(true)

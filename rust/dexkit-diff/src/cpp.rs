@@ -101,7 +101,7 @@ impl fmt::Display for CppError {
 
 impl std::error::Error for CppError {}
 
-fn status_to_error(status: c_int) -> CppError {
+pub(crate) fn status_to_error(status: c_int) -> CppError {
     match status {
         -1 => CppError::BadKind,
         -2 => CppError::BadInput,

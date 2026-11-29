@@ -70,14 +70,22 @@ pub fn class_matches(
     };
     let ctx = ctx.nested()?;
     let item = ctx.item;
-    let defined = item.is_type_defined(type_idx);
-    if !defined {
+    if !item.is_type_defined(type_idx) {
         if let Some((dex_id, idx)) = ctx.kit.class_decl(item.type_name(type_idx)) {
             if let Some(declared) = ctx.kit.dex_item(dex_id) {
-                return class_matches(&ctx.on(&declared), idx, Some(m));
+                // The declaring dex defines it, so C++ does not redirect again there; the
+                // redirect takes no extra level.
+                return class_matches_here(&ctx.on(&declared), idx, m);
             }
         }
     }
+    class_matches_here(&ctx, type_idx, m)
+}
+
+/// The body of `IsClassMatched` after the cross-dex redirect.
+fn class_matches_here(ctx: &MatchCtx<'_>, type_idx: u32, m: ClassMatcher<'_>) -> MatchResult {
+    let item = ctx.item;
+    let defined = item.is_type_defined(type_idx);
     if let Some(name) = unported(&m) {
         return Err(MatchError::Unported(name));
     }
@@ -95,19 +103,19 @@ pub fn class_matches(
     {
         return Ok(false);
     }
-    if !class_annotation_matches(&ctx, type_idx, m.annotations())? {
+    if !class_annotation_matches(ctx, type_idx, m.annotations())? {
         return Ok(false);
     }
     if !has_logical_groups(&m) {
         return Ok(true);
     }
-    if !match_all_of(m.all_of(), |c| class_matches(&ctx, type_idx, Some(c)))? {
+    if !match_all_of(m.all_of(), |c| class_matches(ctx, type_idx, Some(c)))? {
         return Ok(false);
     }
-    if !match_any_of(m.any_of(), |c| class_matches(&ctx, type_idx, Some(c)))? {
+    if !match_any_of(m.any_of(), |c| class_matches(ctx, type_idx, Some(c)))? {
         return Ok(false);
     }
-    if !match_none_of(m.none_of(), |c| class_matches(&ctx, type_idx, Some(c)))? {
+    if !match_none_of(m.none_of(), |c| class_matches(ctx, type_idx, Some(c)))? {
         return Ok(false);
     }
     Ok(true)

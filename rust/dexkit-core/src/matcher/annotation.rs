@@ -67,6 +67,10 @@ pub fn annotation_matches(
     let target_element_types = m.target_element_types();
     if target_element_types.is_some() || policy.0 != 0 {
         let item = ctx.item;
+        // `class_annotations[type]` is null for a type of another dex.
+        if !item.is_type_defined(annotation.type_idx) {
+            return Ok(false);
+        }
         let Some(class_annotations) =
             crate::getters::class_annotation_set(item, annotation.type_idx)
         else {

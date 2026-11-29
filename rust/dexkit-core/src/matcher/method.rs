@@ -72,9 +72,15 @@ pub fn method_matches(
     let ctx = ctx.nested()?;
     if let Some((dex_id, idx)) = ctx.item.method_cross_info(method_idx) {
         if let Some(declared) = ctx.kit.dex_item(dex_id) {
-            return method_matches(&ctx.on(&declared), idx, Some(m));
+            // The definition is not bound again there; the redirect takes no extra level.
+            return method_matches_here(&ctx.on(&declared), idx, m);
         }
     }
+    method_matches_here(&ctx, method_idx, m)
+}
+
+/// The body of `IsMethodMatched` after the cross-dex redirect.
+fn method_matches_here(ctx: &MatchCtx<'_>, method_idx: u32, m: MethodMatcher<'_>) -> MatchResult {
     if let Some(name) = unported(&m) {
         return Err(MatchError::Unported(name));
     }
@@ -92,10 +98,10 @@ pub fn method_matches(
     {
         return Ok(false);
     }
-    if !class_matches(&ctx, u32::from(method.class_idx), m.declaring_class())? {
+    if !class_matches(ctx, u32::from(method.class_idx), m.declaring_class())? {
         return Ok(false);
     }
-    if !method_annotation_matches(&ctx, method_idx, m.annotations())? {
+    if !method_annotation_matches(ctx, method_idx, m.annotations())? {
         return Ok(false);
     }
     let Some(proto) = dex.try_proto(u32::from(method.proto_idx)) else {
@@ -104,22 +110,22 @@ pub fn method_matches(
     if !proto_shorty_matches(item, proto.shorty_idx, m.proto_shorty()) {
         return Ok(false);
     }
-    if !class_matches(&ctx, proto.return_type_idx, m.return_type())? {
+    if !class_matches(ctx, proto.return_type_idx, m.return_type())? {
         return Ok(false);
     }
-    if !using_numbers_match(&ctx, method_idx, &m)? {
+    if !using_numbers_match(ctx, method_idx, &m)? {
         return Ok(false);
     }
     if !has_logical_groups(&m) {
         return Ok(true);
     }
-    if !match_all_of(m.all_of(), |x| method_matches(&ctx, method_idx, Some(x)))? {
+    if !match_all_of(m.all_of(), |x| method_matches(ctx, method_idx, Some(x)))? {
         return Ok(false);
     }
-    if !match_any_of(m.any_of(), |x| method_matches(&ctx, method_idx, Some(x)))? {
+    if !match_any_of(m.any_of(), |x| method_matches(ctx, method_idx, Some(x)))? {
         return Ok(false);
     }
-    if !match_none_of(m.none_of(), |x| method_matches(&ctx, method_idx, Some(x)))? {
+    if !match_none_of(m.none_of(), |x| method_matches(ctx, method_idx, Some(x)))? {
         return Ok(false);
     }
     Ok(true)

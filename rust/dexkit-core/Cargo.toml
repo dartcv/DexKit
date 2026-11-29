@@ -8,6 +8,7 @@ license.workspace = true
 internal-metrics = []
 
 [dependencies]
+flatbuffers = "=23.5.26"
 memmap2 = "0.9"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 thiserror = "2"

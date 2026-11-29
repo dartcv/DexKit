@@ -3,6 +3,7 @@ import re
 import subprocess
 from pathlib import Path
 import shutil
+import tempfile
 
 SCHEMA_DIR = Path(__file__).resolve().parent
 os.chdir(SCHEMA_DIR)
@@ -18,6 +19,7 @@ if version != f"flatc version {FLATC_VERSION}":
 KOTLIN_OUT_DIR = '../dexkit/src/main/java/org/luckypray'
 KOTLIN_ALIAS_OUT_DIR = '../dexkit/src/main/java/org/luckypray/dexkit'
 CPP_OUT_DIR = '../Core/dexkit/include/schema'
+RUST_OUT_DIR = '../rust/dexkit-core/src/schema'
 
 
 files = []
@@ -58,3 +60,46 @@ for dir, _, _files in os.walk(f"{KOTLIN_OUT_DIR}/dexkit/schema"):
 
 # c++
 subprocess.run([FLATC, '--cpp', '--cpp-std', 'c++17', '--scoped-enums', '--no-emit-min-max-enum-values', '-o', CPP_OUT_DIR] + sorted(files), check=True)
+
+# rust
+# flatc 23.5.26 refuses to generate Rust for vectors of unions. The wire format of a vector
+# of unions is two parallel vectors (`<name>_type: [ubyte]` followed by `<name>: [offset]`),
+# so the Rust schema copy rewrites each `<name>: [Union]` field into exactly that pair, using
+# an empty `UnionVectorElement` table as the generic offset target. Field order, and thus
+# vtable slots, stay identical to the original schema.
+UNION_RE = re.compile(r'^\s*union\s+(\w+)', re.MULTILINE)
+unions = set()
+for path in files:
+    with open(path, 'r', encoding='utf-8') as f:
+        unions.update(UNION_RE.findall(f.read()))
+UNION_VEC_RE = re.compile(r'^(\s*)(\w+)\s*:\s*\[\s*(\w+)\s*\]\s*;', re.MULTILINE)
+
+
+def _rewrite_union_vectors(match):
+    indent, name, elem = match.groups()
+    if elem not in unions:
+        return match.group(0)
+    return f'{indent}{name}_type: [ubyte];\n{indent}{name}: [UnionVectorElement];'
+
+
+os.makedirs(RUST_OUT_DIR, exist_ok=True)
+for stale in Path(RUST_OUT_DIR).glob('*_generated.rs'):
+    stale.unlink()
+with tempfile.TemporaryDirectory() as tmp:
+    for path in sorted(files):
+        with open(path, 'r', encoding='utf-8') as f:
+            original = f.read()
+        content = UNION_VEC_RE.sub(_rewrite_union_vectors, original)
+        if content != original:
+            content = 'include "union_vector_element.fbs";\n' + content
+        with open(os.path.join(tmp, os.path.basename(path)), 'w', encoding='utf-8', newline='\n') as f:
+            f.write(content)
+    with open(os.path.join(tmp, 'union_vector_element.fbs'), 'w', encoding='utf-8', newline='\n') as f:
+        f.write('namespace dexkit.schema;\n\ntable UnionVectorElement {}\n')
+    # A single umbrella schema yields one self-contained Rust file; generating the files
+    # separately with --gen-all would duplicate every included type in each output.
+    umbrella = os.path.join(tmp, 'schema.fbs')
+    with open(umbrella, 'w', encoding='utf-8', newline='\n') as f:
+        for path in sorted(files):
+            f.write(f'include "{os.path.basename(path)}";\n')
+    subprocess.run([FLATC, '--rust', '--gen-all', '-o', RUST_OUT_DIR, umbrella], check=True)

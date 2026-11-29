@@ -20,4 +20,5 @@
 
 pub mod error;
 pub mod mmap;
+pub mod schema;
 pub mod zip;

@@ -17,3 +17,7 @@
 // along with this program. If not, see
 // <https://www.gnu.org/licenses/>.
 // <https://github.com/LuckyPray/DexKit/blob/master/LICENSE>.
+
+pub mod error;
+pub mod mmap;
+pub mod zip;

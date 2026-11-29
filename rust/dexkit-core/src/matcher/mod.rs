@@ -57,6 +57,8 @@ pub mod parameters;
 pub mod using;
 
 #[cfg(test)]
+mod stack_tests;
+#[cfg(test)]
 mod test_support;
 #[cfg(test)]
 mod tests;
@@ -98,6 +100,8 @@ impl<'q> MatchCtx<'q> {
 
     /// The context of a nested matcher: one level deeper, an error past [`MAX_MATCHER_DEPTH`].
     pub(crate) fn nested(&self) -> Result<Self, MatchError> {
+        #[cfg(test)]
+        stack_probe::record();
         if self.depth >= MAX_MATCHER_DEPTH {
             return Err(MatchError::TooDeep);
         }
@@ -118,6 +122,39 @@ impl<'q> MatchCtx<'q> {
             cache: self.cache,
             depth: self.depth,
         }
+    }
+}
+
+/// The lowest stack address a nested matcher was entered at, per thread (test builds only):
+/// how much stack the deepest matchers take.
+#[cfg(test)]
+pub(crate) mod stack_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LOW: Cell<usize> = const { Cell::new(usize::MAX) };
+    }
+
+    #[inline(never)]
+    pub(crate) fn here() -> usize {
+        let probe = 0u8;
+        std::hint::black_box(&probe) as *const u8 as usize
+    }
+
+    #[inline(never)]
+    pub(crate) fn record() {
+        let at = here();
+        LOW.with(|low| low.set(low.get().min(at)));
+    }
+
+    /// Resets the low mark and returns the current stack address.
+    pub(crate) fn reset() -> usize {
+        LOW.with(|low| low.set(usize::MAX));
+        here()
+    }
+
+    pub(crate) fn low() -> usize {
+        LOW.with(Cell::get)
     }
 }
 

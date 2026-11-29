@@ -18,6 +18,7 @@
 // <https://www.gnu.org/licenses/>.
 // <https://github.com/LuckyPray/DexKit/blob/master/LICENSE>.
 
+pub mod analyze;
 pub mod dex;
 pub mod dex_item;
 pub mod dexkit;

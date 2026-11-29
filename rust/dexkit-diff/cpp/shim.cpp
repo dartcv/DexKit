@@ -60,6 +60,7 @@
 #include <vector>
 
 #include "dexkit.h"
+#include "analyze.h"
 
 namespace {
 
@@ -374,6 +375,62 @@ int dk_verify(int kind, const uint8_t *input, size_t len) {
         return VerifyQuery(kind, Copy(input, len)) ? 1 : 0;
     } catch (...) {
         return 0;
+    }
+}
+
+uint32_t dk_analyze(int kind, const uint8_t *input, size_t len, dk_buf *declared) {
+    if (!IsQueryKind(kind)) {
+        return UINT32_MAX;
+    }
+    try {
+        auto buf = Copy(input, len);
+        if (!VerifyQuery(kind, buf)) {
+            return UINT32_MAX;
+        }
+        using namespace dexkit::schema;
+        // The prologue of DexKit::FindClass / FindMethod / FindField / BatchFind*.
+        dexkit::AnalyzeRet ret;
+        bool composite = false;
+        switch (kind) {
+            case DK_FIND_CLASS: {
+                auto matcher = flatbuffers::GetRoot<FindClass>(buf.data())->matcher();
+                ret = dexkit::Analyze(matcher, 1);
+                composite = dexkit::HasComposite(matcher);
+                break;
+            }
+            case DK_FIND_METHOD: {
+                auto matcher = flatbuffers::GetRoot<FindMethod>(buf.data())->matcher();
+                ret = dexkit::Analyze(matcher, 1);
+                composite = dexkit::HasComposite(matcher);
+                break;
+            }
+            case DK_FIND_FIELD: {
+                auto matcher = flatbuffers::GetRoot<FindField>(buf.data())->matcher();
+                ret = dexkit::Analyze(matcher, 1);
+                composite = dexkit::HasComposite(matcher);
+                break;
+            }
+            default:
+                ret.need_flags = dexkit::kUsingString;
+                break;
+        }
+        if (composite) {
+            ret.declare_class.clear();
+        }
+        if (declared != nullptr) {
+            std::vector<uint8_t> out;
+            PutU32(out, static_cast<uint32_t>(ret.declare_class.size()));
+            for (auto name: ret.declare_class) {
+                PutU32(out, static_cast<uint32_t>(name.size()));
+                out.insert(out.end(), name.begin(), name.end());
+            }
+            if (Emit(out.data(), out.size(), declared) != DK_OK) {
+                return UINT32_MAX;
+            }
+        }
+        return ret.need_flags;
+    } catch (...) {
+        return UINT32_MAX;
     }
 }
 

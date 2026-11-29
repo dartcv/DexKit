@@ -132,6 +132,13 @@ void dk_set_thread_num(void *dk, int num);
 // Returns 1 when the buffer verifies, 0 when it does not, DK_BAD_KIND for any other kind.
 int dk_verify(int kind, const uint8_t *input, size_t len);
 
+// Runs the query analysis of the Find*/BatchFind* entry points (`Analyze` + `HasComposite`, or
+// the fixed kUsingString of the batch queries) on a query buffer of `kind`. Returns the init
+// flags the query enters with, or UINT32_MAX for a bad kind or a buffer that does not verify.
+// When `declared` is not NULL it receives the declared classes as a u32 count followed by
+// length-prefixed strings; free it with dk_free.
+uint32_t dk_analyze(int kind, const uint8_t *input, size_t len, dk_buf *declared);
+
 #ifdef __cplusplus
 }
 #endif

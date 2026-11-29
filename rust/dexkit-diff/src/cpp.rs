@@ -69,6 +69,7 @@ extern "C" {
     fn dk_free(buf: *mut DkBuf);
     fn dk_set_thread_num(dk: *mut c_void, num: c_int);
     fn dk_verify(kind: c_int, input: *const u8, len: usize) -> c_int;
+    fn dk_analyze(kind: c_int, input: *const u8, len: usize, declared: *mut DkBuf) -> u32;
 }
 
 const DK_OK: c_int = 0;
@@ -289,4 +290,33 @@ pub fn cpp_verify(op: Op, buffer: &[u8]) -> Option<bool> {
         0 => Some(false),
         _ => None,
     }
+}
+
+/// The C++ query analysis of `op` (the five `Find*` / `BatchFind*` operations): the init flags
+/// the query enters with and its declared classes. `None` for any other operation or for a
+/// buffer the C++ verifier rejects.
+pub fn cpp_analyze(op: Op, buffer: &[u8]) -> Option<(u32, Vec<Vec<u8>>)> {
+    let mut out = DkBuf {
+        data: std::ptr::null_mut(),
+        len: 0,
+    };
+    // SAFETY: `buffer` is a valid slice for `len` bytes (the shim copies it before reading) and
+    // `out` is a valid out parameter that the shim initialises when it returns flags.
+    let flags = unsafe { dk_analyze(op.kind(), buffer.as_ptr(), buffer.len(), &mut out) };
+    if flags == u32::MAX {
+        return None;
+    }
+    // SAFETY: the shim filled `out` with `len` initialised bytes at a non-null `data`.
+    let bytes = unsafe { std::slice::from_raw_parts(out.data, out.len) }.to_vec();
+    // SAFETY: `out` was filled by `dk_analyze` and is freed exactly once.
+    unsafe { dk_free(&mut out) };
+    let u32_at = |pos: usize| u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+    let mut declared = Vec::new();
+    let mut pos = 4;
+    for _ in 0..u32_at(0) {
+        let n = u32_at(pos);
+        declared.push(bytes[pos + 4..pos + 4 + n].to_vec());
+        pos += 4 + n;
+    }
+    Some((flags, declared))
 }

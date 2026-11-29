@@ -53,7 +53,11 @@ fn matches(hay: &[u8], pat: &str, ty: T, ic: bool) -> bool {
     let got = string_matches(hay, &m);
     // The compiled predicate must agree with the one-shot function.
     let pred = StringPredicate::from_matcher(&m);
-    assert_eq!(pred.matches(hay), got, "predicate: {hay:?} {pat:?} {ty:?} {ic}");
+    assert_eq!(
+        pred.matches(hay),
+        got,
+        "predicate: {hay:?} {pat:?} {ty:?} {ic}"
+    );
     got
 }
 
@@ -189,7 +193,13 @@ fn normalize_similar_regex_like_convert_similar_regex() {
 fn oracle(hay: &[u8], pat: &[u8], ty: T, ic: bool) -> bool {
     let fold = |b: &[u8]| -> Vec<u8> {
         b.iter()
-            .map(|&c| if ic && c.is_ascii_uppercase() { c + 32 } else { c })
+            .map(|&c| {
+                if ic && c.is_ascii_uppercase() {
+                    c + 32
+                } else {
+                    c
+                }
+            })
             .collect()
     };
     let (h, p) = (fold(hay), fold(pat));
@@ -257,7 +267,7 @@ fn exhaustive_small_alphabet_matches_the_naive_oracle() {
 fn long_haystacks_use_the_substring_search_correctly() {
     let mut hay = vec![b'a'; 5000];
     hay.extend_from_slice(b"needLE");
-    hay.extend(std::iter::repeat(b'b').take(5000));
+    hay.extend(std::iter::repeat_n(b'b', 5000));
     assert!(matches(&hay, "needle", T::Contains, true));
     assert!(!matches(&hay, "needle", T::Contains, false));
     assert!(matches(&hay, "needLE", T::Contains, false));

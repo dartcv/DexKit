@@ -36,10 +36,7 @@ use crate::schema::{StringMatchType, StringMatcher};
 /// `ConvertSimilarRegex`: the pattern and match type `SimilarRegex` stands for. A leading `^` is
 /// consumed and selects `StartWith`; a trailing `$` of what is left is consumed and selects
 /// `Equal` after a `^`, else `EndWith`. Any other type is returned unchanged.
-pub fn normalize_similar_regex(
-    pattern: &[u8],
-    ty: StringMatchType,
-) -> (&[u8], StringMatchType) {
+pub fn normalize_similar_regex(pattern: &[u8], ty: StringMatchType) -> (&[u8], StringMatchType) {
     if ty != StringMatchType::SimilarRegex {
         return (pattern, ty);
     }

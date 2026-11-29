@@ -61,6 +61,9 @@
 
 #include "dexkit.h"
 #include "analyze.h"
+#include "inverted_string_index.h"
+#include "package_trie.h"
+#include "string_pool_lookup.h"
 
 namespace {
 
@@ -431,6 +434,207 @@ uint32_t dk_analyze(int kind, const uint8_t *input, size_t len, dk_buf *declared
         return ret.need_flags;
     } catch (...) {
         return UINT32_MAX;
+    }
+}
+
+// ---- string matching and string indexes ---------------------------------------------------
+
+int dk_string_match(const uint8_t *hay, size_t len, const uint8_t *matcher, size_t matcher_len) {
+    try {
+        auto buf = Copy(matcher, matcher_len);
+        if (!VerifyRoot<dexkit::schema::StringMatcher>(buf)) return DK_BAD_INPUT;
+        auto root = flatbuffers::GetRoot<dexkit::schema::StringMatcher>(buf.data());
+        return dexkit::DexItem::IsStringMatched(
+                std::string_view(reinterpret_cast<const char *>(hay), len), root) ? 1 : 0;
+    } catch (...) {
+        return DK_EXCEPTION;
+    }
+}
+
+int dk_string_match_many(const uint8_t *const *strings, const size_t *lens, size_t count,
+                         const uint8_t *matcher, size_t matcher_len, uint8_t *out) {
+    try {
+        auto buf = Copy(matcher, matcher_len);
+        if (!VerifyRoot<dexkit::schema::StringMatcher>(buf)) return DK_BAD_INPUT;
+        auto root = flatbuffers::GetRoot<dexkit::schema::StringMatcher>(buf.data());
+        for (size_t i = 0; i < count; ++i) {
+            out[i] = dexkit::DexItem::IsStringMatched(
+                    std::string_view(reinterpret_cast<const char *>(strings[i]), lens[i]), root) ? 1 : 0;
+        }
+        return DK_OK;
+    } catch (...) {
+        return DK_EXCEPTION;
+    }
+}
+
+namespace {
+
+struct StringTable {
+    const uint8_t *const *strings;
+    const size_t *lens;
+    size_t count;
+    size_t size() const { return count; }
+    std::string_view operator[](size_t i) const {
+        return {reinterpret_cast<const char *>(strings[i]), lens[i]};
+    }
+};
+
+struct Forward {
+    const uint32_t *offsets;
+    const uint32_t *ids;
+    struct Row {
+        const uint32_t *b, *e;
+        const uint32_t *begin() const { return b; }
+        const uint32_t *end() const { return e; }
+    };
+    Row operator[](size_t m) const { return {ids + offsets[m], ids + offsets[m + 1]}; }
+};
+
+struct AcHandle {
+    using Trie = acdat::AhoCorasickDoubleArrayTrie<std::string_view>;
+    std::vector<std::string> owned;
+    std::unordered_map<const char *, uint32_t> index;
+    Trie trie;
+};
+
+}  // namespace
+
+void dk_find_ids(const uint8_t *const *strings, const size_t *lens, size_t count,
+                 const uint8_t *ascii, size_t ascii_len, int prefix, size_t out[3]) {
+    StringTable table{strings, lens, count};
+    auto range = dexkit::string_pool::FindIds(
+            table, std::string_view(reinterpret_cast<const char *>(ascii), ascii_len), prefix != 0);
+    out[0] = range.begin;
+    out[1] = range.end;
+    out[2] = range.valid ? 1 : 0;
+}
+
+void *dk_inverted_build(size_t strings, size_t methods, const uint32_t *offsets, const uint32_t *ids) {
+    auto index = std::make_unique<dexkit::inverted_string::Index>();
+    if (!index->Build(strings, methods, Forward{offsets, ids}) || !index->Ready()) return nullptr;
+    return index.release();
+}
+
+size_t dk_inverted_visit(void *index, size_t begin, size_t end, uint32_t *out, size_t cap) {
+    size_t n = 0;
+    static_cast<dexkit::inverted_string::Index *>(index)->VisitRange(begin, end, [&](uint32_t m) {
+        if (n < cap) out[n] = m;
+        ++n;
+    });
+    return n;
+}
+
+size_t dk_inverted_count(void *index, size_t begin, size_t end) {
+    return static_cast<dexkit::inverted_string::Index *>(index)->CountRange(begin, end);
+}
+
+size_t dk_inverted_strings(void *index, uint32_t *out, size_t cap) {
+    size_t n = 0;
+    static_cast<dexkit::inverted_string::Index *>(index)->EachString([&](uint32_t id) {
+        if (n < cap) out[n] = id;
+        ++n;
+    });
+    return n;
+}
+
+void dk_inverted_free(void *index) {
+    delete static_cast<dexkit::inverted_string::Index *>(index);
+}
+
+void *dk_trie_new(void) { return new trie::PackageTrie(); }
+
+void dk_trie_insert(void *t, const uint8_t *word, size_t len, int is_white, int ignore_case) {
+    static_cast<trie::PackageTrie *>(t)->insert(
+            std::string_view(reinterpret_cast<const char *>(word), len), is_white != 0, ignore_case != 0);
+}
+
+int dk_trie_search(void *t, const uint8_t *word, size_t len, int ignore_case) {
+    return static_cast<trie::PackageTrie *>(t)->search(
+            std::string_view(reinterpret_cast<const char *>(word), len), ignore_case != 0);
+}
+
+void dk_trie_free(void *t) { delete static_cast<trie::PackageTrie *>(t); }
+
+void *dk_ac_new(const uint8_t *const *keywords, const size_t *lens, const uint8_t *ignore, size_t count) {
+    auto handle = std::make_unique<AcHandle>();
+    handle->owned.reserve(count);
+    std::vector<std::pair<std::string_view, bool>> input;
+    input.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        handle->owned.emplace_back(reinterpret_cast<const char *>(keywords[i]), lens[i]);
+        handle->index.emplace(handle->owned.back().data(), static_cast<uint32_t>(i));
+        input.emplace_back(std::string_view(handle->owned.back()), ignore[i] != 0);
+    }
+    acdat::Builder<std::string_view>().Build(input, &handle->trie);
+    return handle.release();
+}
+
+size_t dk_ac_parse(void *ac, const uint8_t *text, size_t len, uint32_t *out, size_t cap) {
+    auto *handle = static_cast<AcHandle *>(ac);
+    // A hit's value is a view of one of the owned keywords, so its address names the keyword.
+    auto hits = handle->trie.ParseText(std::string_view(reinterpret_cast<const char *>(text), len));
+    size_t n = 0;
+    for (const auto &hit : hits) {
+        auto found = handle->index.find(hit.value.data());
+        uint32_t index = found == handle->index.end() ? UINT32_MAX : found->second;
+        if (n < cap) {
+            out[3 * n] = static_cast<uint32_t>(hit.begin);
+            out[3 * n + 1] = static_cast<uint32_t>(hit.end);
+            out[3 * n + 2] = index;
+        }
+        ++n;
+    }
+    return n;
+}
+
+void dk_ac_free(void *ac) { delete static_cast<AcHandle *>(ac); }
+
+int dk_build_candidates(void *dk, int dex_index, const uint8_t *const *keywords, const size_t *lens,
+                        const uint8_t *ignore, const uint8_t *types, size_t keyword_count,
+                        const uint8_t *const *keys, const size_t *key_lens,
+                        const uint32_t *group_offsets, const uint32_t *group_keywords,
+                        size_t group_count, int classes, dk_buf *out) {
+    try {
+        auto *kit = static_cast<dexkit::DexKit *>(dk);
+        if (dex_index < 0 || dex_index >= kit->GetDexNum()) return DK_BAD_INPUT;
+        kit->InitDexCache(dexkit::kUsingString);
+        auto *item = kit->GetDexItem(static_cast<uint16_t>(dex_index));
+        std::vector<std::string> owned;
+        owned.reserve(keyword_count + group_count);
+        std::vector<std::pair<std::string_view, bool>> input;
+        phmap::flat_hash_map<std::string_view, dexkit::schema::StringMatchType> match_types;
+        for (size_t i = 0; i < keyword_count; ++i) {
+            owned.emplace_back(reinterpret_cast<const char *>(keywords[i]), lens[i]);
+            std::string_view word(owned.back());
+            input.emplace_back(word, ignore[i] != 0);
+            match_types[word] = static_cast<dexkit::schema::StringMatchType>(types[i]);
+        }
+        acdat::AhoCorasickDoubleArrayTrie<std::string_view> trie;
+        acdat::Builder<std::string_view>().Build(input, &trie);
+        std::map<std::string_view, std::set<std::string_view>> groups;
+        for (size_t g = 0; g < group_count; ++g) {
+            owned.emplace_back(reinterpret_cast<const char *>(keys[g]), key_lens[g]);
+            auto &set = groups[std::string_view(owned.back())];
+            for (uint32_t k = group_offsets[g]; k < group_offsets[g + 1]; ++k) {
+                set.insert(std::string_view(owned[group_keywords[k]]));
+            }
+        }
+        dexkit::DexItem::StringCandidateGroups result;
+        std::vector<uint8_t> bytes;
+        if (!item->BuildStringCandidateGroups(trie, groups, match_types, classes != 0, result)) {
+            PutU32(bytes, 0);
+        } else {
+            PutU32(bytes, 1);
+            for (const auto &[key, hits] : result) {
+                std::vector<uint32_t> ids;
+                hits.Each([&](uint32_t id) { ids.push_back(id); });
+                PutU32(bytes, static_cast<uint32_t>(ids.size()));
+                for (auto id : ids) PutU32(bytes, id);
+            }
+        }
+        return Emit(bytes.data(), bytes.size(), out);
+    } catch (...) {
+        return DK_EXCEPTION;
     }
 }
 

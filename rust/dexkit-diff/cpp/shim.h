@@ -139,6 +139,61 @@ int dk_verify(int kind, const uint8_t *input, size_t len);
 // length-prefixed strings; free it with dk_free.
 uint32_t dk_analyze(int kind, const uint8_t *input, size_t len, dk_buf *declared);
 
+// ---- string matching and string indexes (Task 13) -------------------------------------------
+//
+// Direct entry points into the C++ string machinery, so the Rust ports can be diffed without
+// running a whole query.
+
+// `DexItem::IsStringMatched(hay, matcher)` with `matcher` a finished `StringMatcher` root
+// buffer. Returns 1 / 0, or DK_BAD_INPUT when the buffer fails the C++ verifier.
+int dk_string_match(const uint8_t *hay, size_t len, const uint8_t *matcher, size_t matcher_len);
+
+// dk_string_match of one matcher against `count` strings: `out[i]` is 1 or 0. Returns DK_OK, or
+// DK_BAD_INPUT when the matcher fails the C++ verifier.
+int dk_string_match_many(const uint8_t *const *strings, const size_t *lens, size_t count,
+                         const uint8_t *matcher, size_t matcher_len, uint8_t *out);
+
+// `string_pool::FindIds` over `count` strings (which must follow the DEX ordering contract).
+// Fills `out` with begin, end and `valid`.
+void dk_find_ids(const uint8_t *const *strings, const size_t *lens, size_t count,
+                 const uint8_t *ascii, size_t ascii_len, int prefix, size_t out[3]);
+
+// `inverted_string::Index::Build` over the forward rows `offsets[m]..offsets[m + 1]` of `ids`
+// (`methods + 1` offsets). NULL when the C++ index reports `!Ready()`.
+void *dk_inverted_build(size_t strings, size_t methods, const uint32_t *offsets, const uint32_t *ids);
+// `VisitRange(begin, end)`: copies the visited methods, in visiting order, to `out` (at most
+// `cap`) and returns how many were visited.
+size_t dk_inverted_visit(void *index, size_t begin, size_t end, uint32_t *out, size_t cap);
+size_t dk_inverted_count(void *index, size_t begin, size_t end);
+// `EachString`: the indexed string ids in increasing order, like dk_inverted_visit.
+size_t dk_inverted_strings(void *index, uint32_t *out, size_t cap);
+void dk_inverted_free(void *index);
+
+// `trie::PackageTrie`.
+void *dk_trie_new(void);
+void dk_trie_insert(void *trie, const uint8_t *word, size_t len, int is_white, int ignore_case);
+int dk_trie_search(void *trie, const uint8_t *word, size_t len, int ignore_case);
+void dk_trie_free(void *trie);
+
+// `acdat::Builder` + `ParseText` over `count` keywords with their ignore-case flags. Hits are
+// written as (begin, end, keyword index) u32 triples to `out` (at most `cap` triples) in the
+// order ParseText reports them; the return value is the number of hits.
+void *dk_ac_new(const uint8_t *const *keywords, const size_t *lens, const uint8_t *ignore, size_t count);
+size_t dk_ac_parse(void *ac, const uint8_t *text, size_t len, uint32_t *out, size_t cap);
+void dk_ac_free(void *ac);
+
+// `DexItem::BuildStringCandidateGroups` of dex `dex_index`, after `InitDexCache(kUsingString)`.
+// Keyword `i` is `keywords[i]` with `ignore[i]` and the `StringMatchType` value `types[i]`
+// (distinct byte strings, no SimilarRegex). Group `g` is the key `keys[g]` and the keywords
+// `group_keywords[group_offsets[g]..group_offsets[g + 1]]`. `out` receives a u32le `ok` flag
+// and, when it is 1, per group in key order a u32le count followed by the u32le entity ids in
+// increasing order. Returns DK_OK, DK_BAD_INPUT for a bad dex index or DK_EXCEPTION.
+int dk_build_candidates(void *dk, int dex_index, const uint8_t *const *keywords, const size_t *lens,
+                        const uint8_t *ignore, const uint8_t *types, size_t keyword_count,
+                        const uint8_t *const *keys, const size_t *key_lens,
+                        const uint32_t *group_offsets, const uint32_t *group_keywords,
+                        size_t group_count, int classes, dk_buf *out);
+
 #ifdef __cplusplus
 }
 #endif

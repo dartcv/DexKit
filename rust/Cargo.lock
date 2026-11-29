@@ -276,6 +276,7 @@ dependencies = [
  "cmake",
  "dexkit-core",
  "flatbuffers",
+ "hashbrown 0.15.5",
  "zip",
 ]
 

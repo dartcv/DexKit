@@ -123,6 +123,11 @@ unsafe impl Send for CppBackend {}
 unsafe impl Sync for CppBackend {}
 
 impl CppBackend {
+    /// The `dexkit::DexKit` the shim entry points of `cpp_strings` operate on.
+    pub(crate) fn raw_handle(&self) -> *mut c_void {
+        self.handle
+    }
+
     /// Opens an APK or dex file, panicking with the path on failure.
     pub fn open(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref();

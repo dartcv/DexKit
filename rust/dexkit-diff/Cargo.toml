@@ -12,6 +12,7 @@ flatbuffers = "=23.5.26"
 
 [dev-dependencies]
 zip = "2"
+hashbrown = "0.15"
 
 [build-dependencies]
 cc = "1"

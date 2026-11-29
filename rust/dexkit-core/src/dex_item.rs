@@ -57,6 +57,9 @@ use crate::index::{
 use crate::mmap::Image;
 use crate::schema::{RetentionPolicyType, TargetElementType};
 
+mod strings;
+pub use strings::InvertedStrings;
+
 /// A string's bytes inside the dex view (a `string_view` in C++).
 #[derive(Debug, Clone, Copy, Default)]
 struct StrSpan {
@@ -113,6 +116,9 @@ struct Lazy {
     method_caller_counts: OnceLock<CompactMethodIndex>,
     /// kUsingString: `method_using_string_ids`.
     method_using_string_ids: OnceLock<CompactIdIndex<u32>>,
+    /// `inverted_strings` behind its `std::call_once`; `None` when the C++ index would stay
+    /// not ready (sizes beyond 32 bits).
+    inverted_strings: OnceLock<Option<InvertedStrings>>,
     /// kMethodUsingField: `method_using_field_ids`.
     method_using_field_ids: OnceLock<CompactIdIndex<FieldUse>>,
     /// kRwFieldMethod: local counts of `field_get_method_ids`.
@@ -332,10 +338,14 @@ impl DexItem {
         // `BeginInitCache` / `InitCache` / `FinishInitCache` / `WaitInitCache`.
         let claim = self.init_gate.begin(flags);
         if claim.flags() != 0 {
-            self.init_cache(claim.flags());
+            let claimed = claim.flags();
+            self.init_cache(claimed);
             claim.finish();
-            // Task 13 hook: C++ builds the inverted string index here when
-            // the claimed flags hold `K_USING_STRING` (`EnsureInvertedStrings`).
+            // `InitDexCache` builds the inverted string index right after the claimed
+            // flags are published.
+            if claimed & K_USING_STRING != 0 {
+                self.ensure_inverted_strings();
+            }
         }
         self.init_gate.wait(flags);
     }

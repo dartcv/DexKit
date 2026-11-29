@@ -24,7 +24,12 @@
 pub mod class_decl;
 pub mod compact_id;
 pub mod compact_method;
+pub mod inverted_string;
+pub mod keyword_trie;
 pub mod member_view;
+pub mod negative_memo;
+pub mod package_trie;
+pub mod string_pool;
 
 pub use class_decl::{ClassDeclMap, DescTable};
 pub use compact_id::CompactIdIndex;

@@ -346,3 +346,65 @@ fn truncated_buffers_fail_root_verification_without_panicking() {
         }
     }
 }
+
+/// An `AnnotationElementMatcher` root with tag `tag` and, if `with_value`, an int value table.
+fn build_element(tag: u8, with_value: bool) -> Vec<u8> {
+    use dexkit_core::schema::{AnnotationElementMatcher, AnnotationElementMatcherArgs};
+    let mut fbb = FlatBufferBuilder::new();
+    let value = with_value.then(|| {
+        EncodeValueInt::create(&mut fbb, &EncodeValueIntArgs { value: 5 }).as_union_value()
+    });
+    let root = AnnotationElementMatcher::create(
+        &mut fbb,
+        &AnnotationElementMatcherArgs {
+            name: None,
+            value_type: AnnotationEncodeValueMatcher(tag),
+            value,
+        },
+    );
+    fbb.finish(root, None);
+    fbb.finished_data().to_vec()
+}
+
+#[test]
+fn single_union_known_tag_reads_its_variant() {
+    use dexkit_core::schema::AnnotationElementMatcher;
+    let bytes = build_element(AnnotationEncodeValueMatcher::EncodeValueInt.0, true);
+    let m = flatbuffers::root::<AnnotationElementMatcher>(&bytes).expect("verifies");
+    match m.checked_value() {
+        Ok(Some(MatcherValue::Int(v))) => assert_eq!(v.value(), 5),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn single_union_absent_is_none() {
+    use dexkit_core::schema::AnnotationElementMatcher;
+    let bytes = build_element(0, false);
+    let m = flatbuffers::root::<AnnotationElementMatcher>(&bytes).expect("verifies");
+    assert!(matches!(m.checked_value(), Ok(None)));
+    // A tag without its value table, known or not, does not even verify.
+    for tag in [AnnotationEncodeValueMatcher::ClassMatcher.0, 99] {
+        let bytes = build_element(tag, false);
+        assert!(
+            flatbuffers::root::<AnnotationElementMatcher>(&bytes).is_err(),
+            "tag {tag}"
+        );
+    }
+}
+
+#[test]
+fn single_union_unknown_tag_is_rejected() {
+    use dexkit_core::schema::{AnnotationElementMatcher, UnknownUnionTag};
+    let bytes = build_element(99, true);
+    // The generated verifier accepts an unknown single-union tag (with any value table)...
+    let m = flatbuffers::root::<AnnotationElementMatcher>(&bytes).expect("verifies");
+    // ...the checked accessor does not.
+    assert_eq!(
+        m.checked_value().unwrap_err(),
+        UnknownUnionTag {
+            field: "AnnotationElementMatcher.value",
+            tag: 99
+        }
+    );
+}

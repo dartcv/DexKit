@@ -30,8 +30,12 @@
 //! gives the default-constructed bean of C++: every id `u32::MAX`, empty
 //! strings and lists.
 //!
-//! Where C++ consults `method_cross_info` / `field_cross_info` (filled by the
-//! cross-ref phase, Task 12) the beans here describe the declaring dex as is.
+//! Beans follow the cross-dex redirects of C++: a class this dex only
+//! references is described by the dex `class_decl` names (`GetClassBean`), and
+//! a method or field of such a class, once the cross-ref phase (`xref`) has
+//! bound it in `method_cross_info` / `field_cross_info`, is described by its
+//! defining dex (`GetMethodBean` / `GetFieldBean`). Before the binding exists,
+//! or when it did not match, the referencing dex describes it.
 
 use std::sync::Arc;
 

@@ -219,6 +219,9 @@ fn put_cross_ref(
 ///
 /// Afterwards every unbound row's cursor is at its begin and every bound row's cursor at the
 /// slot its edges take in the definition's row.
+///
+/// `false` when some dex's total (local plus imported edges) does not fit a `u32` boundary,
+/// where C++ `CompactMethodIndex::Allocate` calls `std::abort()`. See [`empty_rows`].
 fn prepare_layout(
     indexes: &mut [CompactMethodIndex],
     work: &[Vec<AggregateWork>],
@@ -277,6 +280,25 @@ fn prepare_layout(
         }
     }
     true
+}
+
+/// A laid-out index of `rows` empty rows.
+///
+/// What the aggregation publishes for every dex when the layout overflows `u32`
+/// ([`prepare_layout`] returns `false`). C++ aborts the process there (`Allocate`); ruling R27
+/// allows a clean result instead. Publishing empty rows keeps the invariant that a ready
+/// aggregate flag means every dex has its table, so readers never meet a ready flag without
+/// one. Leaving the flag unset instead would make every later query redo the same O(edges)
+/// layout and fail again: the overflow depends only on the loaded dex files, which do not
+/// change.
+fn empty_rows(rows: usize) -> CompactMethodIndex {
+    let mut index = CompactMethodIndex::begin_counts(rows);
+    index.finish_counts(0);
+    index.begin_layout();
+    let allocated = index.allocate();
+    debug_assert!(allocated);
+    index.release_build();
+    index
 }
 
 /// Writes one edge: takes the next slot of `source_row` in `indexes[source]` and stores the
@@ -384,6 +406,9 @@ impl DexKit {
         if !prepare_layout(&mut callers, &work, |d, row| {
             items[d].method_cross_info(row).is_some()
         }) {
+            for item in items {
+                item.publish_callers(empty_rows(item.dex().method_count()));
+            }
             return;
         }
         for (s, source) in items.iter().enumerate() {
@@ -420,6 +445,10 @@ impl DexKit {
         let work: Vec<_> = items.iter().map(|i| i.pending_work(true)).collect();
         let bound = |d: usize, row| items[d].field_cross_info(row).is_some();
         if !prepare_layout(&mut gets, &work, bound) || !prepare_layout(&mut puts, &work, bound) {
+            for item in items {
+                let rows = item.dex().field_count();
+                item.publish_field_rw(empty_rows(rows), empty_rows(rows));
+            }
             return;
         }
         for (s, source) in items.iter().enumerate() {
@@ -627,6 +656,29 @@ mod tests {
         );
         let fresh = DexKit::open(&multidex_apk(), 0).expect("open multidex.apk");
         assert_eq!(rows, snapshot(&fresh));
+    }
+
+    #[test]
+    fn overflowing_layout_is_reported_and_empty_rows_are_empty() {
+        // Dex 0 row 0 holds u32::MAX local edges bound to dex 1 row 0, which has one local
+        // edge of its own: dex 1's row would need u32::MAX + 1 slots.
+        let owner = CompactMethodIndex::with_local_counts(vec![u32::MAX]);
+        let target = CompactMethodIndex::with_local_counts(vec![1]);
+        let mut indexes = vec![owner, target];
+        let work = vec![
+            vec![AggregateWork {
+                source: 0,
+                target_dex: 1,
+                target: 0,
+            }],
+            Vec::new(),
+        ];
+        assert!(!prepare_layout(&mut indexes, &work, |d, _| d == 0));
+
+        let empty = empty_rows(3);
+        assert_eq!(empty.rows(), 3);
+        assert_eq!(empty.edges(), 0);
+        assert!((0..4).all(|r| empty.get(r).is_empty()));
     }
 
     #[test]

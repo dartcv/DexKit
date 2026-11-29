@@ -43,4 +43,4 @@ pub use self::schema_generated::dexkit::schema::*;
 
 mod union_vec;
 
-pub use self::union_vec::{InvalidUnionVector, MatcherValue, NumberValue};
+pub use self::union_vec::{InvalidUnionVector, MatcherValue, NumberValue, UnknownUnionTag};

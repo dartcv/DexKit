@@ -37,6 +37,11 @@ fn as_element<T>(offset: WIPOffset<T>) -> WIPOffset<UnionVectorElement<'static>>
 /// single-element annotation arrays around a class matcher. Each array level is a separate
 /// union vector, so the root verifier sees only one level of it.
 fn nested_arrays(depth: usize) -> Vec<u8> {
+    nested_arrays_with_tag(depth, None)
+}
+
+/// [`nested_arrays`] whose element tag is replaced by `element_tag` when given.
+fn nested_arrays_with_tag(depth: usize, element_tag: Option<u8>) -> Vec<u8> {
     let mut b = FlatBufferBuilder::new();
     let name = b.create_string("a.Deep");
     let name = StringMatcher::create(
@@ -78,7 +83,7 @@ fn nested_arrays(depth: usize) -> Vec<u8> {
         &mut b,
         &AnnotationElementMatcherArgs {
             name: None,
-            value_type: value.0,
+            value_type: element_tag.map_or(value.0, AnnotationEncodeValueMatcher),
             value: Some(value.1),
         },
     );
@@ -261,4 +266,15 @@ fn malformed_union_vector_is_an_error() {
     let err = analyze_find_class(&q).expect_err("mismatched union vector");
     assert!(matches!(err, AnalyzeError::UnionVector(_)), "{err}");
     let _ = K_CLASS_ANNOTATION;
+}
+
+#[test]
+fn unknown_element_tag_is_rejected() {
+    // Tag 99 on the single union `AnnotationElementMatcher.value`: the verifier accepts it.
+    let bytes = nested_arrays_with_tag(1, Some(99));
+    let q = flatbuffers::root::<FindMethod>(&bytes).expect("verifies");
+    match analyze_find_method(&q) {
+        Err(AnalyzeError::UnknownTag(e)) => assert_eq!(e.tag, 99),
+        other => panic!("{other:?}"),
+    }
 }

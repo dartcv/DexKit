@@ -1019,3 +1019,35 @@ fn analyze_flags_match_cpp() {
     assert_eq!(all_flags, expected, "flags covered: {all_flags:#x}");
     assert!(declaring >= 5, "only {declaring} queries declare classes");
 }
+
+/// Ruling R33: an unknown tag on the single union `AnnotationElementMatcher.value` passes both
+/// verifiers. C++ then skips the element; Rust rejects the query.
+#[test]
+fn unknown_element_tag_cpp_skips_rust_rejects() {
+    let mut b = FlatBufferBuilder::new();
+    let int = EncodeValueInt::create(&mut b, &EncodeValueIntArgs { value: 1 });
+    let el = element(
+        &mut b,
+        "x",
+        AnnotationEncodeValueMatcher(99),
+        int.as_union_value(),
+    );
+    let a = annotation(&mut b, "a.Unknown", RetentionPolicyType::Any, &[el]);
+    let anns = Some(annotations(&mut b, &[a]));
+    let m = method(
+        &mut b,
+        MethodMatcherArgs {
+            annotations: anns,
+            ..Default::default()
+        },
+    );
+    let (op, bytes) = find_method(&mut b, Some(m));
+    let (flags, declared) = cpp_analyze(op, &bytes).expect("C++ verifies an unknown union tag");
+    assert_eq!(flags, K_METHOD_ANNOTATION);
+    assert_eq!(declared, [b"a.Unknown".to_vec()]);
+    let q = flatbuffers::root::<FindMethod>(&bytes).expect("Rust verifies it too");
+    match analyze_find_method(&q) {
+        Err(dexkit_core::analyze::AnalyzeError::UnknownTag(e)) => assert_eq!(e.tag, 99),
+        other => panic!("{other:?}"),
+    }
+}

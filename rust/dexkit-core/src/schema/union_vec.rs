@@ -18,7 +18,30 @@
 // <https://www.gnu.org/licenses/>.
 // <https://github.com/LuckyPray/DexKit/blob/master/LICENSE>.
 
-//! Checked access to the two vectors of unions in the schema.
+//! Checked access to the unions of the query schema: the two vectors of unions and the one
+//! single union field.
+//!
+//! Every union a query can carry is listed here; matcher code must read unions ONLY through
+//! these accessors, never through the raw generated `*_type()` / `value_as_*()` pairs:
+//!
+//! | field | union | accessor |
+//! |---|---|---|
+//! | `AnnotationEncodeArrayMatcher.values` | `[AnnotationEncodeValueMatcher]` | [`AnnotationEncodeArrayMatcher::checked_values`] |
+//! | `MethodMatcher.using_numbers` | `[Number]` | [`MethodMatcher::checked_using_numbers`] |
+//! | `AnnotationElementMatcher.value` | `AnnotationEncodeValueMatcher` | [`AnnotationElementMatcher::checked_value`] |
+//!
+//! (`querys.fbs` has no union field. `results.fbs`'s `AnnotationEncodeValueMeta.value` is only
+//! written by the core, never read from a caller.)
+//!
+//! ## The single union
+//!
+//! For `AnnotationElementMatcher.value` the generated verifier does check the value against
+//! the table its tag names, but accepts any unknown tag without looking at the value
+//! (`_ => Ok(())`). The C++ verifier does the same and the C++ matchers then skip the
+//! element. [`AnnotationElementMatcher::checked_value`] instead rejects an unknown tag
+//! (ruling R33), so an unknown variant can never be silently treated as "no value".
+//!
+//! ## The vectors of unions
 //!
 //! flatc 23.5.26 cannot generate Rust for `[Union]` fields, so the Rust schema models
 //! `AnnotationEncodeArrayMatcher.values` and `MethodMatcher.using_numbers` as the wire-level
@@ -42,10 +65,10 @@ use flatbuffers::{InvalidFlatbuffer, Table, Vector, Verifiable, Verifier, Verifi
 use thiserror::Error;
 
 use super::schema_generated::dexkit::schema::{
-    AnnotationEncodeArrayMatcher, AnnotationEncodeValueMatcher, AnnotationMatcher, ClassMatcher,
-    EncodeValueBoolean, EncodeValueByte, EncodeValueChar, EncodeValueDouble, EncodeValueFloat,
-    EncodeValueInt, EncodeValueLong, EncodeValueNull, EncodeValueShort, FieldMatcher,
-    MethodMatcher, Number, StringMatcher, UnionVectorElement,
+    AnnotationElementMatcher, AnnotationEncodeArrayMatcher, AnnotationEncodeValueMatcher,
+    AnnotationMatcher, ClassMatcher, EncodeValueBoolean, EncodeValueByte, EncodeValueChar,
+    EncodeValueDouble, EncodeValueFloat, EncodeValueInt, EncodeValueLong, EncodeValueNull,
+    EncodeValueShort, FieldMatcher, MethodMatcher, Number, StringMatcher, UnionVectorElement,
 };
 
 /// Failure while reading a vector of unions through a checked accessor.
@@ -88,6 +111,15 @@ pub enum MatcherValue<'a> {
     Annotation(AnnotationMatcher<'a>),
     Null(EncodeValueNull<'a>),
     Boolean(EncodeValueBoolean<'a>),
+}
+
+/// A tag of a single union field that names no variant of its union.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("union {field} has unknown tag {tag}")]
+pub struct UnknownUnionTag {
+    /// The union field, as `Table.field`.
+    pub field: &'static str,
+    pub tag: u8,
 }
 
 /// One verified element of `MethodMatcher.using_numbers` (union `Number`).
@@ -213,5 +245,52 @@ impl<'a> MethodMatcher<'a> {
                 })
             },
         )
+    }
+}
+
+impl<'a> AnnotationElementMatcher<'a> {
+    /// Reads `value` (union `AnnotationEncodeValueMatcher`). `Ok(None)` when there is no
+    /// value (tag NONE); an unknown tag is an [`UnknownUnionTag`] error. See the module docs;
+    /// this is the only way matcher code may read this field.
+    ///
+    /// The matcher must come from a buffer verified with `flatbuffers::root`, which has
+    /// checked a value with a known tag against its table type and rejected a non-NONE tag
+    /// without a value table (a known tag without one would also read as `None` here).
+    pub fn checked_value(&self) -> Result<Option<MatcherValue<'a>>, UnknownUnionTag> {
+        use AnnotationEncodeValueMatcher as T;
+        let tag = self.value_type();
+        let value = match tag {
+            T::NONE => None,
+            T::EncodeValueByte => self.value_as_encode_value_byte().map(MatcherValue::Byte),
+            T::EncodeValueShort => self.value_as_encode_value_short().map(MatcherValue::Short),
+            T::EncodeValueChar => self.value_as_encode_value_char().map(MatcherValue::Char),
+            T::EncodeValueInt => self.value_as_encode_value_int().map(MatcherValue::Int),
+            T::EncodeValueLong => self.value_as_encode_value_long().map(MatcherValue::Long),
+            T::EncodeValueFloat => self.value_as_encode_value_float().map(MatcherValue::Float),
+            T::EncodeValueDouble => self
+                .value_as_encode_value_double()
+                .map(MatcherValue::Double),
+            T::StringMatcher => self.value_as_string_matcher().map(MatcherValue::String),
+            T::ClassMatcher => self.value_as_class_matcher().map(MatcherValue::Class),
+            T::MethodMatcher => self.value_as_method_matcher().map(MatcherValue::Method),
+            T::FieldMatcher => self.value_as_field_matcher().map(MatcherValue::Field),
+            T::AnnotationEncodeArrayMatcher => self
+                .value_as_annotation_encode_array_matcher()
+                .map(MatcherValue::Array),
+            T::AnnotationMatcher => self
+                .value_as_annotation_matcher()
+                .map(MatcherValue::Annotation),
+            T::EncodeValueNull => self.value_as_encode_value_null().map(MatcherValue::Null),
+            T::EncodeValueBoolean => self
+                .value_as_encode_value_boolean()
+                .map(MatcherValue::Boolean),
+            _ => {
+                return Err(UnknownUnionTag {
+                    field: "AnnotationElementMatcher.value",
+                    tag: tag.0,
+                })
+            }
+        };
+        Ok(value)
     }
 }

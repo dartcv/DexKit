@@ -54,6 +54,18 @@ impl CompactMethodIndex {
         }
     }
 
+    /// An index in the count phase with the given local counts (their sum is the edge
+    /// total). For tests that need counts too large to produce by counting.
+    #[cfg(test)]
+    pub(crate) fn with_local_counts(counts: Vec<u32>) -> Self {
+        let edges = counts.iter().map(|&c| u64::from(c)).sum();
+        CompactMethodIndex {
+            build: counts,
+            edges,
+            ..Self::default()
+        }
+    }
+
     /// `Count`: one more local edge into `row`. Out-of-range rows (a
     /// malformed operand) are not counted; C++ would write out of bounds.
     #[inline]

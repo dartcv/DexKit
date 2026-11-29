@@ -33,12 +33,15 @@
 //! into method values), class `using_strings` matchers are never descended into, and the
 //! classes of `method_callers`, `get_methods` and `put_methods` are not declared.
 //!
-//! Two deliberate differences from C++, both on hostile input only:
+//! Deliberate differences from C++, all on hostile input only:
 //! - nesting deeper than [`MAX_MATCHER_DEPTH`] matchers is rejected with
 //!   [`AnalyzeError::TooDeep`] instead of recursing without bound;
 //! - the union vector `AnnotationEncodeArrayMatcher.values` is read through its checked
 //!   accessor, so a malformed or unknown element is an [`AnalyzeError::UnionVector`] where
-//!   C++ would read it unchecked (unknown tags) or skip it.
+//!   C++ would read it unchecked (unknown tags) or skip it;
+//! - the single union `AnnotationElementMatcher.value` is read through its checked accessor,
+//!   so an unknown tag is an [`AnalyzeError::UnknownTag`] (ruling R33) where C++ skips the
+//!   element.
 
 use flatbuffers::{ForwardsUOffset, Vector};
 use thiserror::Error;
@@ -78,6 +81,9 @@ pub enum AnalyzeError {
     /// A union vector does not verify.
     #[error(transparent)]
     UnionVector(#[from] InvalidUnionVector),
+    /// A single union field has a tag that names no variant (ruling R33).
+    #[error(transparent)]
+    UnknownTag(#[from] UnknownUnionTag),
 }
 
 type Result<T> = std::result::Result<T, AnalyzeError>;
@@ -279,26 +285,11 @@ fn annotation(m: AnnotationMatcher<'_>, dex_depth: i32, level: Level) -> Result<
 /// `Analyze(AnnotationElementMatcher)`.
 fn element(m: AnnotationElementMatcher<'_>, dex_depth: i32, level: Level) -> Result<AnalyzeRet> {
     let level = level.next()?;
-    if m.value().is_none() {
-        return Ok(AnalyzeRet::default());
-    }
-    match m.value_type() {
-        AnnotationEncodeValueMatcher::ClassMatcher => {
-            class(m.value_as_class_matcher(), dex_depth + 1, level)
-        }
-        AnnotationEncodeValueMatcher::FieldMatcher => {
-            field(m.value_as_field_matcher(), dex_depth + 1, level)
-        }
-        AnnotationEncodeValueMatcher::AnnotationEncodeArrayMatcher => {
-            match m.value_as_annotation_encode_array_matcher() {
-                Some(a) => array(a, dex_depth, level),
-                None => Ok(AnalyzeRet::default()),
-            }
-        }
-        AnnotationEncodeValueMatcher::AnnotationMatcher => match m.value_as_annotation_matcher() {
-            Some(a) => annotation(a, dex_depth, level),
-            None => Ok(AnalyzeRet::default()),
-        },
+    match m.checked_value()? {
+        Some(MatcherValue::Class(c)) => class(Some(c), dex_depth + 1, level),
+        Some(MatcherValue::Field(f)) => field(Some(f), dex_depth + 1, level),
+        Some(MatcherValue::Array(a)) => array(a, dex_depth, level),
+        Some(MatcherValue::Annotation(a)) => annotation(a, dex_depth, level),
         _ => Ok(AnalyzeRet::default()),
     }
 }
@@ -463,26 +454,12 @@ fn annotation_composite(m: AnnotationMatcher<'_>, level: Level) -> Result<bool> 
 /// `HasCompositeInternal(AnnotationElementMatcher)`.
 fn element_composite(m: AnnotationElementMatcher<'_>, level: Level) -> Result<bool> {
     let level = level.next()?;
-    match m.value_type() {
-        AnnotationEncodeValueMatcher::ClassMatcher => {
-            class_composite(m.value_as_class_matcher(), level)
-        }
-        AnnotationEncodeValueMatcher::MethodMatcher => {
-            method_composite(m.value_as_method_matcher(), level)
-        }
-        AnnotationEncodeValueMatcher::FieldMatcher => {
-            field_composite(m.value_as_field_matcher(), level)
-        }
-        AnnotationEncodeValueMatcher::AnnotationEncodeArrayMatcher => {
-            match m.value_as_annotation_encode_array_matcher() {
-                Some(a) => array_composite(a, level),
-                None => Ok(false),
-            }
-        }
-        AnnotationEncodeValueMatcher::AnnotationMatcher => match m.value_as_annotation_matcher() {
-            Some(a) => annotation_composite(a, level),
-            None => Ok(false),
-        },
+    match m.checked_value()? {
+        Some(MatcherValue::Class(c)) => class_composite(Some(c), level),
+        Some(MatcherValue::Method(x)) => method_composite(Some(x), level),
+        Some(MatcherValue::Field(f)) => field_composite(Some(f), level),
+        Some(MatcherValue::Array(a)) => array_composite(a, level),
+        Some(MatcherValue::Annotation(a)) => annotation_composite(a, level),
         _ => Ok(false),
     }
 }

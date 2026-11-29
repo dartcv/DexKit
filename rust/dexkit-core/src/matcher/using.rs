@@ -166,9 +166,9 @@ impl UsingStrings {
     }
 }
 
-/// `IsMethodUsingStringsMatched`: the `const-string` operands of the method. (The root
-/// string candidates of `MatchScope` are an optimization of the find queries with the same
-/// outcome; they come with them.)
+/// `IsMethodUsingStringsMatched`: the `const-string` operands of the method, or the root
+/// string candidates a find task proved for this list (`MatchScope`, see
+/// [`MatchCtx::with_root_strings`]).
 pub fn method_using_strings_match(
     ctx: &MatchCtx<'_>,
     method_idx: u32,
@@ -177,6 +177,9 @@ pub fn method_using_strings_match(
     let Some(matchers) = m.using_strings() else {
         return true;
     };
+    if let Some(hits) = ctx.proven_strings(&matchers, false) {
+        return hits.has(method_idx as usize);
+    }
     let item = ctx.item;
     let using = UsingStrings::cached(ctx, CacheScope::MethodUsingStrings, &m._tab, matchers);
     match item.method_using_strings() {

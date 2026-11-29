@@ -276,8 +276,8 @@ fn class_smali_source_matches(item: &DexItem, type_idx: u32, m: Option<StringMat
 }
 
 /// `IsClassUsingStringsMatched`: the strings of every method of a class defined here, under
-/// the semantics of [`UsingStrings`]. (The root string candidates of `MatchScope` are an
-/// optimization of the find queries with the same outcome; they come with them.)
+/// the semantics of [`UsingStrings`], or the root string candidates a find task proved for
+/// this list (`MatchScope`, see [`MatchCtx::with_root_strings`]).
 pub fn class_using_strings_match(ctx: &MatchCtx<'_>, type_idx: u32, m: &ClassMatcher<'_>) -> bool {
     let Some(matchers) = m.using_strings() else {
         return true;
@@ -285,6 +285,9 @@ pub fn class_using_strings_match(ctx: &MatchCtx<'_>, type_idx: u32, m: &ClassMat
     let item = ctx.item;
     if !item.is_type_defined(type_idx) {
         return false;
+    }
+    if let Some(hits) = ctx.proven_strings(&matchers, true) {
+        return hits.has(type_idx as usize);
     }
     let using = UsingStrings::cached(ctx, CacheScope::ClassUsingStrings, &m._tab, matchers);
     let methods = item.class_method_ids(type_idx);

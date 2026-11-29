@@ -19,18 +19,41 @@
 // <https://github.com/LuckyPray/DexKit/blob/master/LICENSE>.
 
 //! The string side of `DexItem`: the sorted pool, the inverted string index
-//! (`EnsureInvertedStrings`) and the keyword candidate groups of
-//! `dex_item_string_candidates.cpp`.
+//! (`EnsureInvertedStrings`), the keyword candidate groups of
+//! `dex_item_string_candidates.cpp` and the root string candidates of the find queries
+//! (`PlanRootStringCandidates` / `BuildRootStringCandidates` in `dex_item_matcher.cpp`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use hashbrown::HashMap;
 
+use flatbuffers::{ForwardsUOffset, Vector};
+
 use super::DexItem;
-use crate::index::inverted_string::{bitmap_plan_bytes, Bits, InvertedStringIndex};
+use crate::index::inverted_string::{
+    bitmap_plan_bytes, word_count, Bits, InvertedStringIndex, QueryPlan, Route, BITMAP_BUDGET,
+};
 use crate::index::keyword_trie::KeywordTrie;
 use crate::index::string_pool::StringPool;
-use crate::schema::StringMatchType;
+use crate::schema::{StringMatchType, StringMatcher};
+use crate::string_match::normalize_similar_regex;
+
+/// A root `using_strings` list.
+pub type UsingStringsVec<'a> = Vector<'a, ForwardsUOffset<StringMatcher<'a>>>;
+
+/// `NormalizeUsingStringMatcher` of every matcher, or `None` when one has no value
+/// (`!CanUseKeywordUsingStringsMatchers`).
+fn normalized<'a>(
+    matchers: &UsingStringsVec<'a>,
+) -> Option<Vec<(&'a [u8], StringMatchType, bool)>> {
+    matchers
+        .iter()
+        .map(|m| {
+            let (value, ty) = normalize_similar_regex(m.value()?.as_bytes(), m.match_type());
+            Some((value, ty, m.ignore_case()))
+        })
+        .collect()
+}
 
 /// `inverted_strings` and `inverted_string_bytes`: the reverse index of a dex and the total
 /// length of the strings it indexes (saturating).
@@ -189,5 +212,141 @@ impl DexItem {
             result.push((key, matched));
         }
         Some(result)
+    }
+
+    /// `PlanRootStringCandidates`: how a find task of this dex narrows its root matcher's
+    /// `using_strings` through the inverted string index, chosen before the task is split.
+    ///
+    /// - `Legacy` (scan): no list, an empty one, a matcher without a value, an empty pattern
+    ///   (kept on the matcher's own empty-pattern semantics), or bitmaps too large.
+    /// - `Empty`: a case-sensitive `Equal` / `StartWith` atom selects no string (or, with the
+    ///   index built, no method uses one); nothing in this dex can match.
+    /// - `Range`: the unambiguous case-sensitive `Equal` / `StartWith` atom with the fewest
+    ///   entries; it proves the whole list only when it is the only matcher.
+    /// - `Keywords`: the keyword automaton over every indexed string; proves the whole list.
+    pub fn plan_root_string_candidates(
+        &self,
+        matchers: Option<UsingStringsVec<'_>>,
+        classes: bool,
+    ) -> QueryPlan {
+        let mut plan = QueryPlan::default();
+        let Some(matchers) = matchers else {
+            return plan;
+        };
+        if matchers.is_empty() {
+            return plan;
+        }
+        let Some(atoms) = normalized(&matchers) else {
+            return plan;
+        };
+        if atoms.iter().any(|(value, _, _)| value.is_empty()) {
+            return plan;
+        }
+        let entities = if classes {
+            self.type_count()
+        } else {
+            self.dex().method_count()
+        };
+        if word_count(entities) > BITMAP_BUDGET / 8 {
+            return plan;
+        }
+        let inverted = self.inverted_strings();
+        plan.index_ready = inverted.is_some();
+        let mut smallest_range = usize::MAX;
+        for &(value, ty, ignore_case) in &atoms {
+            if ignore_case || (ty != StringMatchType::Equal && ty != StringMatchType::StartWith) {
+                continue;
+            }
+            // The keyword matcher merges equal text, including its match mode. Only
+            // unambiguous atoms may be promoted to necessary range filters.
+            let unambiguous = atoms
+                .iter()
+                .all(|&(v, t, ic)| v != value || (t == ty && ic == ignore_case));
+            if !unambiguous {
+                continue;
+            }
+            let range = self
+                .string_pool()
+                .find_ids(value, ty == StringMatchType::StartWith);
+            if !range.valid {
+                continue;
+            }
+            let entries = match inverted {
+                Some(inverted) => inverted.index.count_range(range.begin, range.end),
+                None => range.end - range.begin,
+            };
+            if entries == 0 {
+                plan.route = Route::Empty;
+                return plan;
+            }
+            if entries < smallest_range {
+                smallest_range = entries;
+                plan.route = Route::Range;
+                plan.begin = range.begin;
+                plan.end = range.end;
+            }
+        }
+        if plan.route == Route::Range {
+            plan.proves_all_strings = matchers.len() == 1;
+            return plan;
+        }
+        // Content scans retain the shared keyword matcher and its bitmap budget.
+        if bitmap_plan_bytes(entities, self.type_count(), matchers.len(), 1).is_some() {
+            plan.route = Route::Keywords;
+            plan.proves_all_strings = true;
+        }
+        plan
+    }
+
+    /// `BuildRootStringCandidates`: the entities (types for `classes`, else methods) that may
+    /// satisfy `matchers` under `plan`, or `None` where C++ returns false and the task scans
+    /// instead (no admitted route, no index, bitmaps over budget, no automaton).
+    pub fn build_root_string_candidates(
+        &self,
+        matchers: UsingStringsVec<'_>,
+        classes: bool,
+        plan: &QueryPlan,
+    ) -> Option<Bits> {
+        match plan.route {
+            Route::Legacy | Route::Empty => None,
+            Route::Range => {
+                let inverted = self.ensure_inverted_strings()?;
+                let dex = self.dex();
+                let mut hits = Bits::new(if classes {
+                    self.type_count()
+                } else {
+                    dex.method_count()
+                });
+                inverted.index.visit_range(plan.begin, plan.end, |method| {
+                    if !classes {
+                        hits.set(method as usize);
+                    } else if let Some(m) = dex.try_method(method) {
+                        hits.set(usize::from(m.class_idx));
+                    }
+                });
+                Some(hits)
+            }
+            Route::Keywords => {
+                // `GetUsingStringsKeywordsCache`: the keywords in list order, the match type
+                // of the last matcher with a text, and the set of texts.
+                let atoms = normalized(&matchers)?;
+                let mut types: HashMap<&[u8], StringMatchType> = HashMap::new();
+                let mut real: BTreeSet<&[u8]> = BTreeSet::new();
+                let mut keywords = Vec::with_capacity(atoms.len());
+                for &(value, ty, ignore_case) in &atoms {
+                    keywords.push((value, ignore_case));
+                    real.insert(value);
+                    types.insert(value, ty);
+                }
+                if real.is_empty() {
+                    return None;
+                }
+                let trie = KeywordTrie::new(&keywords)?;
+                let groups = BTreeMap::from([(&b""[..], real)]);
+                let mut candidates =
+                    self.build_string_candidate_groups(&trie, &groups, &types, classes)?;
+                Some(candidates.swap_remove(0).1)
+            }
+        }
     }
 }

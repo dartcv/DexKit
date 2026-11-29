@@ -28,7 +28,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::dex::header::{HEADER_V40_SIZE, HEADER_V41_SIZE, VERSION_41};
@@ -123,6 +123,15 @@ impl QueryGuard {
     pub fn executor(&self) -> &dyn Executor {
         &self.executor
     }
+
+    /// The executor for the tasks of a query that may stop early (`CreateQueryExecutor` with
+    /// `ShouldEarlyExit` as `should_skip_task`): its [`Executor::should_skip`] is `skip`.
+    pub fn executor_with_skip<'a>(
+        &'a self,
+        skip: &'a (dyn Fn() -> bool + Sync),
+    ) -> impl Executor + 'a {
+        SerialExecutor::with_skip(skip)
+    }
 }
 
 /// A set of loaded dex files. Shared between threads behind an `Arc`.
@@ -132,6 +141,9 @@ pub struct DexKit {
     max_concurrent_queries: AtomicU32,
     /// `cross_ref_aggregate_flag` and its claims (`cross_ref_aggregate_inflight_flags`).
     aggregate_gate: FlagGate,
+    /// Whether find queries plan root string candidates (always, as C++; off only to test
+    /// that the prefilter does not change results).
+    root_string_prefilter: AtomicBool,
     /// Aggregate builds per flag bit, to prove each is built once.
     #[cfg(test)]
     aggregate_builds: [AtomicU32; 32],
@@ -156,6 +168,7 @@ impl DexKit {
             thread_num: AtomicU32::new(u32::try_from(threads).unwrap_or(u32::MAX)),
             max_concurrent_queries: AtomicU32::new(0),
             aggregate_gate: FlagGate::default(),
+            root_string_prefilter: AtomicBool::new(true),
             #[cfg(test)]
             aggregate_builds: Default::default(),
             #[cfg(test)]
@@ -283,6 +296,18 @@ impl DexKit {
     /// Sets the number of worker threads; 0 is raised to 1 (`SetThreadNum`).
     pub fn set_thread_num(&self, n: u32) {
         self.thread_num.store(n.max(1), Ordering::Release);
+    }
+
+    /// Whether find queries narrow root `using_strings` through the inverted string index.
+    pub fn root_string_prefilter(&self) -> bool {
+        self.root_string_prefilter.load(Ordering::Relaxed)
+    }
+
+    /// Turns the root string prefilter of the find queries off or on (on by default). It is a
+    /// pure optimization; turning it off is for tests that prove so.
+    #[doc(hidden)]
+    pub fn set_root_string_prefilter(&self, enabled: bool) {
+        self.root_string_prefilter.store(enabled, Ordering::Relaxed);
     }
 
     /// Maximum number of queries running at once; 0 means unlimited.

@@ -62,6 +62,9 @@ pub struct AnalyzeRet {
     pub need_flags: u32,
     /// Class names the query pins down, in visit order (duplicates kept).
     pub declare_class: Vec<String>,
+    /// `HasComposite(matcher)`: some matcher has `all_of` / `any_of` / `none_of`. Such a query
+    /// declares nothing and takes no declared-class fast path. Set by the entry points only.
+    pub composite: bool,
 }
 
 impl AnalyzeRet {
@@ -69,6 +72,7 @@ impl AnalyzeRet {
     fn merge(&mut self, other: AnalyzeRet) {
         self.need_flags |= other.need_flags;
         self.declare_class.extend(other.declare_class);
+        self.composite |= other.composite;
     }
 }
 
@@ -490,6 +494,7 @@ fn finish(mut ret: AnalyzeRet, composite: bool) -> AnalyzeRet {
     if composite {
         ret.declare_class.clear();
     }
+    ret.composite = composite;
     ret
 }
 
@@ -516,6 +521,7 @@ pub fn analyze_batch_class(_q: &BatchFindClassUsingStrings<'_>) -> AnalyzeRet {
     AnalyzeRet {
         need_flags: K_USING_STRING,
         declare_class: Vec::new(),
+        composite: false,
     }
 }
 
@@ -524,5 +530,6 @@ pub fn analyze_batch_method(_q: &BatchFindMethodUsingStrings<'_>) -> AnalyzeRet 
     AnalyzeRet {
         need_flags: K_USING_STRING,
         declare_class: Vec::new(),
+        composite: false,
     }
 }

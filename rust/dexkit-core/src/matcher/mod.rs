@@ -72,7 +72,8 @@ use flatbuffers::{Follow, ForwardsUOffset, Vector};
 use thiserror::Error;
 
 pub use crate::analyze::MAX_MATCHER_DEPTH;
-use crate::schema::{IntRange, InvalidUnionVector, UnknownUnionTag};
+use crate::index::inverted_string::Bits;
+use crate::schema::{IntRange, InvalidUnionVector, StringMatcher, UnknownUnionTag};
 use crate::{DexItem, DexKit};
 
 /// What a matcher runs against: the dex it is evaluated in (`this` of `DexItem::Is*Matched`),
@@ -85,6 +86,43 @@ pub struct MatchCtx<'q> {
     pub(crate) cache: BoundCache<'q>,
     /// Nesting level of the matcher being evaluated.
     depth: u32,
+    /// The proven root `using_strings` outcome of the find task running, if any.
+    root_strings: Option<RootStrings<'q>>,
+}
+
+/// `inverted_string::MatchScope` with its `hits`: a find task proved, through the inverted
+/// string index, which entities (classes or methods) of one dex satisfy the `using_strings`
+/// list of its root matcher. While it is set, that exact list (same dex, entity kind and
+/// vector) is answered from `hits` instead of scanning the strings; every other list, nested
+/// ones on another dex included, is matched as usual.
+#[derive(Clone, Copy)]
+pub struct RootStrings<'q> {
+    item: &'q DexItem,
+    matchers: usize,
+    classes: bool,
+    hits: &'q Bits,
+}
+
+impl<'q> RootStrings<'q> {
+    pub fn new(
+        item: &'q DexItem,
+        matchers: Vec_<'q, StringMatcher<'q>>,
+        classes: bool,
+        hits: &'q Bits,
+    ) -> Self {
+        RootStrings {
+            item,
+            matchers: vector_key(&matchers),
+            classes,
+            hits,
+        }
+    }
+}
+
+/// The address of a vector: what `MatchScope` compares (`scope->matchers ==
+/// matcher->using_strings()`).
+fn vector_key<T>(v: &Vector<'_, T>) -> usize {
+    v.bytes().as_ptr() as usize
 }
 
 impl<'q> MatchCtx<'q> {
@@ -94,7 +132,30 @@ impl<'q> MatchCtx<'q> {
             item,
             cache,
             depth: 0,
+            root_strings: None,
         }
+    }
+
+    /// This context with the root `using_strings` outcome `scope` (a `MatchScope` with hits).
+    pub fn with_root_strings(self, scope: RootStrings<'q>) -> Self {
+        MatchCtx {
+            root_strings: Some(scope),
+            ..self
+        }
+    }
+
+    /// `MatchScope::current` answering the `using_strings` list `matchers` of an entity of
+    /// `classes` kind in this context's dex, if it proved that list.
+    pub(crate) fn proven_strings(
+        &self,
+        matchers: &Vec_<'_, StringMatcher<'_>>,
+        classes: bool,
+    ) -> Option<&'q Bits> {
+        let scope = self.root_strings?;
+        (std::ptr::eq(scope.item, self.item)
+            && scope.classes == classes
+            && scope.matchers == vector_key(matchers))
+        .then_some(scope.hits)
     }
 
     /// Nesting level of the matcher being evaluated (0 at the root).
@@ -125,6 +186,7 @@ impl<'q> MatchCtx<'q> {
             item,
             cache: self.cache,
             depth: self.depth,
+            root_strings: self.root_strings,
         }
     }
 }

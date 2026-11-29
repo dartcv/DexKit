@@ -24,6 +24,7 @@ pub mod dex_item;
 pub mod dexkit;
 pub mod error;
 pub mod exec;
+pub mod find;
 pub mod flags;
 mod gate;
 pub mod getters;

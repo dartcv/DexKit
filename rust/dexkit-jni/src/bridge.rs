@@ -22,8 +22,8 @@
 //!
 //! Every symbol and Java signature mirrors `dexkit/src/main/cpp/native-bridge.cpp`
 //! and the `external fun` declarations in `DexKitBridge.kt`. The loading,
-//! lifecycle, class-loader, configuration, data getter and cross-reference getter entry points
-//! are implemented; the rest still throw `IllegalStateException("not implemented")`.
+//! lifecycle, class-loader, configuration, find, data getter and cross-reference getter entry
+//! points are implemented; the rest still throw `IllegalStateException("not implemented")`.
 
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -32,7 +32,9 @@ use std::ptr;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use dexkit_core::find::FindError;
 use dexkit_core::mmap::Image;
+use dexkit_core::schema::{FindClass, FindField, FindMethod};
 use dexkit_core::DexKit;
 use jni::objects::{JByteArray, JClass, JLongArray, JObject, JObjectArray, JString};
 use jni::strings::JNIStr;
@@ -40,7 +42,7 @@ use jni::sys::{jboolean, jbyteArray, jint, jintArray, jlong, jobjectArray};
 use jni::JNIEnv;
 
 use crate::classloader::init_by_class_loader;
-use crate::exceptions::{guard, guard_obj, jni_fail, JniFail};
+use crate::exceptions::{guard, guard_obj, jni_fail, verify_root, JniFail};
 
 /// Process-global table of live engines, keyed by the token handed to Java.
 static REGISTRY: LazyLock<RwLock<HashMap<jlong, Arc<DexKit>>>> =
@@ -315,6 +317,31 @@ fn method_op_codes(env: &mut JNIEnv, token: jlong, id: jlong) -> Result<jintArra
     Ok(array.into_raw())
 }
 
+/// `nativeFindClass` / `nativeFindMethod` / `nativeFindField`: `find` runs on the copied
+/// query buffer. The zero token returns null, like C++.
+fn find_query(
+    env: &mut JNIEnv,
+    token: jlong,
+    bytes: &JByteArray,
+    find: impl FnOnce(&DexKit, &[u8]) -> Result<Vec<u8>, JniFail>,
+) -> Result<jbyteArray, JniFail> {
+    let Some(kit) = handle_or_null(token)? else {
+        return Ok(ptr::null_mut());
+    };
+    if bytes.is_null() {
+        return Err(JniFail::Arg("query bytes must not be null".to_owned()));
+    }
+    let buf = env.convert_byte_array(bytes).map_err(jni_fail)?;
+    let result = find(&kit, &buf)?;
+    byte_array(env, Some(result))
+}
+
+/// A query the matchers reject is malformed: `IllegalArgumentException`, like a buffer that
+/// does not verify.
+fn malformed(e: FindError) -> JniFail {
+    JniFail::Arg(format!("invalid query: {e}"))
+}
+
 fn not_implemented<R>() -> Result<R, JniFail> {
     Err(JniFail::State("not implemented"))
 }
@@ -383,9 +410,18 @@ jni_exports! {
         => |env| export_dex_file(env, ptr, &out_dir);
     obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeBatchFindClassUsingStrings(_ptr: jlong, _bytes: JByteArray) -> jbyteArray;
     obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeBatchFindMethodUsingStrings(_ptr: jlong, _bytes: JByteArray) -> jbyteArray;
-    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeFindClass(_ptr: jlong, _bytes: JByteArray) -> jbyteArray;
-    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeFindMethod(_ptr: jlong, _bytes: JByteArray) -> jbyteArray;
-    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeFindField(_ptr: jlong, _bytes: JByteArray) -> jbyteArray;
+    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeFindClass(ptr: jlong, bytes: JByteArray) -> jbyteArray
+        => |env| find_query(env, ptr, &bytes, |kit, buf| {
+            kit.find_class(verify_root::<FindClass>(buf)?).map_err(malformed)
+        });
+    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeFindMethod(ptr: jlong, bytes: JByteArray) -> jbyteArray
+        => |env| find_query(env, ptr, &bytes, |kit, buf| {
+            kit.find_method(verify_root::<FindMethod>(buf)?).map_err(malformed)
+        });
+    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeFindField(ptr: jlong, bytes: JByteArray) -> jbyteArray
+        => |env| find_query(env, ptr, &bytes, |kit, buf| {
+            kit.find_field(verify_root::<FindField>(buf)?).map_err(malformed)
+        });
     obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetClassData(ptr: jlong, dex_descriptor: JString) -> jbyteArray
         => |env| descriptor_getter(env, ptr, &dex_descriptor, |kit, d| kit.get_class_data(d));
     obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetMethodData(ptr: jlong, dex_descriptor: JString) -> jbyteArray

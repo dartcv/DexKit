@@ -23,7 +23,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use dexkit_core::error::{Error, Result};
+use dexkit_core::find::FindError;
 use dexkit_core::mmap::Image;
+use dexkit_core::schema::{FindClass, FindField, FindMethod};
 use dexkit_core::DexKit;
 
 use crate::backend::{fnv1a64, Backend, DexItemInfo, Op};
@@ -100,6 +102,9 @@ impl Backend for RustBackend {
     fn query(&self, op: Op, input: &[u8]) -> Vec<u8> {
         let kit = &self.kit;
         match op {
+            Op::FindClass => find(op, kit.find_class(root::<FindClass>(op, input))),
+            Op::FindMethod => find(op, kit.find_method(root::<FindMethod>(op, input))),
+            Op::FindField => find(op, kit.find_field(root::<FindField>(op, input))),
             Op::GetClassData => kit.get_class_data(descriptor(input)).unwrap_or_default(),
             Op::GetMethodData => kit.get_method_data(descriptor(input)).unwrap_or_default(),
             Op::GetFieldData => kit.get_field_data(descriptor(input)).unwrap_or_default(),
@@ -154,6 +159,20 @@ impl Backend for RustBackend {
             ),
         }
     }
+}
+
+/// A query buffer verified like `verify_root` in the JNI bridge.
+fn root<'a, T: flatbuffers::Follow<'a> + flatbuffers::Verifiable + 'a>(
+    op: Op,
+    input: &'a [u8],
+) -> T::Inner {
+    flatbuffers::root::<T>(input)
+        .unwrap_or_else(|e| panic!("{}: invalid query buffer: {e}", op.name()))
+}
+
+/// A find result; a rejected query panics with the error the JNI bridge would throw.
+fn find(op: Op, result: std::result::Result<Vec<u8>, FindError>) -> Vec<u8> {
+    result.unwrap_or_else(|e| panic!("{}: IllegalArgumentException: {e}", op.name()))
 }
 
 /// The JNI bridge passes a NUL-terminated string; the core sees it up to the NUL.

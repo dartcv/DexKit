@@ -17,3 +17,22 @@
 // along with this program. If not, see
 // <https://www.gnu.org/licenses/>.
 // <https://github.com/LuckyPray/DexKit/blob/master/LICENSE>.
+
+//! JNI library backing `org.luckypray.dexkit.DexKitBridge`.
+
+use std::ffi::c_void;
+
+use jni::sys::{jint, JNI_VERSION_1_6};
+
+pub mod bridge;
+pub mod exceptions;
+mod logging;
+
+pub use bridge::EXPORTED_JNI;
+
+/// Called by the JVM when the library is loaded; sets up logging once.
+#[no_mangle]
+pub extern "system" fn JNI_OnLoad(_vm: *mut jni::sys::JavaVM, _reserved: *mut c_void) -> jint {
+    logging::init();
+    JNI_VERSION_1_6
+}

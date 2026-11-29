@@ -11,6 +11,12 @@ def enableInternalMetricsApi = providers.gradleProperty("enableInternalMetricsAp
         .orElse(false)
         .get()
 
+// "cpp" (default) builds Core/ with CMake; "rust" builds rust/dexkit-jni with cargo.
+def nativeBackend = providers.gradleProperty("dexkit.native").orElse("cpp").get()
+if (!["cpp", "rust"].contains(nativeBackend)) {
+    throw new GradleException("dexkit.native must be 'cpp' or 'rust', got '$nativeBackend'")
+}
+
 cmake {
     targets {
         main {
@@ -75,18 +81,48 @@ dependencies {
 }
 
 afterEvaluate {
+    if (nativeBackend == "rust") {
+        def rustDir = rootProject.file("rust")
+        def cargoHome = System.getenv("CARGO_HOME") ?: "${System.getProperty("user.home")}/.cargo"
+        def cargoBin = new File(cargoHome, "bin")
+        def cargoExe = ["cargo", "cargo.exe"].collect { new File(cargoBin, it) }.find { it.isFile() }
+        tasks.register("cargoBuildJni", Exec) {
+            group = "build"
+            description = "Builds the Rust JNI library (rust/dexkit-jni)."
+            workingDir rustDir
+            // Prefer the rustup proxy so rust/rust-toolchain.toml is honored.
+            environment("PATH", cargoBin.absolutePath + File.pathSeparator + System.getenv("PATH"))
+            def args = [cargoExe ? cargoExe.absolutePath : "cargo", "build", "--release", "-p", "dexkit-jni"]
+            if (enableInternalMetricsApi) {
+                args += ["--features", "internal-metrics"]
+            }
+            commandLine args
+        }
+    }
     tasks.register("copyLibrary") {
-        def build = tasks.cmakeBuild
-        dependsOn(build)
+        if (nativeBackend == "rust") {
+            dependsOn(tasks.named("cargoBuildJni"))
+        } else {
+            dependsOn(tasks.cmakeBuild)
+        }
         doLast {
-            copy {
-                from layout.buildDirectory.file("cmake").get()
-                into layout.buildDirectory.file("library").get()
-                include("**/*.so", "**/*.dll", "**/*.dylib")
-                eachFile {
-                    path = name
+            if (nativeBackend == "rust") {
+                copy {
+                    from rootProject.file("rust/target/release")
+                    into layout.buildDirectory.file("library").get()
+                    include("libdexkit.so", "libdexkit.dylib", "dexkit.dll")
+                    rename('dexkit.dll', 'libdexkit.dll')
                 }
-                includeEmptyDirs = false
+            } else {
+                copy {
+                    from layout.buildDirectory.file("cmake").get()
+                    into layout.buildDirectory.file("library").get()
+                    include("**/*.so", "**/*.dll", "**/*.dylib")
+                    eachFile {
+                        path = name
+                    }
+                    includeEmptyDirs = false
+                }
             }
         }
     }

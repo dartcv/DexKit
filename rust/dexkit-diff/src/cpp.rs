@@ -43,6 +43,7 @@ extern "C" {
         out: *mut DkBuf,
     ) -> c_int;
     fn dk_free(buf: *mut DkBuf);
+    fn dk_set_thread_num(dk: *mut c_void, num: c_int);
     fn dk_verify(kind: c_int, input: *const u8, len: usize) -> c_int;
 }
 
@@ -149,6 +150,13 @@ impl CppBackend {
 }
 
 impl Backend for CppBackend {
+    fn set_thread_num(&self, n: u32) {
+        assert!(n > 0, "threadNum must be > 0");
+        let n = c_int::try_from(n).expect("thread count fits in a C int");
+        // SAFETY: `handle` is live, and `SetThreadNum` only stores an atomic that queries read.
+        unsafe { dk_set_thread_num(self.handle, n) };
+    }
+
     fn dex_num(&self) -> usize {
         // SAFETY: `handle` is live.
         let n = unsafe { dk_dex_num(self.handle) };

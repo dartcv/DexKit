@@ -377,3 +377,37 @@ fn failure_report_renders_the_query_as_json_and_both_trees() {
     assert!(message.contains("--- C++ ---") && message.contains("--- Rust ---"));
     assert!(message.contains(&other), "{message}");
 }
+
+#[test]
+fn set_thread_num_controls_the_worker_count_without_breaking_queries() {
+    let mut fbb = FlatBufferBuilder::new();
+    let root = FindClass::create(&mut fbb, &FindClassArgs::default());
+    fbb.finish(root, None);
+    let query = fbb.finished_data();
+
+    let cpp = demo();
+    cpp.set_thread_num(1);
+    let single = cpp.query(Op::FindClass, query);
+    assert_eq!(
+        single,
+        cpp.query(Op::FindClass, query),
+        "1 thread is deterministic"
+    );
+    cpp.set_thread_num(4);
+    let multi = cpp.query(Op::FindClass, query);
+    // Same rows whatever the thread count; their order is Task 18's business.
+    let (Value::Table(a), Value::Table(b)) = (
+        decode(Op::FindClass, &single).unwrap(),
+        decode(Op::FindClass, &multi).unwrap(),
+    ) else {
+        panic!("tables")
+    };
+    let (Value::List(mut a), Value::List(mut b)) = (a["classes"].clone(), b["classes"].clone())
+    else {
+        panic!("lists")
+    };
+    a.sort();
+    b.sort();
+    assert_eq!(a, b);
+    assert!(!a.is_empty());
+}

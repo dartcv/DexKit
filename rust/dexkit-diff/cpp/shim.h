@@ -84,10 +84,19 @@ void *dk_create_path(const char *path);
 void dk_release(void *dk);
 int dk_dex_num(void *dk);
 
+// The FlatBuffers queries are verified by the C++ verifier before they run, and rejected with
+// DK_UNVERIFIED when they fail it. The JNI bridge does not verify (it trusts the Kotlin
+// builder); the harness does, so that a malformed query cannot crash the oracle. The harness
+// only feeds valid queries, so results are unaffected.
+//
 // `input` is, by kind: a FlatBuffers query (Find*/BatchFind*), a UTF-8 descriptor (Get*Data),
 // little-endian i64 ids (Get*ByIds, any count) or exactly one little-endian i64 (the rest).
 int dk_query(void *dk, int kind, const uint8_t *input, size_t len, dk_buf *out);
 void dk_free(dk_buf *buf);
+
+// Sets the number of worker threads of the query scheduler; `num` must be > 0 (the JNI bridge
+// rejects 0 and negatives before it gets here).
+void dk_set_thread_num(void *dk, int num);
 
 // Runs the C++ FlatBuffers verifier for the query root of `kind` (Find*/BatchFind* only).
 // Returns 1 when the buffer verifies, 0 when it does not, DK_BAD_KIND for any other kind.

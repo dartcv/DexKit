@@ -256,6 +256,10 @@ int dk_query(void *dk, int kind, const uint8_t *input, size_t len, dk_buf *out) 
     }
 }
 
+void dk_set_thread_num(void *dk, int num) {
+    static_cast<dexkit::DexKit *>(dk)->SetThreadNum(num);
+}
+
 void dk_free(dk_buf *buf) {
     std::free(buf->data);
     buf->data = nullptr;

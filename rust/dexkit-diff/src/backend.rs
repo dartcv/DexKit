@@ -24,6 +24,9 @@
 pub trait Backend {
     fn dex_num(&self) -> usize;
 
+    /// Sets the number of worker threads used by queries; `n` must be > 0.
+    fn set_thread_num(&self, n: u32);
+
     /// Runs `op` on `input` (see [`InputKind`]) and returns the raw result bytes, or an empty
     /// vector when the operation yields a null result (a FlatBuffers buffer is never empty).
     fn query(&self, op: Op, input: &[u8]) -> Vec<u8>;

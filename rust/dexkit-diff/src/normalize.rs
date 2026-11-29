@@ -22,14 +22,16 @@
 //!
 //! Decoding rules:
 //! - a FlatBuffers result is verified with `flatbuffers::root` first; a buffer that does not
-//!   verify is an error, never a panic or undefined behavior;
+//!   verify is an error, never a panic or undefined behavior. The one exception is a string that
+//!   is not valid UTF-8 (dex strings are modified UTF-8): its raw bytes are kept and rendered
+//!   losslessly, see `Strings` and `text`;
 //! - an absent vector reads as an empty list (the wire format cannot tell them apart for any
 //!   reader), but an absent string or table is `Value::Null`, as a reader sees it;
 //! - lists keep their order; `compare` decides which lists are unordered;
 //! - floats are rendered with their exact bits, so `NaN` payloads and `-0.0` compare exactly;
 //! - a null result (an empty byte string) decodes to `Value::Null`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use dexkit_core::schema as fbs;
@@ -52,10 +54,6 @@ impl Value {
 
     fn debug(v: impl fmt::Debug) -> Value {
         Value::Scalar(format!("{v:?}"))
-    }
-
-    fn string(v: Option<&str>) -> Value {
-        v.map_or(Value::Null, Value::scalar)
     }
 
     fn table<const N: usize>(fields: [(&str, Value); N]) -> Value {
@@ -174,102 +172,171 @@ impl Op {
     }
 }
 
+/// Where the strings of a verified buffer really are. Dex strings are modified UTF-8, which the
+/// core writes into FlatBuffers strings as raw bytes, but the FlatBuffers verifier rejects
+/// strings that are not UTF-8. `prepare` therefore verifies a private copy in which every such
+/// string is overwritten with `?` (same length, same offset), and remembers the original bytes
+/// here by offset. Strings are read through [`Strings::value`], which maps a `&str` borrowed
+/// from the copy back to its original bytes.
+struct Strings {
+    base: usize,
+    original: HashMap<usize, Vec<u8>>,
+}
+
+impl Strings {
+    fn value(&self, s: Option<&str>) -> Value {
+        let Some(s) = s else {
+            return Value::Null;
+        };
+        let offset = (s.as_ptr() as usize).wrapping_sub(self.base);
+        match self.original.get(&offset) {
+            Some(bytes) if !s.is_empty() => text(bytes),
+            _ => text(s.as_bytes()),
+        }
+    }
+}
+
+/// Verifies `bytes` with `check` (a `flatbuffers::root::<T>` call), tolerating strings that are
+/// not UTF-8. Returns the copy to read from and its [`Strings`].
+fn prepare(
+    op: Op,
+    bytes: &[u8],
+    check: fn(&[u8]) -> Result<(), flatbuffers::InvalidFlatbuffer>,
+) -> Result<(Vec<u8>, Strings), DecodeError> {
+    let mut buf = bytes.to_vec();
+    let mut original = HashMap::new();
+    loop {
+        match check(&buf) {
+            Ok(()) => break,
+            Err(flatbuffers::InvalidFlatbuffer::Utf8Error { range, .. })
+                if !original.contains_key(&range.start) =>
+            {
+                original.insert(range.start, buf[range.clone()].to_vec());
+                buf[range].fill(b'?');
+            }
+            Err(e) => return Err(invalid(op, e)),
+        }
+    }
+    let base = buf.as_ptr() as usize;
+    Ok((buf, Strings { base, original }))
+}
+
+fn invalid(op: Op, e: flatbuffers::InvalidFlatbuffer) -> DecodeError {
+    DecodeError(format!("{} result does not verify: {e}", op.name()))
+}
+
+/// Verifies `$bytes` as a `$t` root and runs `$body` with its reader bound to `$r` and the
+/// string table bound to `$cx`.
+macro_rules! rooted {
+    ($op:expr, $bytes:expr, $t:ty, |$cx:ident, $r:ident| $body:expr) => {{
+        let (buf, $cx) = prepare($op, $bytes, |b| flatbuffers::root::<$t>(b).map(|_| ()))?;
+        let $r = flatbuffers::root::<$t>(&buf).map_err(|e| invalid($op, e))?;
+        $body
+    }};
+}
+
 /// Decodes the result `bytes` of `op`. Empty bytes are a null result.
 pub fn decode(op: Op, bytes: &[u8]) -> Result<Value, DecodeError> {
     if bytes.is_empty() {
         return Ok(Value::Null);
     }
-    let root = |e: flatbuffers::InvalidFlatbuffer| {
-        DecodeError(format!("{} result does not verify: {e}", op.name()))
-    };
     Ok(match op.result_kind() {
         ResultKind::ClassMeta => {
-            class_meta(flatbuffers::root::<fbs::ClassMeta>(bytes).map_err(root)?)
+            rooted!(op, bytes, fbs::ClassMeta, |cx, r| class_meta(&cx, r))
         }
         ResultKind::MethodMeta => {
-            method_meta(flatbuffers::root::<fbs::MethodMeta>(bytes).map_err(root)?)
+            rooted!(op, bytes, fbs::MethodMeta, |cx, r| method_meta(&cx, r))
         }
         ResultKind::FieldMeta => {
-            field_meta(flatbuffers::root::<fbs::FieldMeta>(bytes).map_err(root)?)
+            rooted!(op, bytes, fbs::FieldMeta, |cx, r| field_meta(&cx, r))
         }
         ResultKind::ClassHolder => {
-            let holder = flatbuffers::root::<fbs::ClassMetaArrayHolder>(bytes).map_err(root)?;
-            Value::table([("classes", classes(holder.classes()))])
+            rooted!(op, bytes, fbs::ClassMetaArrayHolder, |cx, r| Value::table(
+                [("classes", classes(&cx, r.classes()))]
+            ))
         }
         ResultKind::MethodHolder => {
-            let holder = flatbuffers::root::<fbs::MethodMetaArrayHolder>(bytes).map_err(root)?;
-            Value::table([("methods", methods(holder.methods()))])
+            rooted!(op, bytes, fbs::MethodMetaArrayHolder, |cx, r| Value::table(
+                [("methods", methods(&cx, r.methods()))]
+            ))
         }
         ResultKind::FieldHolder => {
-            let holder = flatbuffers::root::<fbs::FieldMetaArrayHolder>(bytes).map_err(root)?;
-            Value::table([("fields", fields(holder.fields()))])
+            rooted!(op, bytes, fbs::FieldMetaArrayHolder, |cx, r| Value::table(
+                [("fields", fields(&cx, r.fields()))]
+            ))
         }
         ResultKind::AnnotationHolder => {
-            let holder =
-                flatbuffers::root::<fbs::AnnotationMetaArrayHolder>(bytes).map_err(root)?;
-            Value::table([("annotations", annotations(holder.annotations()))])
+            rooted!(op, bytes, fbs::AnnotationMetaArrayHolder, |cx, r| {
+                Value::table([("annotations", annotations(&cx, r.annotations()))])
+            })
         }
         ResultKind::ParameterAnnotations => {
-            let holder = flatbuffers::root::<fbs::ParametersAnnotationMetaArrayHoler>(bytes)
-                .map_err(root)?;
-            Value::table([(
-                "annotations_array",
-                Value::list(holder.annotations_array().into_iter().flatten(), |one| {
-                    Value::table([("annotations", annotations(one.annotations()))])
-                }),
-            )])
+            rooted!(
+                op,
+                bytes,
+                fbs::ParametersAnnotationMetaArrayHoler,
+                |cx, r| Value::table([(
+                    "annotations_array",
+                    Value::list(r.annotations_array().into_iter().flatten(), |one| {
+                        Value::table([("annotations", annotations(&cx, one.annotations()))])
+                    }),
+                )])
+            )
         }
         ResultKind::BatchClassHolder => {
-            let holder =
-                flatbuffers::root::<fbs::BatchClassMetaArrayHolder>(bytes).map_err(root)?;
-            Value::table([(
-                "items",
-                Value::list(holder.items().into_iter().flatten(), |item| {
-                    Value::table([
-                        ("union_key", Value::string(item.union_key())),
-                        ("classes", classes(item.classes())),
-                    ])
-                }),
-            )])
+            rooted!(op, bytes, fbs::BatchClassMetaArrayHolder, |cx, r| {
+                Value::table([(
+                    "items",
+                    Value::list(r.items().into_iter().flatten(), |item| {
+                        Value::table([
+                            ("union_key", cx.value(item.union_key())),
+                            ("classes", classes(&cx, item.classes())),
+                        ])
+                    }),
+                )])
+            })
         }
         ResultKind::BatchMethodHolder => {
-            let holder =
-                flatbuffers::root::<fbs::BatchMethodMetaArrayHolder>(bytes).map_err(root)?;
-            Value::table([(
-                "items",
-                Value::list(holder.items().into_iter().flatten(), |item| {
-                    Value::table([
-                        ("union_key", Value::string(item.union_key())),
-                        ("methods", methods(item.methods())),
-                    ])
-                }),
-            )])
+            rooted!(op, bytes, fbs::BatchMethodMetaArrayHolder, |cx, r| {
+                Value::table([(
+                    "items",
+                    Value::list(r.items().into_iter().flatten(), |item| {
+                        Value::table([
+                            ("union_key", cx.value(item.union_key())),
+                            ("methods", methods(&cx, item.methods())),
+                        ])
+                    }),
+                )])
+            })
         }
         ResultKind::UsingNumbers => {
-            let holder =
-                flatbuffers::root::<fbs::UsingNumberMetaArrayHolder>(bytes).map_err(root)?;
-            Value::table([(
-                "items",
-                Value::list(holder.items().into_iter().flatten(), |n| {
-                    Value::table([
-                        ("raw_bits", Value::scalar(n.raw_bits())),
-                        ("op_code", Value::scalar(n.op_code())),
-                    ])
-                }),
-            )])
+            rooted!(op, bytes, fbs::UsingNumberMetaArrayHolder, |_cx, r| {
+                Value::table([(
+                    "items",
+                    Value::list(r.items().into_iter().flatten(), |n| {
+                        Value::table([
+                            ("raw_bits", Value::scalar(n.raw_bits())),
+                            ("op_code", Value::scalar(n.op_code())),
+                        ])
+                    }),
+                )])
+            })
         }
         ResultKind::UsingFields => {
-            let holder =
-                flatbuffers::root::<fbs::UsingFieldMetaArrayHolder>(bytes).map_err(root)?;
-            Value::table([(
-                "items",
-                Value::list(holder.items().into_iter().flatten(), |item| {
-                    Value::table([
-                        ("field", item.field().map_or(Value::Null, field_meta)),
-                        ("using_type", Value::debug(item.using_type())),
-                    ])
-                }),
-            )])
+            rooted!(op, bytes, fbs::UsingFieldMetaArrayHolder, |cx, r| {
+                Value::table([(
+                    "items",
+                    Value::list(r.items().into_iter().flatten(), |item| {
+                        Value::table([
+                            (
+                                "field",
+                                item.field().map_or(Value::Null, |f| field_meta(&cx, f)),
+                            ),
+                            ("using_type", Value::debug(item.using_type())),
+                        ])
+                    }),
+                )])
+            })
         }
         ResultKind::ParameterNames => parameter_names(bytes)?,
         ResultKind::OpCodes => op_codes(bytes)?,
@@ -281,30 +348,33 @@ fn ids(v: Option<Vector<'_, i32>>) -> Value {
     Value::list(v.into_iter().flatten(), Value::scalar)
 }
 
-fn classes(v: Option<Vector<'_, ForwardsUOffset<fbs::ClassMeta<'_>>>>) -> Value {
-    Value::list(v.into_iter().flatten(), class_meta)
+fn classes(cx: &Strings, v: Option<Vector<'_, ForwardsUOffset<fbs::ClassMeta<'_>>>>) -> Value {
+    Value::list(v.into_iter().flatten(), |c| class_meta(cx, c))
 }
 
-fn methods(v: Option<Vector<'_, ForwardsUOffset<fbs::MethodMeta<'_>>>>) -> Value {
-    Value::list(v.into_iter().flatten(), method_meta)
+fn methods(cx: &Strings, v: Option<Vector<'_, ForwardsUOffset<fbs::MethodMeta<'_>>>>) -> Value {
+    Value::list(v.into_iter().flatten(), |m| method_meta(cx, m))
 }
 
-fn fields(v: Option<Vector<'_, ForwardsUOffset<fbs::FieldMeta<'_>>>>) -> Value {
-    Value::list(v.into_iter().flatten(), field_meta)
+fn fields(cx: &Strings, v: Option<Vector<'_, ForwardsUOffset<fbs::FieldMeta<'_>>>>) -> Value {
+    Value::list(v.into_iter().flatten(), |f| field_meta(cx, f))
 }
 
-fn annotations(v: Option<Vector<'_, ForwardsUOffset<fbs::AnnotationMeta<'_>>>>) -> Value {
-    Value::list(v.into_iter().flatten(), annotation_meta)
+fn annotations(
+    cx: &Strings,
+    v: Option<Vector<'_, ForwardsUOffset<fbs::AnnotationMeta<'_>>>>,
+) -> Value {
+    Value::list(v.into_iter().flatten(), |a| annotation_meta(cx, a))
 }
 
-fn class_meta(c: fbs::ClassMeta<'_>) -> Value {
+fn class_meta(cx: &Strings, c: fbs::ClassMeta<'_>) -> Value {
     Value::table([
         ("id", Value::scalar(c.id())),
         ("dex_id", Value::scalar(c.dex_id())),
-        ("source_file", Value::string(c.source_file())),
+        ("source_file", cx.value(c.source_file())),
         ("modifiers", Value::scalar(c.modifiers())),
         ("access_flags", Value::scalar(c.access_flags())),
-        ("dex_descriptor", Value::string(c.dex_descriptor())),
+        ("dex_descriptor", cx.value(c.dex_descriptor())),
         ("super_class", Value::scalar(c.super_class())),
         ("interfaces", ids(c.interfaces())),
         ("methods", ids(c.methods())),
@@ -312,43 +382,46 @@ fn class_meta(c: fbs::ClassMeta<'_>) -> Value {
     ])
 }
 
-fn method_meta(m: fbs::MethodMeta<'_>) -> Value {
+fn method_meta(cx: &Strings, m: fbs::MethodMeta<'_>) -> Value {
     Value::table([
         ("id", Value::scalar(m.id())),
         ("dex_id", Value::scalar(m.dex_id())),
         ("class_id", Value::scalar(m.class_id())),
         ("modifiers", Value::scalar(m.modifiers())),
         ("access_flags", Value::scalar(m.access_flags())),
-        ("dex_descriptor", Value::string(m.dex_descriptor())),
+        ("dex_descriptor", cx.value(m.dex_descriptor())),
         ("return_type", Value::scalar(m.return_type())),
         ("parameter_types", ids(m.parameter_types())),
     ])
 }
 
-fn field_meta(f: fbs::FieldMeta<'_>) -> Value {
+fn field_meta(cx: &Strings, f: fbs::FieldMeta<'_>) -> Value {
     Value::table([
         ("id", Value::scalar(f.id())),
         ("dex_id", Value::scalar(f.dex_id())),
         ("class_id", Value::scalar(f.class_id())),
         ("modifiers", Value::scalar(f.modifiers())),
         ("access_flags", Value::scalar(f.access_flags())),
-        ("dex_descriptor", Value::string(f.dex_descriptor())),
+        ("dex_descriptor", cx.value(f.dex_descriptor())),
         ("type_id", Value::scalar(f.type_id())),
     ])
 }
 
-fn annotation_meta(a: fbs::AnnotationMeta<'_>) -> Value {
+fn annotation_meta(cx: &Strings, a: fbs::AnnotationMeta<'_>) -> Value {
     Value::table([
         ("dex_id", Value::scalar(a.dex_id())),
         ("type_id", Value::scalar(a.type_id())),
-        ("type_descriptor", Value::string(a.type_descriptor())),
+        ("type_descriptor", cx.value(a.type_descriptor())),
         ("visibility", Value::debug(a.visibility())),
         (
             "elements",
             Value::list(a.elements().into_iter().flatten(), |e| {
                 Value::table([
-                    ("name", Value::string(e.name())),
-                    ("value", e.value().map_or(Value::Null, encode_value_meta)),
+                    ("name", cx.value(e.name())),
+                    (
+                        "value",
+                        e.value().map_or(Value::Null, |v| encode_value_meta(cx, v)),
+                    ),
                 ])
             }),
         ),
@@ -363,7 +436,7 @@ fn float_bits64(v: f64) -> Value {
     Value::Scalar(format!("{v:?} [{:#018x}]", v.to_bits()))
 }
 
-fn encode_value_meta(m: fbs::AnnotationEncodeValueMeta<'_>) -> Value {
+fn encode_value_meta(cx: &Strings, m: fbs::AnnotationEncodeValueMeta<'_>) -> Value {
     use fbs::AnnotationEncodeValue as U;
     let tag = m.value_type();
     let value = match tag {
@@ -390,17 +463,19 @@ fn encode_value_meta(m: fbs::AnnotationEncodeValueMeta<'_>) -> Value {
             .map(|v| float_bits64(v.value())),
         U::EncodeValueString => m
             .value_as_encode_value_string()
-            .map(|v| Value::string(v.value())),
-        U::ClassMeta => m.value_as_class_meta().map(class_meta),
-        U::MethodMeta => m.value_as_method_meta().map(method_meta),
-        U::FieldMeta => m.value_as_field_meta().map(field_meta),
+            .map(|v| cx.value(v.value())),
+        U::ClassMeta => m.value_as_class_meta().map(|v| class_meta(cx, v)),
+        U::MethodMeta => m.value_as_method_meta().map(|v| method_meta(cx, v)),
+        U::FieldMeta => m.value_as_field_meta().map(|v| field_meta(cx, v)),
         U::AnnotationEncodeArray => m.value_as_annotation_encode_array().map(|a| {
             Value::table([(
                 "values",
-                Value::list(a.values().into_iter().flatten(), encode_value_meta),
+                Value::list(a.values().into_iter().flatten(), |v| {
+                    encode_value_meta(cx, v)
+                }),
             )])
         }),
-        U::AnnotationMeta => m.value_as_annotation_meta().map(annotation_meta),
+        U::AnnotationMeta => m.value_as_annotation_meta().map(|v| annotation_meta(cx, v)),
         U::EncodeValueNull => m
             .value_as_encode_value_null()
             .map(|v| Value::scalar(v.value())),
@@ -454,15 +529,25 @@ impl<'a> Records<'a> {
     }
 }
 
-/// Dex strings are modified UTF-8; bytes that are not valid UTF-8 are kept exactly, as hex.
+/// Renders raw string bytes as lossless text: valid UTF-8 as is, every other byte as `\xNN`, and
+/// the backslash itself as `\x5c`. Reading the text back (`\xNN` is one byte, anything else is
+/// its UTF-8 bytes) recovers the bytes exactly, so equal byte strings give equal values and
+/// different ones never do. Dex strings are modified UTF-8 and are often not valid UTF-8.
 fn text(bytes: &[u8]) -> Value {
-    match std::str::from_utf8(bytes) {
-        Ok(s) => Value::scalar(s),
-        Err(_) => {
-            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-            Value::Scalar(format!("<non-utf8 {hex}>"))
+    let mut out = String::new();
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if c == '\\' {
+                out.push_str("\\x5c");
+            } else {
+                out.push(c);
+            }
+        }
+        for b in chunk.invalid() {
+            out.push_str(&format!("\\x{b:02x}"));
         }
     }
+    Value::Scalar(out)
 }
 
 const NULL_LEN: u32 = u32::MAX;
@@ -541,7 +626,113 @@ mod tests {
         bytes.extend([0xc0, 0x80]); // modified UTF-8 NUL
         assert_eq!(
             decode(Op::GetMethodUsingStrings, &bytes).unwrap(),
-            Value::List(vec![Value::Scalar("<non-utf8 c080>".into())])
+            Value::List(vec![Value::Scalar("\\xc0\\x80".into())])
+        );
+    }
+
+    use flatbuffers::{FlatBufferBuilder, WIPOffset};
+
+    /// A `ClassMeta` buffer whose descriptor is exactly `descriptor`, bytes and all.
+    fn class_meta_with(descriptor: &[u8]) -> Vec<u8> {
+        let mut fbb = FlatBufferBuilder::new();
+        let raw = fbb.create_byte_string(descriptor);
+        let meta = fbs::ClassMeta::create(
+            &mut fbb,
+            &fbs::ClassMetaArgs {
+                dex_descriptor: Some(WIPOffset::new(raw.value())),
+                ..Default::default()
+            },
+        );
+        fbb.finish(meta, None);
+        fbb.finished_data().to_vec()
+    }
+
+    fn descriptor_of(value: &Value) -> &Value {
+        let Value::Table(fields) = value else {
+            panic!("a table: {value:?}")
+        };
+        &fields["dex_descriptor"]
+    }
+
+    #[test]
+    fn normalize_preserves_non_utf8_strings() {
+        // Modified-UTF-8 NUL (C0 80) and a lone surrogate (ED A0 80), as dex files spell them.
+        let raw: &[u8] = b"La/\xC0\x80/\xED\xA0\x80;";
+        let bytes = class_meta_with(raw);
+        assert!(
+            flatbuffers::root::<fbs::ClassMeta>(&bytes).is_err(),
+            "the stock verifier rejects it, which is the point"
+        );
+
+        let value = decode(Op::GetClassData, &bytes).expect("non-UTF-8 strings must decode");
+        assert_eq!(
+            descriptor_of(&value),
+            &Value::Scalar("La/\\xc0\\x80/\\xed\\xa0\\x80;".into())
+        );
+        // Identical to itself.
+        assert_eq!(value, decode(Op::GetClassData, &bytes).unwrap());
+        // Distinct from the same string with bytes changed.
+        for changed in [
+            &b"La/\xC0\x81/\xED\xA0\x80;"[..],
+            b"La/\xC0\x80/\xED\xA0\x81;",
+            b"La/\xC0\x80/\xED\xA0;",
+        ] {
+            let other = decode(Op::GetClassData, &class_meta_with(changed)).unwrap();
+            assert_ne!(value, other, "{changed:x?}");
+        }
+        // Distinct from valid text that merely looks like the escapes.
+        let lookalike = decode(
+            Op::GetClassData,
+            &class_meta_with(br"La/\xc0\x80/\xed\xa0\x80;"),
+        )
+        .unwrap();
+        assert_ne!(value, lookalike);
+        // Valid strings are unaffected.
+        let plain = decode(Op::GetClassData, &class_meta_with("Lé/α;".as_bytes())).unwrap();
+        assert_eq!(descriptor_of(&plain), &Value::Scalar("Lé/α;".into()));
+    }
+
+    #[test]
+    fn non_utf8_strings_in_a_list_keep_their_own_bytes() {
+        let mut fbb = FlatBufferBuilder::new();
+        let descriptors: [&[u8]; 4] = [b"Lok;", b"L\xC0\x80;", b"L\xFF;", b"L\xC0\x80;"];
+        let metas: Vec<_> = descriptors
+            .iter()
+            .map(|d| {
+                let raw = fbb.create_byte_string(d);
+                fbs::ClassMeta::create(
+                    &mut fbb,
+                    &fbs::ClassMetaArgs {
+                        dex_descriptor: Some(WIPOffset::new(raw.value())),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        let classes = fbb.create_vector(&metas);
+        let holder = fbs::ClassMetaArrayHolder::create(
+            &mut fbb,
+            &fbs::ClassMetaArrayHolderArgs {
+                classes: Some(classes),
+            },
+        );
+        fbb.finish(holder, None);
+        let Value::Table(fields) = decode(Op::FindClass, fbb.finished_data()).unwrap() else {
+            panic!("a table")
+        };
+        let Value::List(rows) = &fields["classes"] else {
+            panic!("a list")
+        };
+        let seen: Vec<&Value> = rows.iter().map(descriptor_of).collect();
+        let text = |s: &str| Value::Scalar(s.to_owned());
+        assert_eq!(
+            seen,
+            [
+                &text("Lok;"),
+                &text("L\\xc0\\x80;"),
+                &text("L\\xff;"),
+                &text("L\\xc0\\x80;")
+            ]
         );
     }
 

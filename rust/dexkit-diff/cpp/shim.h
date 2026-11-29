@@ -1,0 +1,100 @@
+// DexKit - An high-performance runtime parsing library for dex
+// implemented in C++.
+// Copyright (C) 2022-2023 LuckyPray
+// https://github.com/LuckyPray/DexKit
+//
+// This program is free software: you can redistribute it and/or
+// modify it under the terms of the GNU Lesser General Public
+// License as published by the Free Software Foundation, either
+// version 3 of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see
+// <https://www.gnu.org/licenses/>.
+
+// C ABI between the Rust differential harness and the C++ core.
+//
+// Result conventions for dk_query():
+//   * FlatBuffers results: the finished buffer, byte for byte as the JNI bridge returns it.
+//   * GetParameterNames:   u32le count, then per element u32le length (0xFFFFFFFF = null) + bytes.
+//   * GetMethodOpCodes:    u32le count, then count * u32le (the JNI bridge returns an IntArray).
+//   * GetMethodUsingStrings: u32le count, then per element u32le length + bytes.
+// A return value of DK_NULL means the JNI bridge would have returned a null array.
+
+#ifndef DEXKIT_DIFF_SHIM_H
+#define DEXKIT_DIFF_SHIM_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Numbered in the declaration order of the query/getter `external fun`s in DexKitBridge.kt.
+enum dk_kind {
+    DK_BATCH_FIND_CLASS_USING_STRINGS = 0,
+    DK_BATCH_FIND_METHOD_USING_STRINGS,
+    DK_FIND_CLASS,
+    DK_FIND_METHOD,
+    DK_FIND_FIELD,
+    DK_GET_CLASS_DATA,
+    DK_GET_METHOD_DATA,
+    DK_GET_FIELD_DATA,
+    DK_GET_CLASS_BY_IDS,
+    DK_GET_METHOD_BY_IDS,
+    DK_GET_FIELD_BY_IDS,
+    DK_GET_CLASS_ANNOTATIONS,
+    DK_GET_FIELD_ANNOTATIONS,
+    DK_GET_METHOD_ANNOTATIONS,
+    DK_GET_PARAMETER_NAMES,
+    DK_GET_PARAMETER_ANNOTATIONS,
+    DK_GET_METHOD_OP_CODES,
+    DK_GET_CALL_METHODS,
+    DK_GET_INVOKE_METHODS,
+    DK_GET_METHOD_USING_STRINGS,
+    DK_GET_METHOD_USING_NUMBERS,
+    DK_GET_METHOD_USING_FIELDS,
+    DK_FIELD_GET_METHODS,
+    DK_FIELD_PUT_METHODS,
+    DK_KIND_COUNT
+};
+
+enum dk_status {
+    DK_OK = 0,
+    DK_NULL = 1,           // the JNI bridge returns null
+    DK_BAD_KIND = -1,
+    DK_BAD_INPUT = -2,     // malformed id / descriptor input
+    DK_UNVERIFIED = -3,    // query buffer rejected by the C++ FlatBuffers verifier
+    DK_EXCEPTION = -4,     // the C++ core threw
+};
+
+typedef struct dk_buf {
+    uint8_t *data;
+    size_t len;
+} dk_buf;
+
+// Opens an APK / dex file; returns NULL on failure.
+void *dk_create_path(const char *path);
+void dk_release(void *dk);
+int dk_dex_num(void *dk);
+
+// `input` is, by kind: a FlatBuffers query (Find*/BatchFind*), a UTF-8 descriptor (Get*Data),
+// little-endian i64 ids (Get*ByIds, any count) or exactly one little-endian i64 (the rest).
+int dk_query(void *dk, int kind, const uint8_t *input, size_t len, dk_buf *out);
+void dk_free(dk_buf *buf);
+
+// Runs the C++ FlatBuffers verifier for the query root of `kind` (Find*/BatchFind* only).
+// Returns 1 when the buffer verifies, 0 when it does not, DK_BAD_KIND for any other kind.
+int dk_verify(int kind, const uint8_t *input, size_t len);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

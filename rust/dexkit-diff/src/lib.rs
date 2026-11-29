@@ -16,4 +16,30 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see
 // <https://www.gnu.org/licenses/>.
-// <https://github.com/LuckyPray/DexKit/blob/master/LICENSE>.
+
+//! Differential harness: runs the C++ core (through a C shim) and, later, the Rust core on the
+//! same query, and compares the results structurally.
+
+pub mod backend;
+pub mod compare;
+pub mod cpp;
+pub mod normalize;
+
+use std::path::PathBuf;
+
+pub use backend::{Backend, Op};
+pub use compare::{assert_same, UNORDERED_OPS};
+pub use cpp::{cpp_verify, CppBackend, CppError};
+pub use normalize::Value;
+
+/// The demo APK fixture produced by `:dexkit:copyReleaseDemo`.
+pub fn demo_apk() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dexkit/apk/demo.apk")
+}
+
+/// A larger APK for benchmarks, taken from `$DEXKIT_BENCH_APK`. A path that is set but wrong is
+/// returned as is, so that opening it fails loudly instead of silently skipping the benchmark.
+pub fn bench_apk() -> Option<PathBuf> {
+    let path = std::env::var_os("DEXKIT_BENCH_APK").filter(|p| !p.is_empty())?;
+    Some(PathBuf::from(path))
+}

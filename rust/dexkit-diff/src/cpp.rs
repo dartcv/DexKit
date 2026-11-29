@@ -1,0 +1,180 @@
+// DexKit - An high-performance runtime parsing library for dex
+// implemented in Rust.
+// Copyright (C) 2022-2023 LuckyPray
+// https://github.com/LuckyPray/DexKit
+//
+// This program is free software: you can redistribute it and/or
+// modify it under the terms of the GNU Lesser General Public
+// License as published by the Free Software Foundation, either
+// version 3 of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see
+// <https://www.gnu.org/licenses/>.
+
+//! `CppBackend`: the C++ core, driven through the C shim in `cpp/shim.h`.
+
+use std::ffi::{c_char, c_int, c_void, CString};
+use std::fmt;
+use std::path::Path;
+
+use crate::backend::{Backend, Op};
+
+#[repr(C)]
+struct DkBuf {
+    data: *mut u8,
+    len: usize,
+}
+
+extern "C" {
+    fn dk_create_path(path: *const c_char) -> *mut c_void;
+    fn dk_release(dk: *mut c_void);
+    fn dk_dex_num(dk: *mut c_void) -> c_int;
+    fn dk_query(
+        dk: *mut c_void,
+        kind: c_int,
+        input: *const u8,
+        len: usize,
+        out: *mut DkBuf,
+    ) -> c_int;
+    fn dk_free(buf: *mut DkBuf);
+    fn dk_verify(kind: c_int, input: *const u8, len: usize) -> c_int;
+}
+
+const DK_OK: c_int = 0;
+const DK_NULL: c_int = 1;
+
+/// A failed call into the C++ core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CppError {
+    /// The shim does not know the kind.
+    BadKind,
+    /// The input is malformed for the operation (e.g. an id list that is not a multiple of 8).
+    BadInput,
+    /// The query buffer is rejected by the C++ FlatBuffers verifier.
+    Unverified,
+    /// The C++ core threw.
+    Exception,
+}
+
+impl fmt::Display for CppError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            CppError::BadKind => "unknown operation kind",
+            CppError::BadInput => "malformed input for the operation",
+            CppError::Unverified => "query buffer rejected by the C++ FlatBuffers verifier",
+            CppError::Exception => "the C++ core threw an exception",
+        })
+    }
+}
+
+impl std::error::Error for CppError {}
+
+fn status_to_error(status: c_int) -> CppError {
+    match status {
+        -1 => CppError::BadKind,
+        -2 => CppError::BadInput,
+        -3 => CppError::Unverified,
+        _ => CppError::Exception,
+    }
+}
+
+/// The C++ `dexkit::DexKit`, opened on one APK or dex file.
+pub struct CppBackend {
+    handle: *mut c_void,
+}
+
+// SAFETY: `dexkit::DexKit` is the object the JNI bridge shares between Java threads: every
+// query path takes its internal locks, and the handle is only freed by `Drop`, which needs
+// exclusive ownership.
+unsafe impl Send for CppBackend {}
+// SAFETY: see `Send`; concurrent queries are supported by the C++ core.
+unsafe impl Sync for CppBackend {}
+
+impl CppBackend {
+    /// Opens an APK or dex file, panicking with the path on failure.
+    pub fn open(path: impl AsRef<Path>) -> Self {
+        let path = path.as_ref();
+        Self::try_open(path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()))
+    }
+
+    pub fn try_open(path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = path.as_ref();
+        let c_path = CString::new(path.to_string_lossy().into_owned())
+            .map_err(|_| "path contains a NUL byte".to_owned())?;
+        // SAFETY: `c_path` is a valid NUL-terminated string that outlives the call.
+        let handle = unsafe { dk_create_path(c_path.as_ptr()) };
+        if handle.is_null() {
+            Err("the C++ core could not open it".to_owned())
+        } else {
+            Ok(Self { handle })
+        }
+    }
+
+    /// Like [`Backend::query`], but reports a failed call instead of panicking.
+    pub fn try_query(&self, op: Op, input: &[u8]) -> Result<Vec<u8>, CppError> {
+        let mut out = DkBuf {
+            data: std::ptr::null_mut(),
+            len: 0,
+        };
+        // SAFETY: `handle` is live (owned by `self`), `input` is a valid slice for `len`
+        // bytes, and `out` is a valid out parameter that the shim initialises.
+        let status = unsafe {
+            dk_query(
+                self.handle,
+                op.kind(),
+                input.as_ptr(),
+                input.len(),
+                &mut out,
+            )
+        };
+        match status {
+            DK_OK => {
+                // SAFETY: on DK_OK the shim returns `len` initialised bytes at `data`
+                // (`data` is non-null even for `len == 0`).
+                let bytes = unsafe { std::slice::from_raw_parts(out.data, out.len) }.to_vec();
+                // SAFETY: `out` was filled by `dk_query` and is freed exactly once.
+                unsafe { dk_free(&mut out) };
+                Ok(bytes)
+            }
+            DK_NULL => Ok(Vec::new()),
+            other => Err(status_to_error(other)),
+        }
+    }
+}
+
+impl Backend for CppBackend {
+    fn dex_num(&self) -> usize {
+        // SAFETY: `handle` is live.
+        let n = unsafe { dk_dex_num(self.handle) };
+        usize::try_from(n).expect("dex count is never negative")
+    }
+
+    fn query(&self, op: Op, input: &[u8]) -> Vec<u8> {
+        self.try_query(op, input)
+            .unwrap_or_else(|e| panic!("C++ {}: {e}", op.name()))
+    }
+}
+
+impl Drop for CppBackend {
+    fn drop(&mut self) {
+        // SAFETY: `handle` came from `dk_create_path` and is released exactly once.
+        unsafe { dk_release(self.handle) };
+    }
+}
+
+/// Runs the C++ FlatBuffers verifier on a query buffer of `op` (the five `Find*` / `BatchFind*`
+/// operations). `None` for any other operation.
+pub fn cpp_verify(op: Op, buffer: &[u8]) -> Option<bool> {
+    // SAFETY: `buffer` is a valid slice for `len` bytes; the shim copies it before reading.
+    match unsafe { dk_verify(op.kind(), buffer.as_ptr(), buffer.len()) } {
+        1 => Some(true),
+        0 => Some(false),
+        _ => None,
+    }
+}

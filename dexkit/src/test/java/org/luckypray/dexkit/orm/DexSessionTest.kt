@@ -23,6 +23,14 @@ class DexSessionTest {
         val byClassName by method(searchIn = Sender) { paramTypes(Content.className) }
         val byData by method(searchIn = Sender) { name = Sender.send.data.name }
         val boom by method { throw IllegalStateException("boom") }
+        val todo by method { TODO("later") }
+    }
+
+    // Unnamed definitions that refer to each other: resolution must report a cycle, not overflow the stack.
+    object InlineCycle : DexSchema() {
+        val a: ClassDefinition = findClass { superClass(b) }
+        val b: ClassDefinition = findClass { superClass(a) }
+        val node by method(searchIn = a) { name = "x" }
     }
 
     object NamedListener : DexEntity("org.luckypray.dexkit.ormfixture.Chat\$Listener")
@@ -50,7 +58,7 @@ class DexSessionTest {
 
         val catalog = DexCatalog(
             "session", "Lookups" to Lookups, "NamedListener" to NamedListener, "Missing" to Missing,
-            "NoLocate" to NoLocate, "CycleA" to CycleA, "CycleB" to CycleB,
+            "NoLocate" to NoLocate, "CycleA" to CycleA, "CycleB" to CycleB, "InlineCycle" to InlineCycle,
         )
     }
 
@@ -95,6 +103,20 @@ class DexSessionTest {
             reason(NoLocate),
         )
         assertTrue(reason(CycleA.link).endsWith("cycle: CycleA -> CycleB -> CycleA"))
+    }
+
+    @Test
+    fun aCycleThroughUnnamedQueriesIsAFailureNotAStackOverflow() {
+        assertEquals("cycle: <unnamed query> -> <unnamed query>", reason(InlineCycle.node))
+    }
+
+    @Test
+    fun errorsThrownByOneNodeOnlyFailThatNode() = withSession { s, _ ->
+        assertEquals(
+            "kotlin.NotImplementedError: An operation is not implemented: later",
+            (s.resolve(Lookups.todo) as DexOutcome.Failed).reason,
+        )
+        assertTrue(s.resolve(Lookups.inPackage) is DexOutcome.Located)
     }
 
     @Test

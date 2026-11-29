@@ -48,6 +48,7 @@ import org.luckypray.dexkit.result.ClassData
 import org.luckypray.dexkit.result.FieldData
 import org.luckypray.dexkit.result.MethodData
 import java.io.Closeable
+import java.util.Collections
 import java.util.IdentityHashMap
 
 // A lookup that cannot produce its result; reason is what the analysis records. It is control flow, so it carries no
@@ -69,6 +70,7 @@ internal class DexSession(
 
     private val memo = IdentityHashMap<Any, Resolution>()
     private val stack = ArrayList<DexNode<*>>()
+    private val evaluating: MutableSet<Any> = Collections.newSetFromMap(IdentityHashMap())
 
     init {
         check(active.get() == null) { "A Dex analysis is already running on this thread" }
@@ -137,7 +139,8 @@ internal class DexSession(
             Resolution(locate(node), null)
         } catch (e: ResolutionFailure) {
             Resolution(emptyList(), e.reason)
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
+            if (!e.failsOnlyTheNode()) throw e
             Resolution(emptyList(), e.toString())
         } finally {
             stack.removeAt(stack.lastIndex)
@@ -163,19 +166,31 @@ internal class DexSession(
         return resolution.data as List<D>
     }
 
-    // An unnamed definition fails with its own reason, which its dependent records unchanged.
+    // An unnamed definition fails with its own reason, which its dependent records unchanged. Unnamed definitions are
+    // not on the named stack, so their own in-progress set stops a cycle among them before it overflows the stack.
     @Suppress("UNCHECKED_CAST")
     private fun <D : Any> inline(definition: Any, compute: () -> List<D>): List<D> {
-        val resolution = memo[definition] ?: try {
-            Resolution(compute(), null)
-        } catch (e: ResolutionFailure) {
-            Resolution(emptyList(), e.reason)
-        } catch (e: Exception) {
-            Resolution(emptyList(), e.toString())
+        val resolution = memo[definition] ?: run {
+            if (!evaluating.add(definition)) throw ResolutionFailure("cycle: <unnamed query> -> <unnamed query>")
+            try {
+                Resolution(compute(), null)
+            } catch (e: ResolutionFailure) {
+                Resolution(emptyList(), e.reason)
+            } catch (e: Throwable) {
+                if (!e.failsOnlyTheNode()) throw e
+                Resolution(emptyList(), e.toString())
+            } finally {
+                evaluating.remove(definition)
+            }
         }.also { memo[definition] = it }
         resolution.failure?.let { throw ResolutionFailure(it) }
         return resolution.data as List<D>
     }
+
+    // What one lookup may throw without stopping the analysis: exceptions, and the errors user code raises on purpose
+    // (TODO(), a failed assert). Anything else, such as running out of memory, still stops it.
+    private fun Throwable.failsOnlyTheNode(): Boolean =
+        this is Exception || this is NotImplementedError || this is AssertionError
 
     private fun evaluate(definition: ClassDefinition): List<ClassData> {
         val found = when (val locator = definition.locator) {

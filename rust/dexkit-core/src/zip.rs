@@ -52,6 +52,8 @@ const FLAG_ENCRYPTED: u16 = 1;
 const FLAG_HAS_DATA_DESC: u16 = 0x0008;
 /// A deflate stream cannot expand by more than this factor.
 const MAX_DEFLATE_RATIO: u64 = 1032;
+/// Largest buffer reserved up front for an inflated entry.
+const MAX_PREALLOC: usize = 64 << 20;
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes(
@@ -532,7 +534,9 @@ impl<'a> ZipEntry<'a> {
                     return None;
                 }
                 let want = usize::try_from(m.uncomp_size).ok()?;
-                let mut out = Vec::with_capacity(want);
+                // `want` comes from the archive; never preallocate more than a
+                // bounded amount and let the buffer grow with real output.
+                let mut out = Vec::with_capacity(want.min(MAX_PREALLOC));
                 // Read one byte past the expected size to detect streams that
                 // are longer than advertised.
                 let mut dec = DeflateDecoder::new(data).take(want as u64 + 1);
@@ -616,13 +620,19 @@ pub fn extract_dex_images(img: Arc<Image>, unzip_threads: usize) -> Result<Vec<I
         done
     };
     std::thread::scope(|s| {
-        let handles: Vec<_> = (1..threads).map(|_| s.spawn(work)).collect();
+        // A failed spawn only reduces parallelism; the calling thread works too.
+        let handles: Vec<_> = (1..threads)
+            .filter_map(|_| std::thread::Builder::new().spawn_scoped(s, work).ok())
+            .collect();
         for (i, image) in work() {
             results[i] = image;
         }
         for h in handles {
-            for (i, image) in h.join().expect("unzip worker panicked") {
-                results[i] = image;
+            // A panicked worker loses its results, which count as skipped entries.
+            if let Ok(done) = h.join() {
+                for (i, image) in done {
+                    results[i] = image;
+                }
             }
         }
     });

@@ -36,30 +36,57 @@ pub enum Image {
     Mapped(Mmap),
     /// Heap bytes.
     Owned(Vec<u8>),
-    /// A range inside memory kept alive by `owner` (for example a slice of a
-    /// mapped APK, or an ART dex cookie). Never mutated while `owner` lives.
-    Borrowed {
-        ptr: *const u8,
-        len: usize,
-        owner: Box<dyn Send + Sync>,
-    },
+    /// A range inside memory kept alive by an owner (for example a slice of a
+    /// mapped APK, or an ART dex cookie). Built with [`Image::slice_of`] or the
+    /// unsafe [`BorrowedImage::new`].
+    Borrowed(BorrowedImage),
 }
 
-// SAFETY: every variant is immutable after construction. `Mmap` and `Vec<u8>`
-// are already Send + Sync; `Borrowed` points into memory that `owner` keeps
-// alive and that nobody mutates, and `owner` itself is Send + Sync.
-unsafe impl Send for Image {}
+/// A byte range kept alive by an owner. Fields are private so that safe code
+/// cannot forge a pointer and length.
+pub struct BorrowedImage {
+    ptr: *const u8,
+    len: usize,
+    #[allow(dead_code)] // held only to keep `ptr..ptr + len` alive
+    owner: Box<dyn Send + Sync>,
+}
+
+// SAFETY: `BorrowedImage::new` requires the memory to be immutable and kept
+// alive by `owner`, and `owner` is Send + Sync, so sharing or moving the
+// read-only view across threads is sound.
+unsafe impl Send for BorrowedImage {}
 // SAFETY: see the `Send` impl above; shared access is read-only.
-unsafe impl Sync for Image {}
+unsafe impl Sync for BorrowedImage {}
+
+impl BorrowedImage {
+    /// Wrap `len` bytes at `ptr`.
+    ///
+    /// # Safety
+    /// The caller guarantees that, for as long as `owner` is alive (that is,
+    /// for the whole lifetime of the returned value):
+    /// - `ptr..ptr + len` is a single allocation, valid for reads and
+    ///   properly bounded (`len <= isize::MAX`; `ptr` may be dangling only if
+    ///   `len == 0`);
+    /// - the memory is never mutated or freed, by `owner` or anyone else;
+    /// - the address of the memory does not change when `owner` is moved.
+    pub unsafe fn new(ptr: *const u8, len: usize, owner: Box<dyn Send + Sync>) -> Self {
+        BorrowedImage { ptr, len, owner }
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: `BorrowedImage::new` obliges its caller to keep
+        // `ptr..ptr + len` readable and immutable while `owner` (stored in
+        // `self`) is alive, and fields are private so nothing else can set them.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
 
 impl Image {
     pub fn bytes(&self) -> &[u8] {
         match self {
             Image::Mapped(m) => m,
             Image::Owned(v) => v,
-            // SAFETY: constructors guarantee `ptr..ptr+len` is readable and
-            // immutable for as long as `owner` (stored in `self`) is alive.
-            Image::Borrowed { ptr, len, .. } => unsafe { std::slice::from_raw_parts(*ptr, *len) },
+            Image::Borrowed(b) => b.bytes(),
         }
     }
 
@@ -72,16 +99,18 @@ impl Image {
     }
 
     /// Borrow `offset..offset+len` of `parent` without copying. The parent is
-    /// kept alive by the returned image. Returns `None` when out of bounds.
+    /// kept alive by the returned image. Returns `None` when the range is out
+    /// of bounds (or overflows).
     pub fn slice_of(parent: Arc<Image>, offset: usize, len: usize) -> Option<Image> {
         let end = offset.checked_add(len)?;
         let sub = parent.bytes().get(offset..end)?;
         let ptr = sub.as_ptr();
-        Some(Image::Borrowed {
-            ptr,
-            len,
-            owner: Box::new(parent),
-        })
+        // SAFETY: `sub` is a bounds-checked sub-slice of `parent`'s bytes, and
+        // `parent` is stored as the owner. `Image` contents are immutable, and
+        // the bytes live in an mmap or a heap buffer whose address is stable
+        // when the `Arc` is moved.
+        let borrowed = unsafe { BorrowedImage::new(ptr, len, Box::new(parent)) };
+        Some(Image::Borrowed(borrowed))
     }
 }
 

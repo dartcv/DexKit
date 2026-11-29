@@ -550,3 +550,57 @@ fn garbage_never_panics() {
         let _ = extract_dex_images(Arc::new(Image::Owned(bytes)), 2);
     }
 }
+
+#[test]
+fn borrowed_slice_of_out_of_bounds_is_rejected() {
+    let parent = Arc::new(Image::Owned((0u8..100).collect()));
+    let ok = Image::slice_of(parent.clone(), 10, 20).expect("in bounds");
+    assert!(matches!(ok, Image::Borrowed(_)));
+    assert_eq!(ok.bytes(), &(10u8..30).collect::<Vec<_>>()[..]);
+    let empty = Image::slice_of(parent.clone(), 100, 0).expect("empty tail slice");
+    assert!(empty.is_empty());
+    for (off, len) in [
+        (0, 101),
+        (101, 0),
+        (100, 1),
+        (usize::MAX, 1),
+        (1, usize::MAX),
+        (usize::MAX, usize::MAX),
+        (50, 51),
+    ] {
+        assert!(
+            Image::slice_of(parent.clone(), off, len).is_none(),
+            "{off} {len}"
+        );
+    }
+    // The borrowed view keeps the parent alive.
+    drop(parent);
+    assert_eq!(ok.bytes()[0], 10);
+}
+
+#[test]
+fn huge_declared_size_does_not_abort() {
+    // A deflated ZIP64 entry with a few compressed bytes that declares ~100 GB.
+    let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(b"tiny").unwrap();
+    let compressed = enc.finish().unwrap();
+    let name = b"classes.dex";
+    let mut bytes = hand_built_zip64(name, &compressed);
+    let huge: u64 = 100 * (1 << 30);
+    // Local header: method at 8, ZIP64 extra (uncomp first) after the name.
+    bytes[8..10].copy_from_slice(&8u16.to_le_bytes());
+    let lfh_uncomp = 30 + name.len() + 4;
+    bytes[lfh_uncomp..lfh_uncomp + 8].copy_from_slice(&huge.to_le_bytes());
+    // Central directory: method at +10, ZIP64 extra after the name.
+    let cd = find_last(&bytes, *b"PK\x01\x02");
+    bytes[cd + 10..cd + 12].copy_from_slice(&8u16.to_le_bytes());
+    let cd_uncomp = cd + 46 + name.len() + 4;
+    bytes[cd_uncomp..cd_uncomp + 8].copy_from_slice(&huge.to_le_bytes());
+
+    let archive = ZipArchive::open(&bytes).expect("directory parses");
+    let entry = archive.find("classes.dex").unwrap();
+    assert_eq!(entry.uncompressed_size(), huge);
+    assert_eq!(entry.read().err(), Some(Error::OpenZipFileFailed));
+    let images = extract_dex_images(Arc::new(Image::Owned(bytes)), 4).unwrap();
+    assert!(images.is_empty());
+}

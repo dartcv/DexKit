@@ -1,0 +1,31 @@
+[package]
+name = "dexkit-core-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.dexkit-core]
+path = ".."
+
+# Not part of the parent workspace (see `exclude` in rust/Cargo.toml).
+[workspace]
+
+[[bin]]
+name = "dex_parse"
+path = "fuzz_targets/dex_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zip_open"
+path = "fuzz_targets/zip_open.rs"
+test = false
+doc = false
+bench = false

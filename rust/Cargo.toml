@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["dexkit-core", "dexkit-jni", "dexkit-diff", "dexkit-bench"]
+# cargo-fuzz crate; built only with a nightly toolchain via `cargo +nightly fuzz`.
+exclude = ["dexkit-core/fuzz"]
 
 [workspace.package]
 version = "0.1.0"

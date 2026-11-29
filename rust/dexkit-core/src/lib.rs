@@ -18,6 +18,7 @@
 // <https://www.gnu.org/licenses/>.
 // <https://github.com/LuckyPray/DexKit/blob/master/LICENSE>.
 
+pub mod dex;
 pub mod dexkit;
 pub mod error;
 pub mod mmap;

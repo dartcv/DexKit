@@ -41,14 +41,13 @@
 //!   map shared between query threads). An `ElementType` constant the schema does not know
 //!   (e.g. `MODULE`) sets no bit here.
 
+use super::cache::CacheScope;
 use super::class::class_matches;
 use super::encode_value::annotation_elements_match;
+use super::using::UsingStrings;
 use super::{hungarian, in_count_range, MatchCtx, MatchResult};
 use crate::dex::{AnnotationSet, EncodedAnnotation, EncodedValue};
-use crate::schema::{
-    AnnotationMatcher, AnnotationsMatcher, MatchType, StringMatchType, StringMatcher,
-};
-use crate::string_match::{normalize_similar_regex, StringPredicate};
+use crate::schema::{AnnotationMatcher, AnnotationsMatcher, MatchType};
 
 /// `IsAnnotationMatched`.
 pub fn annotation_matches(
@@ -170,23 +169,8 @@ fn get_annotation_using_strings(annotation: &EncodedAnnotation<'_>) -> Vec<u32> 
     result
 }
 
-/// `CanUseKeywordUsingStringsMatchers`: every matcher has a value.
-fn can_use_keyword_using_strings_matchers<'a>(
-    matchers: impl IntoIterator<Item = StringMatcher<'a>>,
-) -> bool {
-    matchers.into_iter().all(|m| m.value().is_some())
-}
-
-/// `IsAnnotationUsingStringsMatched`.
-///
-/// When a matcher has no value, every matcher must accept one of the strings
-/// (`IsStringMatched`, a valueless one accepting any). Otherwise C++ runs the keyword trie:
-/// the matchers become keywords (deduplicated by their normalized text, the match type of the
-/// last one with that text winning, each keeping its own `ignore_case`), and every keyword
-/// must be hit by some string under its match type. A trie hit of a keyword in a string is an
-/// occurrence of it (ASCII case-folded if `ignore_case`), so "hit under the match type" is
-/// [`StringPredicate`] with that type; the trie never reports the empty keyword, which C++
-/// counts as hit when one of the strings is the empty string.
+/// `IsAnnotationUsingStringsMatched`: the strings of [`get_annotation_using_strings`] under
+/// the semantics of [`UsingStrings`].
 fn annotation_using_strings_match(
     ctx: &MatchCtx<'_>,
     annotation: &EncodedAnnotation<'_>,
@@ -195,82 +179,9 @@ fn annotation_using_strings_match(
     let Some(matchers) = m.using_strings() else {
         return true;
     };
-    let item = ctx.item;
+    let using = UsingStrings::cached(ctx, CacheScope::AnnotationUsingStrings, &m._tab, matchers);
     let using_string_ids = get_annotation_using_strings(annotation);
-    if !can_use_keyword_using_strings_matchers(matchers) {
-        return matchers.iter().all(|m| {
-            let predicate = StringPredicate::from_matcher(&m);
-            using_string_ids
-                .iter()
-                .any(|&idx| predicate.matches(item.string(idx)))
-        });
-    }
-    let keywords = Keywords::new(matchers.iter());
-    let has_empty_string = using_string_ids
-        .iter()
-        .any(|&idx| idx == item.empty_string_id());
-    let matched = keywords.iter().all(|keyword| {
-        if keyword.value.is_empty() {
-            return has_empty_string;
-        }
-        keyword.predicates.iter().any(|predicate| {
-            using_string_ids
-                .iter()
-                .any(|&idx| predicate.matches(item.string(idx)))
-        })
-    });
-    matched
-}
-
-/// One distinct keyword of a `using_strings` list: its text and one predicate per distinct
-/// `ignore_case` the matchers with that text asked for, all with the match type of the last
-/// such matcher (`match_type_map[keyword] = type`).
-struct Keyword<'a> {
-    value: &'a [u8],
-    predicates: Vec<StringPredicate<'a>>,
-}
-
-struct Keywords<'a> {
-    keywords: Vec<Keyword<'a>>,
-}
-
-impl<'a> Keywords<'a> {
-    fn new(matchers: impl Iterator<Item = StringMatcher<'a>>) -> Self {
-        // (text, last match type, ignore_case variants seen)
-        let mut entries: Vec<(&'a [u8], StringMatchType, [bool; 2])> = Vec::new();
-        for m in matchers {
-            let Some(value) = m.value() else { continue };
-            let (value, match_type) = normalize_similar_regex(value.as_bytes(), m.match_type());
-            let variant = usize::from(m.ignore_case());
-            match entries.iter_mut().find(|(v, _, _)| *v == value) {
-                Some(entry) => {
-                    entry.1 = match_type;
-                    entry.2[variant] = true;
-                }
-                None => {
-                    let mut seen = [false; 2];
-                    seen[variant] = true;
-                    entries.push((value, match_type, seen));
-                }
-            }
-        }
-        let keywords = entries
-            .into_iter()
-            .map(|(value, match_type, seen)| Keyword {
-                value,
-                predicates: [false, true]
-                    .into_iter()
-                    .filter(|&ignore_case| seen[usize::from(ignore_case)])
-                    .map(|ignore_case| StringPredicate::new(value, match_type, ignore_case))
-                    .collect(),
-            })
-            .collect();
-        Keywords { keywords }
-    }
-
-    fn iter(&self) -> impl Iterator<Item = &Keyword<'a>> {
-        self.keywords.iter()
-    }
+    using.matches(ctx.item, using_string_ids.iter().copied())
 }
 
 /// `IsAnnotationsMatched`: the size of the set must be in `annotation_count`, and every

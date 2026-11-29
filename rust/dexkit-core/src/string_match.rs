@@ -29,6 +29,8 @@
 //! `SimilarRegex` is not a regex: a leading `^` and a trailing `$` select start/end/equal
 //! matching and everything else is literal ([`normalize_similar_regex`]).
 
+use std::borrow::Cow;
+
 use memchr::{memchr, memchr2, memmem};
 
 use crate::schema::{StringMatchType, StringMatcher};
@@ -173,7 +175,7 @@ pub fn string_matches_opt(hay: &[u8], m: Option<&StringMatcher<'_>>) -> bool {
 /// A matcher prepared once for many haystacks: the pattern is normalized and, for a
 /// case-sensitive `Contains`, its substring searcher built.
 pub struct StringPredicate<'p> {
-    pattern: &'p [u8],
+    pattern: Cow<'p, [u8]>,
     kind: Kind,
     ignore_case: bool,
     finder: Option<memmem::Finder<'p>>,
@@ -197,7 +199,7 @@ impl<'p> StringPredicate<'p> {
     fn prepared(pattern: &'p [u8], kind: Kind, ignore_case: bool) -> Self {
         let finder = (kind == Kind::Contains && !ignore_case).then(|| memmem::Finder::new(pattern));
         StringPredicate {
-            pattern,
+            pattern: Cow::Borrowed(pattern),
             kind,
             ignore_case,
             finder,
@@ -208,7 +210,17 @@ impl<'p> StringPredicate<'p> {
     pub fn matches(&self, hay: &[u8]) -> bool {
         match &self.finder {
             Some(finder) => finder.find(hay).is_some(),
-            None => matches_kind(hay, self.pattern, self.kind, self.ignore_case),
+            None => matches_kind(hay, &self.pattern, self.kind, self.ignore_case),
+        }
+    }
+
+    /// The same predicate owning its pattern, to be kept past the query buffer it came from.
+    pub fn into_owned(self) -> StringPredicate<'static> {
+        StringPredicate {
+            pattern: Cow::Owned(self.pattern.into_owned()),
+            kind: self.kind,
+            ignore_case: self.ignore_case,
+            finder: self.finder.map(memmem::Finder::into_owned),
         }
     }
 }

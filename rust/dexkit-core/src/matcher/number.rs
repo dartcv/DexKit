@@ -38,6 +38,9 @@
 //! Annotation values are not compared here: `IsAnnotationEncodeValueMatched` compares them
 //! by exact type and exact value (see `encode_value`).
 
+use std::borrow::Cow;
+
+use super::cache::{table_key, CacheScope};
 use super::{hungarian, MatchCtx, MatchResult};
 use crate::index::{EncodeNumber, NumberLiteral};
 use crate::schema::{MethodMatcher, NumberValue};
@@ -122,17 +125,27 @@ pub fn using_numbers_match(
     method_idx: u32,
     m: &MethodMatcher<'_>,
 ) -> MatchResult {
-    let numbers = m.checked_using_numbers()?;
-    // An absent vector reads as empty. C++ returns true for an absent one, and for an empty
-    // one too (no matcher to place).
+    // C++ returns true for an absent vector, and for an empty one too (no matcher to place).
+    if m.using_numbers().is_none() && m.using_numbers_type().is_none() {
+        return Ok(true);
+    }
+    let numbers =
+        ctx.cache
+            .get_or_try_insert(CacheScope::UsingNumbers, table_key(&m._tab), || {
+                m.checked_using_numbers()
+                    .map(|v| v.into_iter().map(QueryNumber::from).collect::<Vec<_>>())
+            })?;
     if numbers.is_empty() {
         return Ok(true);
     }
-    let using_numbers = ctx.item.method_using_number_list(method_idx);
+    let item = ctx.item;
+    let using_numbers: Cow<'_, [EncodeNumber]> = match item.method_using_numbers() {
+        Some(table) => Cow::Borrowed(table.get(method_idx as usize)),
+        None => Cow::Owned(item.method_using_number_list(method_idx)),
+    };
     if numbers.len() > using_numbers.len() {
         return Ok(false);
     }
-    let numbers: Vec<QueryNumber> = numbers.into_iter().map(QueryNumber::from).collect();
     let count = hungarian(using_numbers.len(), numbers.len(), |j, i| {
         Ok(number_matches(&using_numbers[j], numbers[i]))
     })?;

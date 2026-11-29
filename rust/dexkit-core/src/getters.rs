@@ -167,7 +167,10 @@ pub(crate) fn field_annotation_set(item: &DexItem, field_idx: u32) -> Option<Ann
 
 /// `GetParameterAnnotationBeans`: one set per parameter, `None` for a
 /// parameter without annotations; positions are significant.
-fn parameter_annotation_sets(item: &DexItem, method_idx: u32) -> Vec<Option<AnnotationSet<'_>>> {
+pub(crate) fn parameter_annotation_sets(
+    item: &DexItem,
+    method_idx: u32,
+) -> Vec<Option<AnnotationSet<'_>>> {
     if let Some(table) = item.method_parameter_annotations() {
         let dex = item.dex();
         return table

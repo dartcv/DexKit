@@ -46,14 +46,22 @@
 
 pub mod access;
 pub mod annotation;
+mod cache;
 pub mod class;
 pub mod encode_value;
 pub mod field;
 pub mod method;
 pub mod number;
+pub mod op_codes;
+pub mod parameters;
+pub mod using;
 
 #[cfg(test)]
+mod test_support;
+#[cfg(test)]
 mod tests;
+
+pub use cache::{detach_worker_cache, next_query_id, with_worker_cache, WorkerCache};
 
 use flatbuffers::{Follow, ForwardsUOffset, Vector};
 use thiserror::Error;
@@ -61,11 +69,6 @@ use thiserror::Error;
 pub use crate::analyze::MAX_MATCHER_DEPTH;
 use crate::schema::{IntRange, InvalidUnionVector, UnknownUnionTag};
 use crate::{DexItem, DexKit};
-
-/// Per-worker matcher scratch space (`matcher_thread_cache_registry.h`). Empty for now; the
-/// member matchers fill it.
-#[derive(Debug, Default)]
-pub struct WorkerCache {}
 
 /// What a matcher runs against: the dex it is evaluated in (`this` of `DexItem::Is*Matched`),
 /// the engine for cross-dex lookups and the worker's cache.
@@ -130,10 +133,6 @@ pub enum MatchError {
     /// A single union field has a tag that names no variant (ruling R33).
     #[error(transparent)]
     UnknownTag(#[from] UnknownUnionTag),
-    /// A sub-matcher whose port has not landed yet (Task 15). Never returned once the member
-    /// matchers are complete.
-    #[error("matcher {0} is not supported yet")]
-    Unported(&'static str),
 }
 
 /// The outcome of a matcher.

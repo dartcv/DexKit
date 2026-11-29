@@ -18,19 +18,19 @@
 // <https://www.gnu.org/licenses/>.
 // <https://github.com/LuckyPray/DexKit/blob/master/LICENSE>.
 
-//! `DexItem::IsMethodMatched` (method values of annotations), `IsProtoShortyMatched` and
-//! `IsMethodAnnotationMatched`.
-//!
-//! Partial port: `op_codes`, `using_strings`, `parameters`, `using_fields`,
-//! `invoking_methods` and `method_callers` come with the member matchers (Task 15); until
-//! then a matcher setting one of them is [`MatchError::Unported`].
+//! `DexItem::IsMethodMatched`, `IsProtoShortyMatched` and `IsMethodAnnotationMatched`. The
+//! sub-matchers on the code live in [`super::op_codes`], [`super::parameters`],
+//! [`super::using`] and [`super::number`].
 
 use super::access::access_matches;
 use super::annotation::annotations_match;
 use super::class::class_matches;
 use super::number::using_numbers_match;
+use super::op_codes::method_op_codes_match;
+use super::parameters::parameters_match;
+use super::using::{callers_match, invokes_match, method_using_strings_match, using_fields_match};
 use super::MatchResult;
-use super::{has_non_empty, match_all_of, match_any_of, match_none_of, MatchCtx, MatchError};
+use super::{has_non_empty, match_all_of, match_any_of, match_none_of, MatchCtx};
 use crate::results::java_method_modifiers;
 use crate::schema::{AnnotationsMatcher, MethodMatcher};
 use crate::string_match::string_matches_opt;
@@ -39,24 +39,6 @@ use crate::DexItem;
 /// `HasLogicalGroups(MethodMatcher)`.
 fn has_logical_groups(m: &MethodMatcher<'_>) -> bool {
     has_non_empty(m.all_of()) || has_non_empty(m.any_of()) || has_non_empty(m.none_of())
-}
-
-fn unported(m: &MethodMatcher<'_>) -> Option<&'static str> {
-    if m.op_codes().is_some() {
-        Some("MethodMatcher.op_codes")
-    } else if m.using_strings().is_some() {
-        Some("MethodMatcher.using_strings")
-    } else if m.parameters().is_some() {
-        Some("MethodMatcher.parameters")
-    } else if m.using_fields().is_some() {
-        Some("MethodMatcher.using_fields")
-    } else if m.invoking_methods().is_some() {
-        Some("MethodMatcher.invoking_methods")
-    } else if m.method_callers().is_some() {
-        Some("MethodMatcher.method_callers")
-    } else {
-        None
-    }
 }
 
 /// `IsMethodMatched`. A method bound to its definition in another dex (`method_cross_info`)
@@ -81,9 +63,6 @@ pub fn method_matches(
 
 /// The body of `IsMethodMatched` after the cross-dex redirect.
 fn method_matches_here(ctx: &MatchCtx<'_>, method_idx: u32, m: MethodMatcher<'_>) -> MatchResult {
-    if let Some(name) = unported(&m) {
-        return Err(MatchError::Unported(name));
-    }
     let item = ctx.item;
     let dex = item.dex();
     let Some(method) = dex.try_method(method_idx) else {
@@ -101,6 +80,12 @@ fn method_matches_here(ctx: &MatchCtx<'_>, method_idx: u32, m: MethodMatcher<'_>
     if !class_matches(ctx, u32::from(method.class_idx), m.declaring_class())? {
         return Ok(false);
     }
+    if !method_op_codes_match(ctx, method_idx, m.op_codes()) {
+        return Ok(false);
+    }
+    if !method_using_strings_match(ctx, method_idx, &m) {
+        return Ok(false);
+    }
     if !method_annotation_matches(ctx, method_idx, m.annotations())? {
         return Ok(false);
     }
@@ -111,6 +96,18 @@ fn method_matches_here(ctx: &MatchCtx<'_>, method_idx: u32, m: MethodMatcher<'_>
         return Ok(false);
     }
     if !class_matches(ctx, proto.return_type_idx, m.return_type())? {
+        return Ok(false);
+    }
+    if !parameters_match(ctx, method_idx, m.parameters())? {
+        return Ok(false);
+    }
+    if !using_fields_match(ctx, method_idx, &m)? {
+        return Ok(false);
+    }
+    if !invokes_match(ctx, method_idx, m.invoking_methods())? {
+        return Ok(false);
+    }
+    if !callers_match(ctx, method_idx, m.method_callers())? {
         return Ok(false);
     }
     if !using_numbers_match(ctx, method_idx, &m)? {

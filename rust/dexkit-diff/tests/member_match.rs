@@ -34,6 +34,12 @@
 //! nested two or three levels through those. Each matcher runs against every target of its
 //! kind (a sample of them in debug builds); every category must match somewhere.
 //!
+//! The sub-matchers no other category sets come from `extra_categories`: raw `access_flags`,
+//! class and field `annotations` (with `match_type`, `annotation_count`, ignore-case types and
+//! count-only matchers that also run on types no dex defines), `ignore_case` class names
+//! (array types too), `MethodMatcher.any_of`, `FieldMatcher.all_of` / `none_of`, and negative
+//! `IntRange` bounds.
+//!
 //! Inputs on which C++ is undefined are not generated: no `target_element_types` or
 //! `policy` (the annotation matchers are diffed by `annotation_match`, ruling R35), no empty
 //! `annotations` vector (C++ walks a null set), no empty `using_strings` keyword other than
@@ -119,9 +125,10 @@ struct ClassM {
     name: Option<S>,
     smali: Option<S>,
     modifiers: Option<(u32, MatchType)>,
+    access: Option<(u32, MatchType)>,
     super_: Option<Box<ClassM>>,
     interfaces: Option<ListM<ClassM>>,
-    annotations: Option<Vec<ClassM>>,
+    annotations: Option<AnnsM>,
     fields: Option<ListM<FieldM>>,
     methods: Option<ListM<MethodM>>,
     using_strings: Option<Vec<S>>,
@@ -141,17 +148,38 @@ fn named(name: &str) -> ClassM {
 struct FieldM {
     name: Option<S>,
     modifiers: Option<(u32, MatchType)>,
+    access: Option<(u32, MatchType)>,
     declaring: Option<Box<ClassM>>,
     ty: Option<Box<ClassM>>,
+    annotations: Option<AnnsM>,
     get: Option<ListM<MethodM>>,
     put: Option<ListM<MethodM>>,
+    all_of: Vec<FieldM>,
     any_of: Vec<FieldM>,
+    none_of: Vec<FieldM>,
+}
+
+/// `AnnotationsMatcher` with annotation matchers on the type only (`None`: no vector; never
+/// an empty one, which C++ walks on a null set).
+#[derive(Clone, Debug)]
+struct AnnsM {
+    types: Option<Vec<ClassM>>,
+    match_type: MatchType,
+    count: Option<(i32, i32)>,
+}
+
+fn anns(types: Vec<ClassM>) -> AnnsM {
+    AnnsM {
+        types: Some(types),
+        match_type: MatchType::Contains,
+        count: None,
+    }
 }
 
 #[derive(Clone, Debug)]
 struct ParamM {
     ty: Option<ClassM>,
-    annotations: Option<Vec<ClassM>>,
+    annotations: Option<AnnsM>,
 }
 
 /// `parameters` and `parameter_count`.
@@ -184,10 +212,11 @@ struct UseM {
 struct MethodM {
     name: Option<S>,
     modifiers: Option<(u32, MatchType)>,
+    access: Option<(u32, MatchType)>,
     declaring: Option<Box<ClassM>>,
     ret: Option<Box<ClassM>>,
     params: Option<ParamsM>,
-    annotations: Option<Vec<ClassM>>,
+    annotations: Option<AnnsM>,
     op_codes: Option<OpsM>,
     using_strings: Option<Vec<S>>,
     using_fields: Option<Vec<UseM>>,
@@ -196,6 +225,7 @@ struct MethodM {
     callers: Option<ListM<MethodM>>,
     shorty: Option<String>,
     all_of: Vec<MethodM>,
+    any_of: Vec<MethodM>,
     none_of: Vec<MethodM>,
 }
 
@@ -234,28 +264,43 @@ fn build_access<'a>(
     })
 }
 
-fn build_annotations<'a>(b: &mut B<'a>, types: &[ClassM]) -> WIPOffset<AnnotationsMatcher<'a>> {
-    let anns: Vec<_> = types
-        .iter()
-        .map(|t| {
-            let type_ = Some(build_class(b, t));
-            AnnotationMatcher::create(
-                b,
-                &AnnotationMatcherArgs {
-                    type_,
-                    ..Default::default()
-                },
-            )
-        })
-        .collect();
-    let annotations = Some(b.create_vector(&anns));
+fn build_annotations<'a>(b: &mut B<'a>, m: &AnnsM) -> WIPOffset<AnnotationsMatcher<'a>> {
+    let annotations = m.types.as_ref().map(|types| {
+        let anns: Vec<_> = types
+            .iter()
+            .map(|t| {
+                let type_ = Some(build_class(b, t));
+                AnnotationMatcher::create(
+                    b,
+                    &AnnotationMatcherArgs {
+                        type_,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        b.create_vector(&anns)
+    });
+    let annotation_count = build_range(b, m.count);
     AnnotationsMatcher::create(
         b,
         &AnnotationsMatcherArgs {
             annotations,
-            ..Default::default()
+            match_type: m.match_type,
+            annotation_count,
         },
     )
+}
+
+fn build_fields_vec<'a>(
+    b: &mut B<'a>,
+    xs: &[FieldM],
+) -> Option<WIPOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<FieldMatcher<'a>>>>> {
+    if xs.is_empty() {
+        return None;
+    }
+    let v: Vec<_> = xs.iter().map(|x| build_field(b, x)).collect();
+    Some(b.create_vector(&v))
 }
 
 fn build_classes<'a>(
@@ -273,6 +318,7 @@ fn build_class<'a>(b: &mut B<'a>, m: &ClassM) -> WIPOffset<ClassMatcher<'a>> {
     let class_name = m.name.as_ref().map(|x| build_s(b, x));
     let smali_source = m.smali.as_ref().map(|x| build_s(b, x));
     let modifiers = build_access(b, m.modifiers);
+    let access_flags = build_access(b, m.access);
     let super_class = m.super_.as_deref().map(|x| build_class(b, x));
     let interfaces = m.interfaces.as_ref().map(|l| {
         let interfaces = l.items.as_ref().map(|xs| {
@@ -289,7 +335,7 @@ fn build_class<'a>(b: &mut B<'a>, m: &ClassM) -> WIPOffset<ClassMatcher<'a>> {
             },
         )
     });
-    let annotations = m.annotations.as_ref().map(|xs| build_annotations(b, xs));
+    let annotations = m.annotations.as_ref().map(|x| build_annotations(b, x));
     let fields = m.fields.as_ref().map(|l| {
         let fields = l.items.as_ref().map(|xs| {
             let v: Vec<_> = xs.iter().map(|x| build_field(b, x)).collect();
@@ -316,7 +362,7 @@ fn build_class<'a>(b: &mut B<'a>, m: &ClassM) -> WIPOffset<ClassMatcher<'a>> {
             smali_source,
             class_name,
             modifiers,
-            access_flags: None,
+            access_flags,
             super_class,
             interfaces,
             annotations,
@@ -349,27 +395,29 @@ fn build_methods<'a>(b: &mut B<'a>, l: &ListM<MethodM>) -> WIPOffset<MethodsMatc
 fn build_field<'a>(b: &mut B<'a>, m: &FieldM) -> WIPOffset<FieldMatcher<'a>> {
     let field_name = m.name.as_ref().map(|x| build_s(b, x));
     let modifiers = build_access(b, m.modifiers);
+    let access_flags = build_access(b, m.access);
     let declaring_class = m.declaring.as_deref().map(|x| build_class(b, x));
     let type_class = m.ty.as_deref().map(|x| build_class(b, x));
+    let annotations = m.annotations.as_ref().map(|x| build_annotations(b, x));
     let get_methods = m.get.as_ref().map(|l| build_methods(b, l));
     let put_methods = m.put.as_ref().map(|l| build_methods(b, l));
-    let any_of = if m.any_of.is_empty() {
-        None
-    } else {
-        let v: Vec<_> = m.any_of.iter().map(|x| build_field(b, x)).collect();
-        Some(b.create_vector(&v))
-    };
+    let all_of = build_fields_vec(b, &m.all_of);
+    let any_of = build_fields_vec(b, &m.any_of);
+    let none_of = build_fields_vec(b, &m.none_of);
     FieldMatcher::create(
         b,
         &FieldMatcherArgs {
             field_name,
             modifiers,
+            access_flags,
             declaring_class,
             type_class,
+            annotations,
             get_methods,
             put_methods,
+            all_of,
             any_of,
-            ..Default::default()
+            none_of,
         },
     )
 }
@@ -414,7 +462,7 @@ fn build_method<'a>(b: &mut B<'a>, m: &MethodM) -> WIPOffset<MethodMatcher<'a>> 
                 .iter()
                 .map(|p| {
                     let parameter_type = p.ty.as_ref().map(|t| build_class(b, t));
-                    let annotations = p.annotations.as_ref().map(|xs| build_annotations(b, xs));
+                    let annotations = p.annotations.as_ref().map(|x| build_annotations(b, x));
                     ParameterMatcher::create(
                         b,
                         &ParameterMatcherArgs {
@@ -435,7 +483,7 @@ fn build_method<'a>(b: &mut B<'a>, m: &MethodM) -> WIPOffset<MethodMatcher<'a>> 
             },
         )
     });
-    let annotations = m.annotations.as_ref().map(|xs| build_annotations(b, xs));
+    let annotations = m.annotations.as_ref().map(|x| build_annotations(b, x));
     let op_codes = m.op_codes.as_ref().map(|o| {
         let op_codes = o.ops.as_ref().map(|ops| b.create_vector(ops));
         let op_code_count = build_range(b, o.count);
@@ -495,12 +543,19 @@ fn build_method<'a>(b: &mut B<'a>, m: &MethodM) -> WIPOffset<MethodMatcher<'a>> 
         let v: Vec<_> = m.none_of.iter().map(|x| build_method(b, x)).collect();
         Some(b.create_vector(&v))
     };
+    let any_of = if m.any_of.is_empty() {
+        None
+    } else {
+        let v: Vec<_> = m.any_of.iter().map(|x| build_method(b, x)).collect();
+        Some(b.create_vector(&v))
+    };
+    let access_flags = build_access(b, m.access);
     MethodMatcher::create(
         b,
         &MethodMatcherArgs {
             method_name,
             modifiers,
-            access_flags: None,
+            access_flags,
             declaring_class,
             return_type,
             parameters,
@@ -514,7 +569,7 @@ fn build_method<'a>(b: &mut B<'a>, m: &MethodM) -> WIPOffset<MethodMatcher<'a>> 
             method_callers,
             proto_shorty,
             all_of,
-            any_of: None,
+            any_of,
             none_of,
         },
     )
@@ -1723,7 +1778,7 @@ fn method_categories(f: &Facts<'_>, rng: &mut Rng) -> Vec<(&'static str, Spec)> 
             };
             n
         ];
-        ps[i].annotations = Some(vec![named(&ty)]);
+        ps[i].annotations = Some(anns(vec![named(&ty)]));
         out.push((
             "method.parameters",
             method(MethodM {
@@ -1739,7 +1794,7 @@ fn method_categories(f: &Facts<'_>, rng: &mut Rng) -> Vec<(&'static str, Spec)> 
                 };
                 n
             ];
-            other[(i + 1) % n].annotations = Some(vec![named(&ty)]);
+            other[(i + 1) % n].annotations = Some(anns(vec![named(&ty)]));
             out.push((
                 "method.parameters",
                 method(MethodM {
@@ -1800,7 +1855,7 @@ fn method_categories(f: &Facts<'_>, rng: &mut Rng) -> Vec<(&'static str, Spec)> 
                     out.push((
                         "method.basic",
                         method(MethodM {
-                            annotations: Some(vec![named(&ty)]),
+                            annotations: Some(anns(vec![named(&ty)])),
                             ..Default::default()
                         }),
                     ));
@@ -2105,6 +2160,416 @@ fn field_categories(f: &Facts<'_>, rng: &mut Rng) -> Vec<(&'static str, Spec)> {
     out
 }
 
+/// The annotation type names of the set at `off` (0: none) of `dex`.
+fn set_types(f: &Facts<'_>, dex: usize, off: u32) -> Vec<String> {
+    let item = &f.items[dex];
+    match item.dex().annotation_set(off) {
+        Ok(set) => set
+            .iter()
+            .filter_map(|(_, a)| f.type_java(dex, a.type_idx))
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Annotation matchers of a non-empty set with the type names `types`.
+fn annotation_variants(types: &[String]) -> Vec<AnnsM> {
+    let n = types.len() as i32;
+    let mut out = vec![
+        anns(vec![named(&types[0])]),
+        AnnsM {
+            types: Some(types.iter().rev().map(|t| named(t)).collect()),
+            match_type: MatchType::Equal,
+            count: None,
+        },
+        AnnsM {
+            types: Some(vec![named(&types[0])]),
+            match_type: MatchType::Equal,
+            count: None,
+        },
+        AnnsM {
+            types: Some(vec![ClassM {
+                name: Some(S {
+                    value: Some(types[0].to_ascii_lowercase()),
+                    ty: StringMatchType::Equal,
+                    ic: true,
+                }),
+                ..Default::default()
+            }]),
+            match_type: MatchType::Contains,
+            count: Some((n, n)),
+        },
+        AnnsM {
+            types: None,
+            match_type: MatchType::Contains,
+            count: Some((n, n + 1)),
+        },
+    ];
+    if n > 1 {
+        out.push(anns(vec![named(&types[0]), named(&types[0])]));
+    }
+    out
+}
+
+/// The sub-matchers the other categories leave unset: `access_flags`, class and field
+/// `annotations` (with `match_type` and `annotation_count`), `ignore_case` class names,
+/// `MethodMatcher.any_of`, `FieldMatcher.all_of` / `none_of`, and negative count bounds.
+fn extra_categories(f: &Facts<'_>, rng: &mut Rng) -> Vec<(&'static str, Spec)> {
+    let mut out: Vec<(&'static str, Spec)> = Vec::new();
+    let classes = f.classes();
+    let class = |m: ClassM| Spec::Class(m);
+
+    for (d, t) in spread(&classes, PER_CATEGORY) {
+        let item = &f.items[d];
+        let flags = item.class_access_flags(t);
+        for access in [
+            (flags, MatchType::Equal),
+            (flags & 0x0011, MatchType::Contains),
+            (flags ^ 0x0010, MatchType::Equal),
+            (flags | 0x4000, MatchType::Contains),
+        ] {
+            out.push((
+                "class.access_flags",
+                class(ClassM {
+                    access: Some(access),
+                    ..Default::default()
+                }),
+            ));
+        }
+        let Some(name) = f.type_java(d, t) else {
+            continue;
+        };
+        let simple = name.rsplit('.').next().unwrap_or(&name).to_owned();
+        let package = name.rsplit_once('.').map_or("", |(p, _)| p).to_owned();
+        let ic = |value: String, ty| ClassM {
+            name: Some(S {
+                value: Some(value),
+                ty,
+                ic: true,
+            }),
+            ..Default::default()
+        };
+        out.push((
+            "class.name_ignore_case",
+            class(ic(name.to_ascii_lowercase(), StringMatchType::Equal)),
+        ));
+        out.push((
+            "class.name_ignore_case",
+            class(ic(package.to_ascii_uppercase(), StringMatchType::StartWith)),
+        ));
+        out.push((
+            "class.name_ignore_case",
+            class(ic(simple.to_ascii_uppercase(), StringMatchType::EndWith)),
+        ));
+        out.push((
+            "class.name_ignore_case",
+            class(ic(name.to_ascii_uppercase(), StringMatchType::Equal).clone()),
+        ));
+        out.push((
+            "class.name_ignore_case",
+            class(ClassM {
+                name: Some(S {
+                    value: Some(simple.to_ascii_lowercase()),
+                    ty: StringMatchType::Contains,
+                    ic: false,
+                }),
+                ..Default::default()
+            }),
+        ));
+    }
+    // Array types: the dimensions count, the component is folded.
+    for (dex, item) in f.items.iter().enumerate() {
+        let arrays: Vec<u32> = (0..item.type_count() as u32)
+            .filter(|&t| item.type_name(t).starts_with(b"["))
+            .collect();
+        for t in spread(&arrays, PER_CATEGORY / 2) {
+            let Some(name) = f.type_java(dex, t) else {
+                continue;
+            };
+            for (value, ty) in [
+                (name.to_ascii_uppercase(), StringMatchType::Equal),
+                (
+                    name.trim_end_matches("[]").to_ascii_uppercase(),
+                    StringMatchType::StartWith,
+                ),
+                (
+                    format!("^{}$", name.to_ascii_lowercase()),
+                    StringMatchType::SimilarRegex,
+                ),
+            ] {
+                out.push((
+                    "class.name_ignore_case",
+                    class(ClassM {
+                        name: Some(S {
+                            value: Some(value),
+                            ty,
+                            ic: true,
+                        }),
+                        ..Default::default()
+                    }),
+                ));
+            }
+        }
+    }
+
+    // Class annotations; the count-only matchers also run on types no dex defines.
+    let annotated: Vec<(usize, u32, Vec<String>)> = classes
+        .iter()
+        .filter_map(|&(d, t)| {
+            let off = *f.items[d].class_annotations()?.get(t as usize)?;
+            let types = set_types(f, d, off);
+            (!types.is_empty()).then_some((d, t, types))
+        })
+        .collect();
+    for (_, _, types) in spread(&annotated, PER_CATEGORY) {
+        for a in annotation_variants(&types) {
+            out.push((
+                "class.annotations",
+                class(ClassM {
+                    annotations: Some(a),
+                    ..Default::default()
+                }),
+            ));
+        }
+    }
+    for count in [(0, 0), (1, 2 + rng.below(3) as i32)] {
+        out.push((
+            "class.annotations",
+            class(ClassM {
+                annotations: Some(AnnsM {
+                    types: None,
+                    match_type: MatchType::Contains,
+                    count: Some(count),
+                }),
+                ..Default::default()
+            }),
+        ));
+    }
+
+    // Methods: raw access flags, any_of.
+    let methods = f.methods_with_code();
+    for m in spread(&methods, PER_CATEGORY) {
+        let flags = f.items[m.0].method_access_flags(m.1);
+        for access in [
+            (flags, MatchType::Equal),
+            (flags & 0x0009, MatchType::Contains),
+            (flags | 0x1000, MatchType::Equal),
+            (0x10000, MatchType::Contains),
+        ] {
+            out.push((
+                "method.access_flags",
+                Spec::Method(MethodM {
+                    access: Some(access),
+                    ..Default::default()
+                }),
+            ));
+        }
+        let Some(r) = f.method_ref(m) else { continue };
+        let wrong = MethodM {
+            name: Some(eqs("dexkit_no_such")),
+            ..Default::default()
+        };
+        out.push((
+            "method.any_of",
+            Spec::Method(MethodM {
+                any_of: vec![wrong.clone(), r.clone()],
+                ..Default::default()
+            }),
+        ));
+        out.push((
+            "method.any_of",
+            Spec::Method(MethodM {
+                any_of: vec![wrong.clone(), wrong.clone()],
+                ..Default::default()
+            }),
+        ));
+        out.push((
+            "method.any_of",
+            Spec::Method(MethodM {
+                any_of: vec![r.clone()],
+                none_of: vec![wrong],
+                ..Default::default()
+            }),
+        ));
+    }
+
+    // Fields: raw access flags, annotations, all_of / none_of.
+    let mut fields = Vec::new();
+    for (dex, item) in f.items.iter().enumerate() {
+        for t in item.class_def_types() {
+            fields.extend(item.class_field_ids(t).into_iter().map(|fi| (dex, fi)));
+        }
+    }
+    for (d, fi) in spread(&fields, PER_CATEGORY) {
+        let item = &f.items[d];
+        let flags = item.field_access_flags(fi);
+        for access in [
+            (flags, MatchType::Equal),
+            (flags & 0x0018, MatchType::Contains),
+            (flags ^ 0x0008, MatchType::Equal),
+        ] {
+            out.push((
+                "field.access_flags",
+                Spec::Field(FieldM {
+                    access: Some(access),
+                    ..Default::default()
+                }),
+            ));
+        }
+        let Some(name) = f.field_name(d, fi) else {
+            continue;
+        };
+        let fid = item.dex().try_field(fi).unwrap();
+        let Some(ty) = f.type_java(d, u32::from(fid.type_idx)) else {
+            continue;
+        };
+        let by_name = FieldM {
+            name: Some(eqs(&name)),
+            ..Default::default()
+        };
+        let by_type = FieldM {
+            ty: Some(Box::new(named(&ty))),
+            ..Default::default()
+        };
+        out.push((
+            "field.logical",
+            Spec::Field(FieldM {
+                all_of: vec![by_name.clone(), by_type.clone()],
+                ..Default::default()
+            }),
+        ));
+        out.push((
+            "field.logical",
+            Spec::Field(FieldM {
+                all_of: vec![by_type.clone()],
+                none_of: vec![by_name.clone()],
+                ..Default::default()
+            }),
+        ));
+        out.push((
+            "field.logical",
+            Spec::Field(FieldM {
+                none_of: vec![by_type],
+                ..Default::default()
+            }),
+        ));
+    }
+    let annotated: Vec<(usize, u32, Vec<String>)> = fields
+        .iter()
+        .filter_map(|&(d, fi)| {
+            let off = *f.items[d].field_annotations()?.get(fi as usize)?;
+            let types = set_types(f, d, off);
+            (!types.is_empty()).then_some((d, fi, types))
+        })
+        .collect();
+    for (_, _, types) in spread(&annotated, PER_CATEGORY) {
+        for a in annotation_variants(&types) {
+            out.push((
+                "field.annotations",
+                Spec::Field(FieldM {
+                    annotations: Some(a),
+                    ..Default::default()
+                }),
+            ));
+        }
+    }
+    out.push((
+        "field.annotations",
+        Spec::Field(FieldM {
+            annotations: Some(AnnsM {
+                types: None,
+                match_type: MatchType::Equal,
+                count: Some((0, 0)),
+            }),
+            ..Default::default()
+        }),
+    ));
+
+    // Negative count bounds: C++ compares them as `size_t`, so a negative `min` rejects every
+    // size and a negative `max` accepts every size past `min`.
+    fn count_only<T>(count: (i32, i32)) -> ListM<T> {
+        ListM {
+            items: None,
+            match_type: MatchType::Contains,
+            count: Some(count),
+        }
+    }
+    for count in [(0, -1), (-1, 5), (-2, -1), (1, -1)] {
+        out.push((
+            "ranges.negative",
+            class(ClassM {
+                fields: Some(count_only(count)),
+                ..Default::default()
+            }),
+        ));
+        out.push((
+            "ranges.negative",
+            class(ClassM {
+                methods: Some(count_only(count)),
+                ..Default::default()
+            }),
+        ));
+        out.push((
+            "ranges.negative",
+            class(ClassM {
+                interfaces: Some(count_only(count)),
+                ..Default::default()
+            }),
+        ));
+        out.push((
+            "ranges.negative",
+            class(ClassM {
+                annotations: Some(AnnsM {
+                    types: None,
+                    match_type: MatchType::Contains,
+                    count: Some(count),
+                }),
+                ..Default::default()
+            }),
+        ));
+        out.push((
+            "ranges.negative",
+            Spec::Method(MethodM {
+                params: Some((None, Some(count))),
+                ..Default::default()
+            }),
+        ));
+        out.push((
+            "ranges.negative",
+            Spec::Method(MethodM {
+                invokes: Some(count_only(count)),
+                ..Default::default()
+            }),
+        ));
+        out.push((
+            "ranges.negative",
+            Spec::Method(MethodM {
+                callers: Some(count_only(count)),
+                ..Default::default()
+            }),
+        ));
+        out.push((
+            "ranges.negative",
+            Spec::Method(MethodM {
+                op_codes: Some(OpsM {
+                    ops: None,
+                    match_type: OpCodeMatchType::Contains,
+                    count: Some(count),
+                }),
+                ..Default::default()
+            }),
+        ));
+        out.push((
+            "ranges.negative",
+            Spec::Field(FieldM {
+                get: Some(count_only(count)),
+                ..Default::default()
+            }),
+        ));
+    }
+    out
+}
+
 // ---- running ----------------------------------------------------------------------------------------
 
 fn targets(item: &DexItem, kind: MemberKind) -> u32 {
@@ -2169,6 +2634,7 @@ fn run(name: &str, path: std::path::PathBuf) -> Vec<&'static str> {
     let mut specs = class_categories(&facts, &mut rng);
     specs.extend(method_categories(&facts, &mut rng));
     specs.extend(field_categories(&facts, &mut rng));
+    specs.extend(extra_categories(&facts, &mut rng));
     // Debug builds of the Rust core are much slower: there, of a large dex, every `STRIDE`th
     // target and every target C++ matches are diffed; release builds diff every target.
     const STRIDE: u32 = 37;
@@ -2222,19 +2688,27 @@ fn run(name: &str, path: std::path::PathBuf) -> Vec<&'static str> {
 }
 
 /// Every category the generator knows; each must be generated and match on the demo.
-const CATEGORIES: [&str; 21] = [
+const CATEGORIES: [&str; 30] = [
+    "class.access_flags",
+    "class.annotations",
     "class.basic",
     "class.fields",
     "class.interfaces",
     "class.logical",
     "class.methods",
+    "class.name_ignore_case",
     "class.nested",
     "class.super",
     "class.using_strings",
+    "field.access_flags",
+    "field.annotations",
     "field.basic",
     "field.get",
+    "field.logical",
     "field.nested",
     "field.put",
+    "method.access_flags",
+    "method.any_of",
     "method.basic",
     "method.callers",
     "method.invokes",
@@ -2244,6 +2718,7 @@ const CATEGORIES: [&str; 21] = [
     "method.using_fields",
     "method.using_numbers",
     "method.using_strings",
+    "ranges.negative",
 ];
 
 #[test]

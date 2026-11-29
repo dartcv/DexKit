@@ -35,6 +35,9 @@ use crate::dex::header::{HEADER_V40_SIZE, HEADER_V41_SIZE, VERSION_41};
 use crate::dex::{check_dex_magic, Header};
 use crate::dex_item::DexItem;
 use crate::error::{Error, Result};
+use crate::exec::{run_all, Executor, ScopedExecutor, SerialExecutor};
+use crate::flags::{normalize_init_flags, K_CROSS_REF_IDENTITY_FLAGS, K_FIELD_IDENTITY};
+use crate::index::ClassDeclMap;
 use crate::mmap::{map_file, Image};
 use crate::zip::extract_dex_images;
 
@@ -51,6 +54,67 @@ struct State {
     images: Vec<Arc<Image>>,
     /// All dex files; `items[i].id() == i`.
     items: Vec<Arc<DexItem>>,
+    /// `class_declare_dex_map`: descriptor -> `(dex_id, type_idx)` of its
+    /// first definition.
+    class_decl: ClassDeclMap,
+}
+
+impl State {
+    /// `GetClassDeclaredPair` without the item lookup.
+    fn class_decl(&self, desc: &[u8]) -> Option<(u16, u32)> {
+        let items = &self.items;
+        self.class_decl.get(desc, |(d, t)| {
+            items
+                .get(usize::from(d))
+                .map_or(&[][..], |i| i.type_name(t))
+        })
+    }
+
+    /// `PutDeclaredClass` for every class_def of `items[from..]`.
+    ///
+    /// Intentional divergence from C++, which assigns
+    /// `class_declare_dex_map[name] = ...` from dex items built in parallel,
+    /// so a class defined twice ends up at whichever dex finished last. Here
+    /// the first definition wins (lowest dex id, then first class_def),
+    /// which is deterministic and matches ART's first-dex-wins class lookup.
+    fn put_declared_classes(&mut self, from: usize) {
+        let State {
+            items, class_decl, ..
+        } = self;
+        for item in &items[from..] {
+            for t in item.class_def_types() {
+                class_decl.insert_first(item.type_name(t), (item.id(), t), |(d, t)| {
+                    items
+                        .get(usize::from(d))
+                        .map_or(&[][..], |i| i.type_name(t))
+                });
+            }
+        }
+    }
+}
+
+/// An entered query (`QueryExecutionGuard`): the dex files it runs on, warm
+/// with the flags it asked for, and the executor for its tasks.
+///
+/// For now entering never waits (no admission control, Task 21) and tasks
+/// run inline; Task 20 swaps in the scheduler-backed executor, attached for
+/// the guard's lifetime.
+#[must_use = "the query runs while the guard is alive"]
+pub struct QueryGuard {
+    items: Vec<Arc<DexItem>>,
+    executor: SerialExecutor<'static>,
+}
+
+impl QueryGuard {
+    /// Every dex file, ordered by id, as of entering.
+    pub fn items(&self) -> &[Arc<DexItem>] {
+        &self.items
+    }
+
+    /// The executor for this query's tasks.
+    pub fn executor(&self) -> &dyn Executor {
+        &self.executor
+    }
 }
 
 /// A set of loaded dex files. Shared between threads behind an `Arc`.
@@ -106,6 +170,55 @@ impl DexKit {
     pub fn dex_items(&self) -> Vec<Arc<DexItem>> {
         self.read().items.clone()
     }
+
+    /// `GetClassDeclaredPair`: `(dex_id, type_idx)` of the dex that defines
+    /// class `desc` (a descriptor such as `La/B;`), first definition first.
+    pub fn class_decl(&self, desc: &[u8]) -> Option<(u16, u32)> {
+        self.read().class_decl(desc)
+    }
+
+    /// `EnterQueryExecution`: warms every dex with the tables `required`
+    /// (init flags) needs and returns the guard the query runs under.
+    ///
+    /// The items are snapshotted under the read lock, which is released
+    /// before any table is built. Dex files are warmed in parallel on up to
+    /// `thread_num` threads, like the `ThreadPool` of `InitDexCache`;
+    /// concurrent queries needing the same table wait for its one build.
+    pub fn enter_query(&self, required: u32) -> QueryGuard {
+        let required = normalize_init_flags(required);
+        let items = self.dex_items();
+        let cache_flags = required & !K_FIELD_IDENTITY;
+        if cache_flags != 0 {
+            self.warm_up(&items, cache_flags);
+        }
+        let cross_ref_flags = required & K_CROSS_REF_IDENTITY_FLAGS;
+        if cross_ref_flags != 0 {
+            self.warm_up_cross_ref(&items, cross_ref_flags);
+        }
+        QueryGuard {
+            items,
+            executor: SerialExecutor::new(),
+        }
+    }
+
+    /// The cache phase of `InitDexCache`: `ensure_init` on every dex that
+    /// misses some of `flags`.
+    fn warm_up(&self, items: &[Arc<DexItem>], flags: u32) {
+        let pending: Vec<_> = items
+            .iter()
+            .filter(|item| item.need_init(flags))
+            .map(|item| move || item.ensure_init(flags))
+            .collect();
+        if !pending.is_empty() {
+            run_all(&ScopedExecutor::new(self.thread_num() as usize), pending);
+        }
+    }
+
+    /// Hook for the cross-ref phase of `InitDexCache` (`PutCrossRef` and
+    /// `BuildCrossRefAggregates`), implemented by Task 12. The per-dex local
+    /// counts it consumes are built by `warm_up` (`K_CALLER_METHOD`,
+    /// `K_RW_FIELD_METHOD`).
+    fn warm_up_cross_ref(&self, _items: &[Arc<DexItem>], _flags: u32) {}
 
     /// The dex with the given id (`GetDexItem`).
     pub fn dex_item(&self, id: u16) -> Option<Arc<DexItem>> {
@@ -222,15 +335,21 @@ impl DexKit {
         }
         let mut state = self.write();
         let base = state.items.len();
-        let mut items = Vec::with_capacity(found.len());
+        let mut tasks = Vec::with_capacity(found.len());
         for (i, (image, off)) in found.into_iter().enumerate() {
             // C++ stores the id in a uint16_t. Reject a count that would not
             // fit instead of wrapping around.
             let id = u16::try_from(base + i).map_err(|_| Error::InvalidDexFile)?;
-            items.push(Arc::new(DexItem::new(id, image, off)?));
+            tasks.push(move || DexItem::new(id, image, off).map(Arc::new));
         }
+        // Base tables are built in parallel like the C++ `ThreadPool`.
+        let exec = ScopedExecutor::new(self.thread_num() as usize);
+        let items = run_all(&exec, tasks)
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
         state.images.extend(imgs);
         state.items.extend(items);
+        state.put_declared_classes(base);
         Ok(())
     }
 

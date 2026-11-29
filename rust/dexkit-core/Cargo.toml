@@ -12,6 +12,8 @@ flatbuffers = "=23.5.26"
 memmap2 = "0.9"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 thiserror = "2"
+hashbrown = "0.15"
+parking_lot = "0.12"
 
 [dev-dependencies]
 zip = "2"

@@ -122,6 +122,14 @@ pub struct SetPairs<'a> {
     pairs: &'a [u8],
 }
 
+impl<'a> SetPairs<'a> {
+    /// The raw `(idx, annotations_off)` pairs, without parsing the sets.
+    pub fn raw(&self) -> impl Iterator<Item = (u32, u32)> + 'a {
+        let mut pairs = self.pairs;
+        std::iter::from_fn(move || next_pair(&mut pairs))
+    }
+}
+
 impl<'a> Iterator for SetPairs<'a> {
     type Item = Result<(u32, AnnotationSet<'a>)>;
 
@@ -143,6 +151,15 @@ impl ExactSizeIterator for SetPairs<'_> {}
 pub struct ParameterSets<'a> {
     data: &'a [u8],
     pairs: &'a [u8],
+}
+
+impl<'a> ParameterSets<'a> {
+    /// The raw `(method_idx, annotations_off)` pairs, without parsing the
+    /// ref lists.
+    pub fn raw(&self) -> impl Iterator<Item = (u32, u32)> + 'a {
+        let mut pairs = self.pairs;
+        std::iter::from_fn(move || next_pair(&mut pairs))
+    }
 }
 
 impl<'a> Iterator for ParameterSets<'a> {
@@ -297,6 +314,12 @@ impl<'a> AnnotationSetRefList<'a> {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// The raw `annotation_set_item` offset of each parameter (0 = none).
+    pub fn set_offsets(&self) -> impl Iterator<Item = u32> + 'a {
+        let entries = self.entries;
+        (0..entries.len() / 4).map(move |i| u32_at(entries, i * 4).unwrap_or(0))
     }
 
     /// The set of each parameter, in order. Parameters without annotations

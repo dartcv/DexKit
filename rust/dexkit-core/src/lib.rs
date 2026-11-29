@@ -22,9 +22,12 @@ pub mod dex;
 pub mod dex_item;
 pub mod dexkit;
 pub mod error;
+pub mod exec;
+pub mod flags;
+pub mod index;
 pub mod mmap;
 pub mod schema;
 pub mod zip;
 
 pub use dex_item::DexItem;
-pub use dexkit::DexKit;
+pub use dexkit::{DexKit, QueryGuard};

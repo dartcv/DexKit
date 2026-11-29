@@ -90,7 +90,11 @@ pub fn guard<R: Default>(env: &mut JNIEnv, f: impl FnOnce(&mut JNIEnv) -> Result
     let fail = match outcome {
         Ok(Ok(v)) => return v,
         Ok(Err(fail)) => fail,
-        Err(payload) => JniFail::Panic(panic_message(payload.as_ref())),
+        Err(payload) => {
+            let message = panic_message(payload.as_ref());
+            log::error!("panic in JNI entry point: {message}");
+            JniFail::Panic(message)
+        }
     };
     throw(env, &fail);
     R::default()

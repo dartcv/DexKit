@@ -24,7 +24,9 @@
 //! and the `external fun` declarations in `DexKitBridge.kt`. The bodies are
 //! placeholders that throw `IllegalStateException("not implemented")`.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, LazyLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use dexkit_core::DexKit;
 use jni::objects::{JByteArray, JClass, JLongArray, JObject, JObjectArray, JString};
@@ -33,16 +35,55 @@ use jni::JNIEnv;
 
 use crate::exceptions::{guard, guard_obj, JniFail};
 
-/// Resolves a native token handed to Java back to the engine.
+/// Process-global table of live engines, keyed by the token handed to Java.
+static REGISTRY: LazyLock<RwLock<HashMap<jlong, Arc<DexKit>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// Next token to hand out. Tokens start at 1, are never reused and never 0.
+static NEXT: AtomicI64 = AtomicI64::new(1);
+
+fn read_registry() -> RwLockReadGuard<'static, HashMap<jlong, Arc<DexKit>>> {
+    REGISTRY.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write_registry() -> RwLockWriteGuard<'static, HashMap<jlong, Arc<DexKit>>> {
+    REGISTRY.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Stores `kit` and returns the token Java uses to refer to it.
 ///
-/// A token is `Box::into_raw(Box::new(Arc<DexKit>))` and stays valid until
-/// `nativeRelease`; the returned clone keeps the engine alive for the duration
-/// of a call even if another thread releases the token concurrently.
-pub fn handle(ptr: jlong) -> Arc<DexKit> {
-    // SAFETY: `ptr` is a token produced by `Box::into_raw(Box::new(Arc<DexKit>))`
-    // and not yet released; the Java side only passes tokens it was given.
-    let token = unsafe { &*(ptr as *const Arc<DexKit>) };
-    Arc::clone(token)
+/// The token is an opaque id, not a pointer: a wrong, stale or zero token can
+/// only fail a lookup, it can never be dereferenced.
+#[allow(dead_code)] // first caller arrives with the engine constructors
+pub(crate) fn register(kit: DexKit) -> jlong {
+    let token = NEXT.fetch_add(1, Ordering::Relaxed);
+    write_registry().insert(token, Arc::new(kit));
+    token
+}
+
+/// Looks `token` up and returns a clone of its engine.
+///
+/// A zero, unknown or already released token yields
+/// `JniFail::State("Invalid DexKit handle")`. The clone keeps the engine alive
+/// for as long as the caller holds it, even if another thread calls
+/// [`release`] meanwhile.
+#[allow(dead_code)] // first caller arrives with the engine queries
+pub(crate) fn handle(token: jlong) -> Result<Arc<DexKit>, JniFail> {
+    read_registry()
+        .get(&token)
+        .cloned()
+        .ok_or(JniFail::State("Invalid DexKit handle"))
+}
+
+/// Removes `token` from the registry; an unknown token is a no-op.
+///
+/// Calls already in flight keep their own `Arc`, so the engine is freed only
+/// when the last of them drops it.
+#[allow(dead_code)] // first caller arrives with nativeRelease
+pub(crate) fn release(token: jlong) {
+    // Drop the engine after the write lock is gone: freeing it may be slow.
+    let removed = write_registry().remove(&token);
+    drop(removed);
 }
 
 fn not_implemented<R>() -> Result<R, JniFail> {
@@ -113,17 +154,45 @@ jni_exports! {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     #[test]
-    fn handle_clones_the_boxed_arc() {
-        let token = Box::into_raw(Box::new(Arc::new(DexKit)));
-        let a = handle(token as jlong);
-        assert_eq!(Arc::strong_count(&a), 2);
-        drop(handle(token as jlong));
-        assert_eq!(Arc::strong_count(&a), 2);
-        // SAFETY: `token` came from `Box::into_raw` above and is released once.
-        drop(unsafe { Box::from_raw(token) });
-        assert_eq!(Arc::strong_count(&a), 1);
+    fn handle_rejects_zero_and_unknown_tokens() {
+        for token in [0, -1, i64::MAX] {
+            assert!(matches!(
+                handle(token),
+                Err(JniFail::State("Invalid DexKit handle"))
+            ));
+        }
+        release(0);
+        release(i64::MAX);
+    }
+
+    #[test]
+    fn release_while_clone_alive_keeps_engine() {
+        let token = register(DexKit);
+        let live = handle(token).expect("registered token resolves");
+        assert_eq!(Arc::strong_count(&live), 2);
+        release(token);
+        assert_eq!(Arc::strong_count(&live), 1);
+        assert!(matches!(
+            handle(token),
+            Err(JniFail::State("Invalid DexKit handle"))
+        ));
+        release(token); // double release is a no-op
+        let _still_usable: &DexKit = &live;
+    }
+
+    #[test]
+    fn tokens_are_unique_and_nonzero() {
+        let tokens: Vec<jlong> = (0..64).map(|_| register(DexKit)).collect();
+        let unique: HashSet<jlong> = tokens.iter().copied().collect();
+        assert_eq!(unique.len(), tokens.len());
+        assert!(tokens.iter().all(|&t| t > 0));
+        for t in tokens {
+            release(t);
+        }
     }
 }

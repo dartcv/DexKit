@@ -227,6 +227,7 @@ internal class DexSession(
         is MethodLocator.Invokes -> methods(locator.method).single().invokes.distinctBy { it.descriptor }
         is MethodLocator.Callers -> methods(locator.method).single().callers.distinctBy { it.descriptor }
         is MethodLocator.DeclaredMethods -> classes(locator.type).flatMap { it.methods }
+        is MethodLocator.Of -> methods(locator.methods)
         is MethodLocator.FirstOf -> firstOf(locator.alternatives) { alternative ->
             when (alternative) {
                 is MethodQuery -> methods(alternative)

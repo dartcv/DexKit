@@ -60,6 +60,7 @@ private fun describe(locator: MethodLocator, kind: String, owner: DexOwner?, fil
         is MethodLocator.Invokes -> "${locator.method}.invokes"
         is MethodLocator.Callers -> "${locator.method}.callers"
         is MethodLocator.DeclaredMethods -> "${locator.type}.methods"
+        is MethodLocator.Of -> "${locator.methods}"
         is MethodLocator.FirstOf -> "firstOf in ${owner?.label}"
         is MethodLocator.Custom -> "custom ${kind}s in ${owner?.label}"
     }

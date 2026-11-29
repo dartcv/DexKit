@@ -81,7 +81,8 @@ object Feed : DexSchema() {
 ```
 
 `invokes`, `callers` and `declaringClasses` remove duplicates by descriptor. A private node is a shared intermediate
-result: it is cached and reported like any other node.
+result: it is cached and reported like any other node. A named `methods { }` node can be narrowed by its dependents
+with `.single { }` or `.filter { }`, without searching again.
 
 ## Relations inside matchers
 

@@ -52,6 +52,8 @@ class DexNavigationTest {
         assertEquals(listOf("${FX}Sender;->content(${FX}Content;)${FX}Sender;"), located(Nav.caller))
         assertEquals(listOf("${FX}Sender;->attach([Ljava/lang/String;)V"), located(Nav.declared))
         assertEquals(listOf("${FX}Sender;->clear()V"), located(Nav.filtered))
+        assertEquals(listOf("${FX}Sender;->reset()V"), located(Nav.firstVoid))
+        assertEquals(listOf("${FX}Sender;->clear()V"), located(Nav.clearOnly))
         assertEquals(located(Sender.send), located(Nav.fallback))
     }
 

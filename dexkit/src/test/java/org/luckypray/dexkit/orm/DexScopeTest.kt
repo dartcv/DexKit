@@ -14,7 +14,10 @@ import org.luckypray.dexkit.orm.fixture.Nav
 import org.luckypray.dexkit.orm.fixture.Sender
 import org.luckypray.dexkit.orm.fixture.Twins
 import org.luckypray.dexkit.ormfixture.Chat
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class DexScopeTest {
     companion object {
@@ -102,10 +105,38 @@ class DexScopeTest {
         }
         val f = Feature(DexRepository(ChatModel.catalog, MemoryDexStore(), "threads", counting).scope(loader), label = true)
         val pool = Executors.newFixedThreadPool(8)
-        val results = (1..8).map { pool.submit<Any> { listOf(f.send, f.state) } }.map { it.get() }
+        val start = CyclicBarrier(8)
+        val results = (1..8).map { pool.submit<List<Any>> { start.await(); listOf(f.send, f.state) } }.map { it.get() }
         pool.shutdown()
         assertEquals(1, calls)
-        assertTrue(results.all { it == results.first() })
+        for (result in results) {
+            assertSame(results[0][0], result[0])
+            assertSame(results[0][1], result[1])
+        }
+    }
+
+    @Test
+    fun loadedDelegatesAreReadWithoutTheScopeLock() {
+        val f = Feature(repository.scope(loader), label = false)
+        val first = f.send
+        val locked = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val holder = Thread {
+            synchronized(f.dex) {
+                locked.countDown()
+                release.await()
+            }
+        }
+        holder.start()
+        locked.await()
+        val reader = Executors.newSingleThreadExecutor()
+        try {
+            assertSame(first, reader.submit<Any> { f.send }.get(5, TimeUnit.SECONDS))
+        } finally {
+            release.countDown()
+            holder.join()
+            reader.shutdownNow()
+        }
     }
 
     @Test

@@ -96,9 +96,8 @@ class DexScope internal constructor(private val repository: DexRepository, priva
 
 /** `val send by Sender.send` inside a [DexUser]: declares the node now and loads it on first access. */
 operator fun <T> DexNode<T>.provideDelegate(thisRef: DexUser, property: KProperty<*>): ReadOnlyProperty<DexUser, T> {
-    val node = this
-    thisRef.dex.register(node)
-    return ReadOnlyProperty { ref, _ -> ref.dex[node] }
+    thisRef.dex.register(this)
+    return NodeProperty(this)
 }
 
 /** `val x by node.takeIf { enabled }`: a null node declares nothing and reads as null. */
@@ -106,5 +105,20 @@ operator fun <T> DexNode<T>.provideDelegate(thisRef: DexUser, property: KPropert
 operator fun <T> DexNode<T>?.provideDelegate(thisRef: DexUser, property: KProperty<*>): ReadOnlyProperty<DexUser, T?> {
     val node = this ?: return ReadOnlyProperty { _, _ -> null }
     thisRef.dex.register(node)
-    return ReadOnlyProperty { ref, _ -> ref.dex[node] }
+    return NodeProperty(node)
+}
+
+// Hook bodies read these on every call, so once loaded a read takes no lock; the scope still loads each node once.
+private class NodeProperty<T>(private val node: DexNode<T>) : ReadOnlyProperty<DexUser, T> {
+    @Volatile
+    private var value: Any? = Unloaded
+
+    @Suppress("UNCHECKED_CAST")
+    override fun getValue(thisRef: DexUser, property: KProperty<*>): T {
+        val cached = value
+        if (cached !== Unloaded) return cached as T
+        return thisRef.dex[node].also { value = it }
+    }
+
+    private object Unloaded
 }

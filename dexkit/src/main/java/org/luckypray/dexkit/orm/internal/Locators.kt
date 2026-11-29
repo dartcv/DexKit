@@ -62,6 +62,9 @@ internal sealed class MethodLocator {
     class Callers(val method: MethodQuery) : MethodLocator()
     class DeclaredMethods(val type: ClassQuery) : MethodLocator()
 
+    // The resolved methods of another query, narrowed by the definition's filters.
+    class Of(val methods: MethodsQuery) : MethodLocator()
+
     // Each alternative is a MethodQuery, MethodsQuery or ConstructorQuery, matching the definition's kind.
     class FirstOf(val alternatives: List<Any>) : MethodLocator()
     class Custom(val block: (DexKitBridge) -> List<MethodData>) : MethodLocator()

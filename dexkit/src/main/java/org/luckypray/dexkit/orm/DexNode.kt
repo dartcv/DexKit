@@ -21,6 +21,8 @@
  */
 package org.luckypray.dexkit.orm
 
+import org.luckypray.dexkit.orm.internal.MethodLocator
+import org.luckypray.dexkit.result.MethodData
 import java.lang.reflect.Constructor
 import java.lang.reflect.Field
 import java.lang.reflect.Method
@@ -52,6 +54,14 @@ class MethodsNode internal constructor(
 ) : DexNode<List<Method>>, MethodsQuery {
     override val name: String get() = owner.memberName(property)
     override fun toString(): String = owner.memberLabel(property)
+
+    /** The one method of this shared result [predicate] accepts, so dependents can narrow it without searching. */
+    fun single(predicate: (MethodData) -> Boolean): MethodDefinition =
+        MethodDefinition(null, MethodLocator.Of(this), listOf(predicate))
+
+    /** The methods of this shared result [predicate] accepts; at least one must remain. */
+    fun filter(predicate: (MethodData) -> Boolean): MethodsDefinition =
+        MethodsDefinition(null, MethodLocator.Of(this), listOf(predicate))
 }
 
 class ConstructorNode internal constructor(

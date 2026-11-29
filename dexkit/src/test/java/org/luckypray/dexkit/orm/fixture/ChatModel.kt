@@ -60,6 +60,8 @@ object Nav : DexSchema() {
     val caller by Content.markRead.callers.single { true }
     val declared by Sender.methods.single { it.name == "attach" }
     val filtered by methods(searchIn = Sender) { returnType = "void"; paramCount = 0 }.filter { it.name == "clear" }
+    val firstVoid by Sender.noArgVoids.single { it.name == "reset" }
+    val clearOnly by Sender.noArgVoids.filter { it.name == "clear" }
     val fallback by firstOf(method { usingStrings("orm_fixture_missing") }, method { usingStrings("orm_fixture_send") })
     val hopeless by firstOf(method { usingStrings("orm_fixture_missing") }, method { usingStrings("orm_fixture_gone") })
 }

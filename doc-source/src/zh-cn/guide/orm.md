@@ -79,7 +79,8 @@ object Feed : DexSchema() {
 ```
 
 `invokes`、`callers`、`declaringClasses` 的结果按描述符去重。`private` 节点用来存共享的中间结果，它和其他节点一样
-会被缓存、出现在诊断里。
+会被缓存、出现在诊断里。具名的 `methods { }` 节点可以被依赖它的节点用 `.single { }` 或 `.filter { }` 进一步筛选，
+不会重新搜索。
 
 ## matcher 里的关系
 

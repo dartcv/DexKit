@@ -121,6 +121,12 @@ pub fn guard_obj<T>(
 }
 
 /// Verifies `bytes` as a FlatBuffers root of type `T` and returns its accessor.
+///
+/// The default verifier options (`max_depth` 64 nested tables) also bound how deep the query
+/// matchers can nest from Java: every matcher level is at least one table, so a verified
+/// query stays far below `MAX_MATCHER_DEPTH` (256), whose stack use the matcher stack tests
+/// measured. Raising `max_depth` here requires re-measuring the matcher stack
+/// (`dexkit-core/src/matcher/stack_tests.rs`) against the worker stacks.
 pub fn verify_root<'a, T>(bytes: &'a [u8]) -> Result<T::Inner, JniFail>
 where
     T: Follow<'a> + Verifiable + 'a,

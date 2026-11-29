@@ -26,6 +26,9 @@
 //! * `method_value`: the multi-dex `p1.Main$1` (classes2.dex), whose `@EnclosingMethod` value
 //!   is `p1.Main.run` (classes.dex), which invokes `Main$1.<init>`: class -> annotation ->
 //!   method value -> invoke -> declaring class, crossing dex files twice per hop;
+//! * `fields`: a demo class through `fields` -> field -> declaring class;
+//! * `interfaces`: a demo class `P` through `interfaces` -> `I` -> `methods` -> a method of `I`
+//!   taking a `P` -> `parameters` -> `P`;
 //! * `type_value`: an inner class of the demo and its outer class through
 //!   `@EnclosingClass(value = Outer)` and `@MemberClasses(value = {..., Inner, ...})`:
 //!   class -> annotation -> class value -> annotation -> array -> class value.
@@ -34,10 +37,10 @@
 //! the bytes each chain takes and run every chain on a thread with the smallest stack a query
 //! worker gets ([`WORKER_STACK`]).
 //!
-//! Measured (x86_64, 256 levels): release 204 KB (invoke), 217 KB (caller), 278 KB
-//! (method_value), 366 KB (type_value), at most 1.4 KB a level; debug 1.49 - 1.66 MB, at most
-//! 6.5 KB a level. The bound stays at 256: release builds keep more than half of a 1 MiB
-//! caller thread after the reserve.
+//! Measured (x86_64, 256 levels): release 217 KB (invoke), 229 KB (caller), 256 KB
+//! (method_value), 246 KB (fields), 332 KB (interfaces), 324 KB (type_value), at most 1.3 KB
+//! a level; debug 1.15 - 1.67 MB, at most 6.5 KB a level. The bound stays at 256: release
+//! builds keep more than half of a 1 MiB caller thread after the reserve.
 //!
 //! A query from Java never gets this deep: `flatbuffers::root` verifies with the default limit
 //! of 64 nested tables, and every matcher level is at least one table. The chains here are
@@ -312,6 +315,144 @@ fn type_value_chain(inner: &str, outer: &str, depth: u32) -> Vec<u8> {
     })
 }
 
+/// Class -> `fields` -> field -> declaring class, 2 levels a hop (the `fields` Hungarian).
+fn fields_chain(depth: u32) -> Vec<u8> {
+    class_query(move |b| {
+        let mut class = ClassMatcher::create(b, &ClassMatcherArgs::default());
+        let mut levels = 1;
+        while levels + 2 <= depth {
+            let field = FieldMatcher::create(
+                b,
+                &FieldMatcherArgs {
+                    declaring_class: Some(class),
+                    ..Default::default()
+                },
+            );
+            let fields = Some(b.create_vector(&[field]));
+            let fields = Some(FieldsMatcher::create(
+                b,
+                &FieldsMatcherArgs {
+                    fields,
+                    ..Default::default()
+                },
+            ));
+            class = ClassMatcher::create(
+                b,
+                &ClassMatcherArgs {
+                    fields,
+                    ..Default::default()
+                },
+            );
+            levels += 2;
+        }
+        pad(b, class, levels, depth)
+    })
+}
+
+/// An interface `I` of the demo with a method taking (at `param` of `params`) a class `P`
+/// that implements `I`: `(P, I, param, params)` as Java names.
+fn interface_cycle(kit: &DexKit) -> (String, String, usize, usize) {
+    let java = |item: &DexItem, t: u32| {
+        String::from_utf8_lossy(item.type_name(t))
+            .trim_start_matches('L')
+            .trim_end_matches(';')
+            .replace('/', ".")
+    };
+    for item in kit.dex_items() {
+        let dex = item.dex();
+        for i in item.class_def_types() {
+            for &m in item.class_method_ids(i) {
+                let proto = u32::from(dex.try_method(m).unwrap().proto_idx);
+                let params = item.proto_parameters(proto);
+                for (at, p) in params.iter().enumerate() {
+                    let p = u32::from(p);
+                    if item.is_type_defined(p)
+                        && item.interface_type_ids(p).iter().any(|x| u32::from(x) == i)
+                    {
+                        return (java(&item, p), java(&item, i), at, params.len());
+                    }
+                }
+            }
+        }
+    }
+    panic!("no interface whose method takes an implementation of it");
+}
+
+/// Class `P` -> `interfaces` -> `I` -> `methods` -> method -> `parameters` -> `P`, 3 levels
+/// a hop (the interface, method and parameter lists).
+fn interface_chain(p: &str, i: &str, at: usize, params: usize, depth: u32) -> Vec<u8> {
+    let (p, i) = (p.to_owned(), i.to_owned());
+    class_query(move |b| {
+        let mut class = named_class(b, &p, None);
+        let mut levels = 1;
+        while levels + 3 <= depth {
+            let entries: Vec<_> = (0..params)
+                .map(|k| {
+                    let parameter_type = (k == at).then_some(class);
+                    ParameterMatcher::create(
+                        b,
+                        &ParameterMatcherArgs {
+                            parameter_type,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect();
+            let parameters = Some(b.create_vector(&entries));
+            let parameters = Some(ParametersMatcher::create(
+                b,
+                &ParametersMatcherArgs {
+                    parameters,
+                    ..Default::default()
+                },
+            ));
+            let method = MethodMatcher::create(
+                b,
+                &MethodMatcherArgs {
+                    parameters,
+                    ..Default::default()
+                },
+            );
+            let methods = Some(b.create_vector(&[method]));
+            let methods = Some(MethodsMatcher::create(
+                b,
+                &MethodsMatcherArgs {
+                    methods,
+                    ..Default::default()
+                },
+            ));
+            let class_name = Some(eq(b, &i));
+            let interface = ClassMatcher::create(
+                b,
+                &ClassMatcherArgs {
+                    class_name,
+                    methods,
+                    ..Default::default()
+                },
+            );
+            let interfaces = Some(b.create_vector(&[interface]));
+            let interfaces = Some(InterfacesMatcher::create(
+                b,
+                &InterfacesMatcherArgs {
+                    interfaces,
+                    ..Default::default()
+                },
+            ));
+            let class_name = Some(eq(b, &p));
+            class = ClassMatcher::create(
+                b,
+                &ClassMatcherArgs {
+                    class_name,
+                    interfaces,
+                    ..Default::default()
+                },
+            );
+            levels += 3;
+        }
+        pad(b, class, levels, depth)
+    })
+}
+
 /// Runs `f` on a thread with a `stack`-byte stack; returns its result and the stack the
 /// matchers took below the entry point.
 fn on_stack<T: Send>(stack: usize, f: impl FnOnce() -> T + Send) -> (T, usize) {
@@ -343,6 +484,9 @@ fn chains() -> Vec<Chain> {
     let (item, recursive) = self_recursive(demo);
     let (inner, outer) = inner_outer(demo);
     let (inner_item, inner_idx) = class_in(demo, &format!("L{};", inner.replace('.', "/")));
+    let (fields_item, fields_idx) = class_in(demo, "Lorg/luckypray/dexkit/demo/PlayActivity;");
+    let (implementation, interface, at, params) = interface_cycle(demo);
+    let (p_item, p_idx) = class_in(demo, &format!("L{};", implementation.replace('.', "/")));
     let multi = multidex();
     let (anon_item, anon_idx) = class_in(multi, "Lp1/Main$1;");
     vec![
@@ -368,6 +512,22 @@ fn chains() -> Vec<Chain> {
             anon_item,
             anon_idx,
             Box::new(method_value_chain),
+            true,
+        ),
+        (
+            "fields",
+            demo,
+            fields_item,
+            fields_idx,
+            Box::new(fields_chain),
+            true,
+        ),
+        (
+            "interfaces",
+            demo,
+            p_item,
+            p_idx,
+            Box::new(move |d| interface_chain(&implementation, &interface, at, params, d)),
             true,
         ),
         (

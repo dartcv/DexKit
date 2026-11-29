@@ -135,6 +135,11 @@ impl Executor for SerialExecutor<'_> {
     }
 }
 
+/// The stack of a [`ScopedExecutor`] helper thread: the std default, fixed. The deepest
+/// matchers the depth bound allows take about 330 KB in release builds and 1.7 MB in debug
+/// builds (`matcher::stack_tests`).
+pub const WORKER_STACK_SIZE: usize = 2 << 20;
+
 /// Runs jobs on up to `threads` threads (the caller plus scoped helpers)
 /// started for each `execute` call, like the per-call `ThreadPool` the C++
 /// core uses to build dex caches. Never skips.
@@ -175,7 +180,11 @@ impl Executor for ScopedExecutor {
         // them finished, which is rule 2 of the contract.
         std::thread::scope(|s| {
             for _ in 1..workers {
-                s.spawn(drain);
+                // An explicit size: `RUST_MIN_STACK` must not shrink the stack the matchers
+                // were measured against. A failed spawn only reduces parallelism.
+                let _ = std::thread::Builder::new()
+                    .stack_size(WORKER_STACK_SIZE)
+                    .spawn_scoped(s, drain);
             }
             drain();
         });

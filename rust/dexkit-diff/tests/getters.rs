@@ -17,7 +17,6 @@
 // along with this program. If not, see
 // <https://www.gnu.org/licenses/>.
 
-
 //! Getter parity: every `Get*` operation of the Rust core must return what the C++ core returns,
 //! for every class, method and field of every dex of the demo APK (and of the bench APK when
 //! `$DEXKIT_BENCH_APK` is set).
@@ -181,7 +180,14 @@ fn every_method_data_matches() {
             b"->".to_vec(),
             b"(".to_vec(),
         ];
-        for tail in [&b"->nope()V"[..], b"->x:I", b"->(", b"->a(V)V", b"->a()", b"nonsense"] {
+        for tail in [
+            &b"->nope()V"[..],
+            b"->x:I",
+            b"->(",
+            b"->a(V)V",
+            b"->a()",
+            b"nonsense",
+        ] {
             let mut d = class.to_vec();
             d.extend_from_slice(tail);
             bad.push(d);
@@ -220,7 +226,14 @@ fn every_field_data_matches() {
             b"->".to_vec(),
             b":".to_vec(),
         ];
-        for tail in [&b"->nope:I"[..], b"->x:V", b"->x:II", b"->x", b"->m()V", b"nonsense"] {
+        for tail in [
+            &b"->nope:I"[..],
+            b"->x:V",
+            b"->x:II",
+            b"->x",
+            b"->m()V",
+            b"nonsense",
+        ] {
             let mut d = class.to_vec();
             d.extend_from_slice(tail);
             bad.push(d);
@@ -355,5 +368,88 @@ fn hostile_ids_never_panic() {
         for op in [Op::GetClassData, Op::GetMethodData, Op::GetFieldData] {
             let _ = rust.query(op, d);
         }
+    }
+}
+
+/// The diffs above must not be vacuous: the demo has to exercise every getter with real
+/// content, including every annotation value kind it contains.
+#[test]
+fn demo_exercises_every_getter() {
+    use dexkit_diff::normalize::decode;
+    use std::collections::BTreeSet;
+
+    let (_, rust) = open(&demo_apk());
+    let mut non_empty = std::collections::BTreeMap::<&str, usize>::new();
+    let mut kinds = BTreeSet::new();
+    for item in items(&rust) {
+        let mut note = |label: &'static str, op: Op, id: i64, needle: &str| {
+            let bytes = rust.query(op, &id_bytes(id));
+            if bytes.is_empty() {
+                return;
+            }
+            let text = decode(op, &bytes).expect("decodes").pretty();
+            if text.contains(needle) {
+                *non_empty.entry(label).or_default() += 1;
+            }
+            for line in text.lines() {
+                if let Some(kind) = line.trim().strip_prefix("type: ") {
+                    kinds.insert(kind.to_owned());
+                }
+            }
+        };
+        for t in item.class_def_types() {
+            note(
+                "class annotations",
+                Op::GetClassAnnotations,
+                encode_id(item.id(), t),
+                "type_descriptor",
+            );
+        }
+        for f in 0..field_count(&item) {
+            note(
+                "field annotations",
+                Op::GetFieldAnnotations,
+                encode_id(item.id(), f),
+                "type_descriptor",
+            );
+        }
+        for m in 0..method_count(&item) {
+            let id = encode_id(item.id(), m);
+            note(
+                "method annotations",
+                Op::GetMethodAnnotations,
+                id,
+                "type_descriptor",
+            );
+            note(
+                "parameter annotations",
+                Op::GetParameterAnnotations,
+                id,
+                "type_descriptor",
+            );
+            note("parameter names", Op::GetParameterNames, id, "");
+            note("opcodes", Op::GetMethodOpCodes, id, "0");
+            note("using strings", Op::GetMethodUsingStrings, id, "\"");
+            note("using numbers", Op::GetMethodUsingNumbers, id, "op_code");
+            note("using fields", Op::GetMethodUsingFields, id, "using_type");
+        }
+    }
+    println!("coverage: {non_empty:?}");
+    println!("annotation value kinds: {kinds:?}");
+    for label in [
+        "class annotations",
+        "field annotations",
+        "method annotations",
+        "parameter annotations",
+        "parameter names",
+        "opcodes",
+        "using strings",
+        "using numbers",
+        "using fields",
+    ] {
+        assert!(
+            non_empty.get(label).copied().unwrap_or(0) > 0,
+            "the demo has no {label}"
+        );
     }
 }

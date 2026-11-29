@@ -94,11 +94,95 @@ impl Backend for RustBackend {
         self.kit.set_thread_num(n);
     }
 
-    /// Queries are not implemented yet in the Rust core: every operation panics.
-    fn query(&self, op: Op, _input: &[u8]) -> Vec<u8> {
-        panic!(
-            "RustBackend: unsupported op {} (not implemented yet)",
-            op.name()
-        )
+    /// Runs `op` like the JNI bridge does and encodes the result like the C++ shim: a
+    /// FlatBuffers buffer, the length-prefixed records of `cpp/shim.h`, or empty for null.
+    /// Operations that are not implemented yet panic.
+    fn query(&self, op: Op, input: &[u8]) -> Vec<u8> {
+        let kit = &self.kit;
+        match op {
+            Op::GetClassData => kit.get_class_data(descriptor(input)).unwrap_or_default(),
+            Op::GetMethodData => kit.get_method_data(descriptor(input)).unwrap_or_default(),
+            Op::GetFieldData => kit.get_field_data(descriptor(input)).unwrap_or_default(),
+            Op::GetClassByIds => kit.get_class_by_ids(&ids(op, input)),
+            Op::GetMethodByIds => kit.get_method_by_ids(&ids(op, input)),
+            Op::GetFieldByIds => kit.get_field_by_ids(&ids(op, input)),
+            Op::GetClassAnnotations => kit.get_class_annotations(id(op, input)),
+            Op::GetFieldAnnotations => kit.get_field_annotations(id(op, input)),
+            Op::GetMethodAnnotations => kit.get_method_annotations(id(op, input)),
+            Op::GetParameterAnnotations => kit.get_parameter_annotations(id(op, input)),
+            Op::GetMethodUsingNumbers => kit.get_using_numbers(id(op, input)),
+            Op::GetMethodUsingFields => kit.get_using_fields(id(op, input)),
+            Op::GetParameterNames => match kit.get_parameter_names(id(op, input)) {
+                None => Vec::new(),
+                Some(names) => {
+                    let mut out = Vec::new();
+                    put_u32(&mut out, names.len());
+                    for name in &names {
+                        match name {
+                            Some(bytes) => put_bytes(&mut out, bytes),
+                            None => out.extend_from_slice(&u32::MAX.to_le_bytes()),
+                        }
+                    }
+                    out
+                }
+            },
+            Op::GetMethodOpCodes => {
+                let codes = kit.get_method_op_codes(id(op, input));
+                let mut out = Vec::new();
+                put_u32(&mut out, codes.len());
+                for code in codes {
+                    out.extend_from_slice(&u32::from(code).to_le_bytes());
+                }
+                out
+            }
+            Op::GetMethodUsingStrings => {
+                let strings = kit.get_using_strings(id(op, input));
+                let mut out = Vec::new();
+                put_u32(&mut out, strings.len());
+                for s in &strings {
+                    put_bytes(&mut out, s);
+                }
+                out
+            }
+            _ => panic!(
+                "RustBackend: unsupported op {} (not implemented yet)",
+                op.name()
+            ),
+        }
     }
+}
+
+/// The JNI bridge passes a NUL-terminated string; the core sees it up to the NUL.
+fn descriptor(input: &[u8]) -> &[u8] {
+    input.split(|&b| b == 0).next().unwrap_or(&[])
+}
+
+fn id(op: Op, input: &[u8]) -> i64 {
+    let bytes: [u8; 8] = input
+        .try_into()
+        .unwrap_or_else(|_| panic!("{}: expects exactly one i64 id", op.name()));
+    i64::from_le_bytes(bytes)
+}
+
+fn ids(op: Op, input: &[u8]) -> Vec<i64> {
+    assert!(
+        input.len().is_multiple_of(8),
+        "{}: ids must be a multiple of 8 bytes",
+        op.name()
+    );
+    input
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| i64::from_le_bytes(*c))
+        .collect()
+}
+
+fn put_u32(out: &mut Vec<u8>, n: usize) {
+    out.extend_from_slice(&u32::try_from(n).expect("record fits in u32").to_le_bytes());
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    put_u32(out, bytes.len());
+    out.extend_from_slice(bytes);
 }

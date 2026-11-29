@@ -635,6 +635,59 @@ impl DexItem {
         self.lazy.method_parameter_annotations.get()
     }
 
+    // ---- per-method getters (table when built, else read the code) ----------
+
+    /// `type_def_idx[idx]` as C++ reads it: 0 for a type this dex does not
+    /// define. `None` only when `idx` is not a type of this dex.
+    pub(crate) fn raw_class_def_idx(&self, idx: u32) -> Option<ClassDefIndex> {
+        self.base.type_def_idx.get(idx as usize).copied()
+    }
+
+    /// `GetMethodOpCodes`: the opcode of every instruction of method `idx`
+    /// (kOpSequence table when built, else `GetOpSeqFromCode`).
+    pub fn method_op_codes(&self, idx: u32) -> Vec<u8> {
+        if let Some(table) = self.method_op_seqs() {
+            return table.get(idx as usize).to_vec();
+        }
+        self.method_code(idx)
+            .map(|code| code.iter().map(|(_, op, _)| op).collect())
+            .unwrap_or_default()
+    }
+
+    /// `GetUsingStrings`, as string idxs: the operands of the `const-string*`
+    /// instructions of method `idx` (kUsingString table when built, else
+    /// `GetUsingStringsFromCode`).
+    pub fn method_using_string_ids(&self, idx: u32) -> Vec<u32> {
+        if let Some(table) = self.method_using_strings() {
+            return table.get(idx as usize).to_vec();
+        }
+        let Some(code) = self.method_code(idx) else {
+            return Vec::new();
+        };
+        code.iter()
+            .filter_map(|(_, op, insn)| match op {
+                0x1a => insn.get(1).map(u32::from),
+                0x1b => insn.get_u32(1),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `GetUsingNumbers`: the numeric literals of method `idx` (kUsingNumber
+    /// table when built, else `ParseUsingNumbersFromCode`).
+    pub fn method_using_number_list(&self, idx: u32) -> Vec<EncodeNumber> {
+        if let Some(table) = self.method_using_numbers() {
+            return table.get(idx as usize).to_vec();
+        }
+        self.method_code(idx)
+            .map(|code| {
+                code.iter()
+                    .filter_map(|(_, op, insn)| encode_number(op, insn))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     // ---- InitCache ---------------------------------------------------------
 
     /// The offset of a valid annotation set, else 0 (`ExtractAnnotationSet`

@@ -450,7 +450,7 @@ fn keyword_trie_equals_the_naive_scan() {
         (b"a\0b".to_vec(), false),
     ];
     let refs: Vec<(&[u8], bool)> = keywords.iter().map(|(k, i)| (k.as_slice(), *i)).collect();
-    let trie = KeywordTrie::new(&refs);
+    let trie = KeywordTrie::new(&refs).expect("builds");
     assert_eq!(trie.len(), keywords.len());
     assert_eq!(trie.keyword(3), b"aBc");
     for text in [
@@ -478,7 +478,7 @@ fn keyword_trie_switches_to_the_nfa_past_the_dfa_limit() {
         .map(|i| (format!("kw{i:04}x").into_bytes(), i % 2 == 0))
         .collect();
     let refs: Vec<(&[u8], bool)> = keywords.iter().map(|(k, i)| (k.as_slice(), *i)).collect();
-    let trie = KeywordTrie::new(&refs);
+    let trie = KeywordTrie::new(&refs).expect("builds");
     let text = b"zzkw0007x KW0008x kw2499x KW2499x kw0001xkw0002x";
     let mut got: Vec<_> = trie
         .hits(text)
@@ -492,7 +492,10 @@ fn keyword_trie_switches_to_the_nfa_past_the_dfa_limit() {
 
 #[test]
 fn keyword_trie_with_only_empty_keywords_has_no_hits() {
-    let trie = KeywordTrie::new(&[(b"", false), (b"", true)]);
+    let trie = KeywordTrie::new(&[(b"", false), (b"", true)]).expect("builds");
     assert!(trie.hits(b"abc").is_empty());
-    assert!(KeywordTrie::new(&[]).hits(b"abc").is_empty());
+    assert!(KeywordTrie::new(&[])
+        .expect("builds")
+        .hits(b"abc")
+        .is_empty());
 }

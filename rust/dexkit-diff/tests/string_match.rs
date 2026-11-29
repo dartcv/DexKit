@@ -500,7 +500,7 @@ fn keyword_trie_matches_cpp_hit_for_hit() {
             }
             let refs: Vec<(&[u8], bool)> = list.iter().map(|(k, ic)| (k.as_slice(), *ic)).collect();
             let cpp = CppAhoCorasick::new(&refs);
-            let rust = KeywordTrie::new(&refs);
+            let rust = KeywordTrie::new(&refs).expect("builds");
             for text in &strings {
                 let mut want = cpp.parse(text);
                 let mut got: Vec<(u32, u32, u32)> = Vec::new();
@@ -692,7 +692,8 @@ fn candidate_groups_match_cpp_and_a_brute_force_oracle() {
                     .iter()
                     .map(|k| (k.0.as_slice(), k.1))
                     .collect::<Vec<_>>(),
-            );
+            )
+            .expect("builds");
             let mut groups: BTreeMap<&[u8], BTreeSet<&[u8]>> = BTreeMap::new();
             for (key, members) in &group_defs {
                 groups.insert(key, members.iter().map(|&i| kw(i as usize)).collect());

@@ -29,7 +29,11 @@
 //! [`KeywordTrie`] does the same: it builds an `ascii_case_insensitive` automaton over the
 //! distinct lowercased keywords and filters its overlapping matches per keyword.
 //!
-//! Empty keywords never produce a hit (the C++ trie does not emit for the root).
+//! Empty keywords never produce a hit here. The C++ trie differs: it emits no empty-keyword
+//! hit at the root, but does at every text position from depth 2 on. No consumer depends on
+//! those hits: an empty keyword is answered through `empty_string_id` instead, every match
+//! type but `Contains` rejects a hit that does not span the string, and the extra hits only
+//! make the C++ negative string memo record more (an optimization).
 
 use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 use hashbrown::HashMap;
@@ -61,8 +65,10 @@ pub struct KeywordTrie {
 }
 
 impl KeywordTrie {
-    /// `Builder::Build`: keywords with their `ignore_case` flag.
-    pub fn new(keywords: &[(&[u8], bool)]) -> Self {
+    /// `Builder::Build`: keywords with their `ignore_case` flag. `None` when the automaton
+    /// exceeds the size limits of every `aho-corasick` kind (C++ has no limit); callers then
+    /// take their scanning path, as for any other plan they cannot build.
+    pub fn new(keywords: &[(&[u8], bool)]) -> Option<Self> {
         let mut pattern_of: HashMap<Vec<u8>, usize> = HashMap::new();
         let mut patterns: Vec<Vec<u8>> = Vec::new();
         let mut variants: Vec<Vec<u32>> = Vec::new();
@@ -84,12 +90,15 @@ impl KeywordTrie {
             });
             variants[id].push(i as u32);
         }
-        let ac = (!patterns.is_empty()).then(|| build_automaton(&patterns));
-        KeywordTrie {
+        let ac = match patterns.is_empty() {
+            true => None,
+            false => Some(build_automaton(&patterns)?),
+        };
+        Some(KeywordTrie {
             keywords: owned,
             ac,
             variants,
-        }
+        })
     }
 
     /// Number of keywords the trie was built from.
@@ -136,7 +145,7 @@ impl KeywordTrie {
     }
 }
 
-fn build_automaton(patterns: &[Vec<u8>]) -> AhoCorasick {
+fn build_automaton(patterns: &[Vec<u8>]) -> Option<AhoCorasick> {
     let first = if patterns.len() <= DFA_KEYWORD_LIMIT {
         AhoCorasickKind::DFA
     } else {
@@ -157,5 +166,4 @@ fn build_automaton(patterns: &[Vec<u8>]) -> AhoCorasick {
             .build(patterns)
             .ok()
     })
-    .expect("the keyword automaton exceeds the size limits of every aho-corasick kind")
 }

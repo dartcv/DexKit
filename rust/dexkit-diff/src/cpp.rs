@@ -153,7 +153,8 @@ impl Backend for CppBackend {
     fn set_thread_num(&self, n: u32) {
         assert!(n > 0, "threadNum must be > 0");
         let n = c_int::try_from(n).expect("thread count fits in a C int");
-        // SAFETY: `handle` is live, and `SetThreadNum` only stores an atomic that queries read.
+        // SAFETY: `handle` is live; `SetThreadNum` stores an atomic and resets the shared scheduler
+        // under the core's own executor lock, which queries also take.
         unsafe { dk_set_thread_num(self.handle, n) };
     }
 

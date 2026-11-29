@@ -21,11 +21,13 @@ use dexkit_core::schema::{
     AnnotationElementMatcher, AnnotationElementMatcherArgs, AnnotationElementsMatcher,
     AnnotationElementsMatcherArgs, AnnotationEncodeArrayMatcher, AnnotationEncodeArrayMatcherArgs,
     AnnotationEncodeValueMatcher, AnnotationMatcher, AnnotationMatcherArgs, AnnotationsMatcher,
-    AnnotationsMatcherArgs, ClassMatcher, ClassMatcherArgs, ClassMeta, EncodeValueBoolean,
+    AnnotationsMatcherArgs, BatchFindClassUsingStrings, BatchFindClassUsingStringsArgs,
+    BatchFindMethodUsingStrings, BatchFindMethodUsingStringsArgs, BatchUsingStringsMatcher,
+    BatchUsingStringsMatcherArgs, ClassMatcher, ClassMatcherArgs, ClassMeta, EncodeValueBoolean,
     EncodeValueBooleanArgs, EncodeValueDouble, EncodeValueDoubleArgs, EncodeValueInt,
     EncodeValueIntArgs, EncodeValueLong, EncodeValueLongArgs, FindClass, FindClassArgs, FindMethod,
-    FindMethodArgs, MethodMatcher, MethodMatcherArgs, Number, StringMatcher, StringMatcherArgs,
-    UnionVectorElement,
+    FindMethodArgs, MethodMatcher, MethodMatcherArgs, Number, StringMatchType, StringMatcher,
+    StringMatcherArgs, UnionVectorElement,
 };
 use dexkit_diff::backend::{encode_id, encode_ids, InputKind};
 use dexkit_diff::normalize::decode;
@@ -374,7 +376,11 @@ fn failure_report_renders_the_query_as_json_and_both_trees() {
         dexkit_diff::assert_same(Op::GetClassData, MAIN_ACTIVITY.as_bytes(), &a, &b)
     });
     let message = *panic.unwrap_err().downcast::<String>().unwrap();
-    assert!(message.contains("--- C++ ---") && message.contains("--- Rust ---"));
+    assert!(
+        message.contains("results differ at ") && message.contains("--- C++ (result) ---"),
+        "{message}"
+    );
+    assert!(message.contains("--- Rust (result) ---"), "{message}");
     assert!(message.contains(&other), "{message}");
 }
 
@@ -410,4 +416,101 @@ fn set_thread_num_controls_the_worker_count_without_breaking_queries() {
     b.sort();
     assert_eq!(a, b);
     assert!(!a.is_empty());
+}
+
+/// A batch query with one matcher `key` that looks for the string `needle`.
+fn batch_query(op: Op, key: &str, needle: &str) -> Vec<u8> {
+    let mut fbb = FlatBufferBuilder::new();
+    let value = fbb.create_string(needle);
+    let string = StringMatcher::create(
+        &mut fbb,
+        &StringMatcherArgs {
+            value: Some(value),
+            match_type: StringMatchType::Equal,
+            ..Default::default()
+        },
+    );
+    let strings = fbb.create_vector(&[string]);
+    let union_key = fbb.create_string(key);
+    let matcher = BatchUsingStringsMatcher::create(
+        &mut fbb,
+        &BatchUsingStringsMatcherArgs {
+            union_key: Some(union_key),
+            using_strings: Some(strings),
+        },
+    );
+    let matchers = fbb.create_vector(&[matcher]);
+    if op == Op::BatchFindClassUsingStrings {
+        let root = BatchFindClassUsingStrings::create(
+            &mut fbb,
+            &BatchFindClassUsingStringsArgs {
+                matchers: Some(matchers),
+                ..Default::default()
+            },
+        );
+        fbb.finish(root, None);
+    } else {
+        let root = BatchFindMethodUsingStrings::create(
+            &mut fbb,
+            &BatchFindMethodUsingStringsArgs {
+                matchers: Some(matchers),
+                ..Default::default()
+            },
+        );
+        fbb.finish(root, None);
+    }
+    fbb.finished_data().to_vec()
+}
+
+#[test]
+fn batch_queries_decode_through_the_batch_normalizers() {
+    let cpp = demo();
+    let class_bytes = cpp.query(Op::GetClassData, MAIN_ACTIVITY.as_bytes());
+    let class = flatbuffers::root::<ClassMeta>(&class_bytes).unwrap();
+
+    // A string that a MainActivity method really uses.
+    let needle = class
+        .methods()
+        .expect("MainActivity has methods")
+        .iter()
+        .find_map(|m| {
+            let strings = cpp.query(
+                Op::GetMethodUsingStrings,
+                &encode_id(encoded(class.dex_id(), m as u32)),
+            );
+            let Value::List(strings) = decode(Op::GetMethodUsingStrings, &strings).unwrap() else {
+                panic!("a list")
+            };
+            strings.into_iter().find_map(|s| match s {
+                Value::Scalar(s) if !s.is_empty() && !s.contains('\\') => Some(s),
+                _ => None,
+            })
+        })
+        .expect("a MainActivity method uses a string");
+
+    for (op, rows) in [
+        (Op::BatchFindClassUsingStrings, "classes"),
+        (Op::BatchFindMethodUsingStrings, "methods"),
+    ] {
+        let result = cpp.query(op, &batch_query(op, "key", &needle));
+        let Value::Table(holder) = decode(op, &result).unwrap_or_else(|e| panic!("{e}")) else {
+            panic!("{}: a table", op.name())
+        };
+        let Value::List(items) = &holder["items"] else {
+            panic!("{}: items", op.name())
+        };
+        assert_eq!(items.len(), 1, "{}", op.name());
+        let Value::Table(item) = &items[0] else {
+            panic!("{}: an item table", op.name())
+        };
+        assert_eq!(item["union_key"], Value::Scalar("key".to_owned()));
+        let Value::List(found) = &item[rows] else {
+            panic!("{}: {rows}", op.name())
+        };
+        assert!(
+            !found.is_empty(),
+            "{} finds nothing for {needle:?}",
+            op.name()
+        );
+    }
 }

@@ -257,7 +257,12 @@ int dk_query(void *dk, int kind, const uint8_t *input, size_t len, dk_buf *out) 
 }
 
 void dk_set_thread_num(void *dk, int num) {
-    static_cast<dexkit::DexKit *>(dk)->SetThreadNum(num);
+    try {
+        static_cast<dexkit::DexKit *>(dk)->SetThreadNum(num);
+    } catch (...) {
+        // The C ABI has no error channel for this call; the exception must still not cross
+        // the C boundary.
+    }
 }
 
 void dk_free(dk_buf *buf) {

@@ -21,7 +21,7 @@
 //! can be compared without caring about FlatBuffers layout (padding, vtable sharing, offsets).
 //!
 //! Decoding rules:
-//! - a FlatBuffers result is verified with `flatbuffers::root` first; a buffer that does not
+//! - a FlatBuffers result is verified with `flatbuffers::root_with_opts` (raised limits) first; a buffer that does not
 //!   verify is an error, never a panic or undefined behavior. The one exception is a string that
 //!   is not valid UTF-8 (dex strings are modified UTF-8): its raw bytes are kept and rendered
 //!   losslessly, see `Strings` and `text`;
@@ -196,7 +196,18 @@ impl Strings {
     }
 }
 
-/// Verifies `bytes` with `check` (a `flatbuffers::root::<T>` call), tolerating strings that are
+/// Verifier limits for whole-APK results: every limit of the stock options is raised far
+/// beyond what a large APK produces (the defaults allow 1M tables and a depth of 64).
+fn verifier_options() -> flatbuffers::VerifierOptions {
+    flatbuffers::VerifierOptions {
+        max_tables: 1 << 28,
+        max_depth: 256,
+        max_apparent_size: 1 << 31,
+        ..Default::default()
+    }
+}
+
+/// Verifies `bytes` with `check` (a `flatbuffers::root_with_opts::<T>` call), tolerating strings that are
 /// not UTF-8. Returns the copy to read from and its [`Strings`].
 fn prepare(
     op: Op,
@@ -229,8 +240,11 @@ fn invalid(op: Op, e: flatbuffers::InvalidFlatbuffer) -> DecodeError {
 /// string table bound to `$cx`.
 macro_rules! rooted {
     ($op:expr, $bytes:expr, $t:ty, |$cx:ident, $r:ident| $body:expr) => {{
-        let (buf, $cx) = prepare($op, $bytes, |b| flatbuffers::root::<$t>(b).map(|_| ()))?;
-        let $r = flatbuffers::root::<$t>(&buf).map_err(|e| invalid($op, e))?;
+        let (buf, $cx) = prepare($op, $bytes, |b| {
+            flatbuffers::root_with_opts::<$t>(&verifier_options(), b).map(|_| ())
+        })?;
+        let $r = flatbuffers::root_with_opts::<$t>(&verifier_options(), &buf)
+            .map_err(|e| invalid($op, e))?;
         $body
     }};
 }
@@ -734,6 +748,43 @@ mod tests {
                 &text("L\\xc0\\x80;")
             ]
         );
+    }
+
+    #[test]
+    fn large_results_verify_under_raised_limits() {
+        // More tables than the stock verifier accepts (1,000,000).
+        let mut fbb = FlatBufferBuilder::new();
+        let metas: Vec<_> = (0..1_000_100)
+            .map(|id| {
+                fbs::FieldMeta::create(
+                    &mut fbb,
+                    &fbs::FieldMetaArgs {
+                        id,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        let fields = fbb.create_vector(&metas);
+        let holder = fbs::FieldMetaArrayHolder::create(
+            &mut fbb,
+            &fbs::FieldMetaArrayHolderArgs {
+                fields: Some(fields),
+            },
+        );
+        fbb.finish(holder, None);
+        let bytes = fbb.finished_data();
+        assert!(
+            flatbuffers::root::<fbs::FieldMetaArrayHolder>(bytes).is_err(),
+            "the stock limits reject it, which is the point"
+        );
+        let Value::Table(table) = decode(Op::FindField, bytes).expect("raised limits") else {
+            panic!("a table")
+        };
+        let Value::List(rows) = &table["fields"] else {
+            panic!("a list")
+        };
+        assert_eq!(rows.len(), 1_000_100);
     }
 
     #[test]

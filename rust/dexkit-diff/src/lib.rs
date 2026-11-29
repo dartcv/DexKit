@@ -28,7 +28,7 @@ pub mod normalize;
 use std::path::PathBuf;
 
 pub use backend::{Backend, Op};
-pub use compare::{assert_same, UNORDERED_OPS};
+pub use compare::{assert_same, find_mismatch, Mismatch, UNORDERED_OPS};
 pub use cpp::{cpp_verify, CppBackend, CppError};
 pub use normalize::Value;
 

@@ -33,6 +33,8 @@ struct DkBuf {
 
 extern "C" {
     fn dk_create_path(path: *const c_char) -> *mut c_void;
+    fn dk_open_path(path: *const c_char, error: *mut c_int) -> *mut c_void;
+    fn dk_export(dk: *mut c_void, dir: *const c_char) -> c_int;
     fn dk_release(dk: *mut c_void);
     fn dk_dex_num(dk: *mut c_void) -> c_int;
     fn dk_query(
@@ -114,6 +116,33 @@ impl CppBackend {
             Err("the C++ core could not open it".to_owned())
         } else {
             Ok(Self { handle })
+        }
+    }
+
+    /// Opens an APK or dex file and returns the `dexkit::Error` code of a failed load (`-1` when
+    /// the core threw) instead of a message.
+    pub fn open_status(path: impl AsRef<Path>) -> Result<Self, i32> {
+        let Ok(c_path) = CString::new(path.as_ref().to_string_lossy().into_owned()) else {
+            return Err(-1);
+        };
+        let mut error: c_int = 0;
+        // SAFETY: `c_path` is a valid NUL-terminated string that outlives the call, and `error`
+        // is a valid out parameter.
+        let handle = unsafe { dk_open_path(c_path.as_ptr(), &mut error) };
+        if handle.is_null() {
+            Err(error)
+        } else {
+            Ok(Self { handle })
+        }
+    }
+
+    /// `DexKit::ExportDexFile`: the `dexkit::Error` code of a failure (`-1` when the core threw).
+    pub fn export_dex_file(&self, dir: &str) -> Result<(), i32> {
+        let c_dir = CString::new(dir).map_err(|_| -1)?;
+        // SAFETY: `handle` is live and `c_dir` is a valid NUL-terminated string.
+        match unsafe { dk_export(self.handle, c_dir.as_ptr()) } {
+            0 => Ok(()),
+            code => Err(code),
         }
     }
 

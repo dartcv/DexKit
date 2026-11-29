@@ -223,15 +223,31 @@ int Dispatch(dexkit::DexKit &dk, int kind, const uint8_t *input, size_t len, dk_
 
 extern "C" {
 
-void *dk_create_path(const char *path) {
+void *dk_open_path(const char *path, int *error) {
+    if (error) *error = 0;
     try {
         auto dk = std::make_unique<dexkit::DexKit>();
-        if (dk->AddDexPath(path) != dexkit::Error::SUCCESS) {
+        auto ret = dk->AddDexPath(path);
+        if (ret != dexkit::Error::SUCCESS) {
+            if (error) *error = static_cast<int>(ret);
             return nullptr;
         }
         return dk.release();
     } catch (...) {
+        if (error) *error = -1;
         return nullptr;
+    }
+}
+
+void *dk_create_path(const char *path) {
+    return dk_open_path(path, nullptr);
+}
+
+int dk_export(void *dk, const char *dir) {
+    try {
+        return static_cast<int>(static_cast<dexkit::DexKit *>(dk)->ExportDexFile(dir));
+    } catch (...) {
+        return -1;
     }
 }
 

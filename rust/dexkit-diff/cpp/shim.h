@@ -81,8 +81,15 @@ typedef struct dk_buf {
 
 // Opens an APK / dex file; returns NULL on failure.
 void *dk_create_path(const char *path);
+// Like dk_create_path, and stores the dexkit::Error code (1..) of a failed load in `*error`
+// (-1 when the core threw). `error` may be NULL.
+void *dk_open_path(const char *path, int *error);
 void dk_release(void *dk);
 int dk_dex_num(void *dk);
+
+// Exports every loaded image into `dir` (DexKit::ExportDexFile). Returns 0 on success, the
+// dexkit::Error code on failure and -1 when the core threw.
+int dk_export(void *dk, const char *dir);
 
 // The FlatBuffers queries are verified by the C++ verifier before they run, and rejected with
 // DK_UNVERIFIED when they fail it. The JNI bridge does not verify (it trusts the Kotlin

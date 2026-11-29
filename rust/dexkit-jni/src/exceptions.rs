@@ -40,8 +40,16 @@ pub enum JniFail {
     State(&'static str),
     /// An invalid argument or malformed query; thrown as `IllegalArgumentException`.
     Arg(String),
+    /// A failed JNI call; thrown as `RuntimeException` unless an exception is
+    /// already pending, which then takes precedence.
+    Jni(String),
     /// A caught panic; thrown as `RuntimeException`.
     Panic(String),
+}
+
+/// Converts a failed JNI call into a [`JniFail`].
+pub fn jni_fail(e: jni::errors::Error) -> JniFail {
+    JniFail::Jni(e.to_string())
 }
 
 impl From<Error> for JniFail {
@@ -56,7 +64,7 @@ impl JniFail {
             JniFail::Core(e) => (ILLEGAL_STATE, e.message()),
             JniFail::State(m) => (ILLEGAL_STATE, m),
             JniFail::Arg(m) => (ILLEGAL_ARGUMENT, m),
-            JniFail::Panic(m) => (RUNTIME, m),
+            JniFail::Jni(m) | JniFail::Panic(m) => (RUNTIME, m),
         }
     }
 }
@@ -143,6 +151,7 @@ mod tests {
                 "not implemented",
             ),
             (JniFail::Arg("bad".into()), ILLEGAL_ARGUMENT, "bad"),
+            (JniFail::Jni("jni".into()), RUNTIME, "jni"),
             (JniFail::Panic("boom".into()), RUNTIME, "boom"),
         ];
         for (fail, class, msg) in cases {

@@ -17,13 +17,14 @@
 // along with this program. If not, see
 // <https://www.gnu.org/licenses/>.
 
-//! Differential harness: runs the C++ core (through a C shim) and, later, the Rust core on the
+//! Differential harness: runs the C++ core (through a C shim) and the Rust core on the
 //! same query, and compares the results structurally.
 
 pub mod backend;
 pub mod compare;
 pub mod cpp;
 pub mod normalize;
+pub mod rust;
 
 use std::path::PathBuf;
 
@@ -31,6 +32,7 @@ pub use backend::{Backend, Op};
 pub use compare::{assert_same, find_mismatch, Mismatch, UNORDERED_OPS};
 pub use cpp::{cpp_verify, CppBackend, CppError};
 pub use normalize::Value;
+pub use rust::RustBackend;
 
 /// The demo APK fixture produced by `:dexkit:copyReleaseDemo`.
 pub fn demo_apk() -> PathBuf {

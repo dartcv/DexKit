@@ -18,8 +18,9 @@
 // <https://www.gnu.org/licenses/>.
 // <https://github.com/LuckyPray/DexKit/blob/master/LICENSE>.
 
-//! Safe wrappers over the matcher entry points of the C shim: `InitDexCache` and
-//! `DexItem::IsAnnotationsMatched` on the annotation sets of one dex.
+//! Safe wrappers over the matcher entry points of the C shim: `InitDexCache`,
+//! `DexItem::IsAnnotationsMatched` on the annotation sets of one dex and
+//! `DexItem::Is{Class,Field,Method}Matched` on its types, fields and methods.
 
 use std::ffi::{c_int, c_void};
 
@@ -37,6 +38,79 @@ extern "C" {
         len: usize,
         out: *mut u8,
     ) -> c_int;
+    fn dk_match_class(
+        dk: *mut c_void,
+        dex_index: c_int,
+        idxs: *const u32,
+        count: usize,
+        query: *const u8,
+        len: usize,
+        out: *mut u8,
+    ) -> c_int;
+    fn dk_match_field(
+        dk: *mut c_void,
+        dex_index: c_int,
+        idxs: *const u32,
+        count: usize,
+        query: *const u8,
+        len: usize,
+        out: *mut u8,
+    ) -> c_int;
+    fn dk_match_method(
+        dk: *mut c_void,
+        dex_index: c_int,
+        idxs: *const u32,
+        count: usize,
+        query: *const u8,
+        len: usize,
+        out: *mut u8,
+    ) -> c_int;
+}
+
+/// What [`cpp_match_members`] matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MemberKind {
+    /// `IsClassMatched` on type idxs, against a `FindClass` query.
+    Class,
+    /// `IsFieldMatched` on field idxs, against a `FindField` query.
+    Field,
+    /// `IsMethodMatched` on method idxs, against a `FindMethod` query.
+    Method,
+}
+
+/// `Is{Class,Field,Method}Matched(idx, query->matcher())` of dex `dex` for every `idx`: one
+/// byte (0 or 1) per idx. The tables must have been built with [`cpp_init_cache`].
+pub fn cpp_match_members(
+    cpp: &CppBackend,
+    dex: usize,
+    kind: MemberKind,
+    idxs: &[u32],
+    query: &[u8],
+) -> Result<Vec<u8>, CppError> {
+    let dex = c_int::try_from(dex).map_err(|_| CppError::BadInput)?;
+    let f = match kind {
+        MemberKind::Class => dk_match_class,
+        MemberKind::Field => dk_match_field,
+        MemberKind::Method => dk_match_method,
+    };
+    let mut out = vec![0u8; idxs.len()];
+    // SAFETY: the handle is live; `idxs` and `query` are valid for their lengths and `out`
+    // has room for one byte per idx. The shim copies `query` before reading it.
+    let status = unsafe {
+        f(
+            cpp.raw_handle(),
+            dex,
+            idxs.as_ptr(),
+            idxs.len(),
+            query.as_ptr(),
+            query.len(),
+            out.as_mut_ptr(),
+        )
+    };
+    match status {
+        0 => Ok(out),
+        status => Err(status_to_error(status)),
+    }
 }
 
 /// Which annotation sets of a dex [`cpp_match_annotations`] reads.

@@ -203,6 +203,17 @@ int dk_init_cache(void *dk, uint32_t flags);
 int dk_match_annotations(void *dk, int dex_index, int kind, const uint32_t *idxs, size_t count,
                          const uint8_t *query, size_t len, uint8_t *out);
 
+// `DexItem::IsClassMatched` / `IsFieldMatched` / `IsMethodMatched` of dex `dex_index` on the
+// type / field / method idxs `idxs`, against `matcher()` of the `FindClass` / `FindField` /
+// `FindMethod` query `query`, under one query context. `out[i]` is 1 for a match. The tables
+// the matchers read must have been built with `dk_init_cache`.
+int dk_match_class(void *dk, int dex_index, const uint32_t *idxs, size_t count,
+                   const uint8_t *query, size_t len, uint8_t *out);
+int dk_match_field(void *dk, int dex_index, const uint32_t *idxs, size_t count,
+                   const uint8_t *query, size_t len, uint8_t *out);
+int dk_match_method(void *dk, int dex_index, const uint32_t *idxs, size_t count,
+                    const uint8_t *query, size_t len, uint8_t *out);
+
 #ifdef __cplusplus
 }
 #endif

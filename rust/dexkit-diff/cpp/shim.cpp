@@ -258,6 +258,36 @@ int Dispatch(dexkit::DexKit &dk, int kind, const uint8_t *input, size_t len, dk_
 
 } // namespace
 
+namespace {
+
+// The body of dk_match_class / dk_match_field / dk_match_method: verify the `Root` query, then
+// run `match(item, idx, root->matcher())` for every idx under one query context (the matcher
+// caches of GetMatcherCache live in it).
+template<typename Root, typename Size, typename Match>
+int MatchMembers(void *dk, int dex_index, const uint32_t *idxs, size_t count, const uint8_t *query,
+                 size_t len, uint8_t *out, Size size, Match match) {
+    try {
+        auto *kit = static_cast<dexkit::DexKit *>(dk);
+        if (dex_index < 0 || dex_index >= kit->GetDexNum()) return DK_BAD_INPUT;
+        auto buf = Copy(query, len);
+        if (!VerifyRoot<Root>(buf)) return DK_UNVERIFIED;
+        auto *root = flatbuffers::GetRoot<Root>(buf.data());
+        auto *item = kit->GetDexItem(static_cast<uint16_t>(dex_index));
+        dexkit::QueryContext context(dexkit::QueryKind::FindClass);
+        dexkit::QueryContext::ScopedBinding binding(context);
+        const auto n = size(item);
+        for (size_t i = 0; i < count; ++i) {
+            if (idxs[i] >= n) return DK_BAD_INPUT;
+            out[i] = match(item, idxs[i], root->matcher()) ? 1 : 0;
+        }
+        return DK_OK;
+    } catch (...) {
+        return DK_EXCEPTION;
+    }
+}
+
+} // namespace
+
 extern "C" {
 
 void *dk_open_path(const char *path, int *error) {
@@ -672,6 +702,36 @@ int dk_match_annotations(void *dk, int dex_index, int kind, const uint32_t *idxs
     } catch (...) {
         return DK_EXCEPTION;
     }
+}
+
+int dk_match_class(void *dk, int dex_index, const uint32_t *idxs, size_t count,
+                   const uint8_t *query, size_t len, uint8_t *out) {
+    return MatchMembers<dexkit::schema::FindClass>(
+            dk, dex_index, idxs, count, query, len, out,
+            [](dexkit::DexItem *item) { return item->reader.TypeIds().size(); },
+            [](dexkit::DexItem *item, uint32_t idx, const dexkit::schema::ClassMatcher *m) {
+                return item->IsClassMatched(idx, m);
+            });
+}
+
+int dk_match_field(void *dk, int dex_index, const uint32_t *idxs, size_t count,
+                   const uint8_t *query, size_t len, uint8_t *out) {
+    return MatchMembers<dexkit::schema::FindField>(
+            dk, dex_index, idxs, count, query, len, out,
+            [](dexkit::DexItem *item) { return item->reader.FieldIds().size(); },
+            [](dexkit::DexItem *item, uint32_t idx, const dexkit::schema::FieldMatcher *m) {
+                return item->IsFieldMatched(idx, m);
+            });
+}
+
+int dk_match_method(void *dk, int dex_index, const uint32_t *idxs, size_t count,
+                    const uint8_t *query, size_t len, uint8_t *out) {
+    return MatchMembers<dexkit::schema::FindMethod>(
+            dk, dex_index, idxs, count, query, len, out,
+            [](dexkit::DexItem *item) { return item->reader.MethodIds().size(); },
+            [](dexkit::DexItem *item, uint32_t idx, const dexkit::schema::MethodMatcher *m) {
+                return item->IsMethodMatched(idx, m);
+            });
 }
 
 } // extern "C"

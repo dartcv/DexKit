@@ -43,6 +43,7 @@ const DEX_HEADER_ALIGN: usize = 4;
 /// the vtable pointer of the C++ `virtual ~DexFile()`.
 #[repr(C)]
 struct ArtDexFile {
+    #[allow(dead_code)] // only fixes the offsets of the fields after it
     vtable: *const c_void,
     begin: *const u8,
     size: usize,
@@ -305,18 +306,38 @@ mod android {
 
     /// Probes and filters the cookie entries `1..` into standard dex images.
     /// `None` when a compact dex was met (C++ `has_compact`, images dropped).
+    ///
+    /// Intentional divergence from C++ (ruling R28: never abort the process).
+    /// C++ probes only the first 8 bytes at `DexFile*` and at `begin_`, then
+    /// reads `begin_`, `size_`, `file_size` and the whole 0x78-byte header
+    /// unprobed. Here every one of those reads is preceded by its own
+    /// `check_point` over the exact bytes read (`begin`, `size`, `file_size`
+    /// and the last 8 bytes of the header). A failed probe skips that cookie
+    /// entry like the other "invalid" branches. A valid cookie behaves exactly
+    /// as in C++.
     fn collect_images(dex_files: &[jlong]) -> Option<Vec<CookieImage>> {
         let mut dex_images = Vec::new();
         for (j, &cookie_entry) in dex_files.iter().enumerate().skip(1) {
-            let dex_file = cookie_entry as usize as *const ArtDexFile;
+            let dex_file = cookie_entry as usize as *const u8;
+            // Addresses are computed with `wrapping_add`: the memory belongs
+            // to no allocation known to Rust, and nothing is read before the
+            // probe for it succeeded.
+            let begin_addr = dex_file.wrapping_add(offset_of!(ArtDexFile, begin));
+            let size_addr = dex_file.wrapping_add(offset_of!(ArtDexFile, size));
             if !check_point(dex_file.cast()) {
                 log::debug!("dex_file {j} is invalid");
                 continue;
             }
-            // SAFETY: the first 8 bytes at `dex_file` were just proven
-            // readable and `begin` lies within them on both pointer widths
-            // (offset == pointer size, and the vtable pointer precedes it).
-            let begin = unsafe { ptr::read_unaligned(ptr::addr_of!((*dex_file).begin)) };
+            // Probe (a): the `begin` field itself (not covered by the probe at
+            // `dex_file`, which on 64-bit only spans the vtable pointer).
+            if !check_point(begin_addr.cast()) {
+                log::debug!("dex_file {j} is invalid");
+                continue;
+            }
+            // SAFETY: probe (a) showed that the bytes of the `begin` field
+            // (`begin_addr..begin_addr + size_of::<*const u8>()`, within the
+            // 8 probed bytes) are readable; the read is unaligned-tolerant.
+            let begin = unsafe { ptr::read_unaligned(begin_addr.cast::<*const u8>()) };
             if !check_point(begin.cast()) {
                 log::debug!("dex_file {j} is invalid");
                 continue;
@@ -327,21 +348,42 @@ mod android {
                 log::debug!("dex_file {j} is unaligned");
                 continue;
             }
-            // SAFETY: `begin` is 4-aligned and its first 8 bytes are readable;
-            // `file_size` (offset 32) is read exactly like the C++ header cast.
-            let file_size = unsafe { ptr::read(begin.add(32).cast::<u32>()) };
+            // Probe (c): the `file_size` field, at offset 32 of the header.
+            let file_size_addr = begin.wrapping_add(32);
+            if !check_point(file_size_addr.cast()) {
+                log::debug!("dex_file {j} is invalid");
+                continue;
+            }
+            // SAFETY: probe (c) showed `file_size_addr..+4` readable, and it
+            // is 4-aligned because `begin` is.
+            let file_size = unsafe { ptr::read(file_size_addr.cast::<u32>()) };
             if (file_size as usize) < HEADER_V41_SIZE {
                 continue;
             }
-            // SAFETY: `dex_file` is probed above; C++ reads `size_` here.
-            let size = unsafe { ptr::read_unaligned(ptr::addr_of!((*dex_file).size)) };
+            // Probe (b): the `size` field (`size_` in C++).
+            if !check_point(size_addr.cast()) {
+                log::debug!("dex_file {j} is invalid");
+                continue;
+            }
+            // SAFETY: probe (b) showed that the bytes of the `size` field
+            // (`size_addr..size_addr + size_of::<usize>()`) are readable.
+            let size = unsafe { ptr::read_unaligned(size_addr.cast::<usize>()) };
             if size != 0 && size != file_size as usize {
                 // TODO dex verify
                 log::debug!("dex_file {j} is invalid");
                 continue;
             }
-            // SAFETY: the dex declares `file_size >= HEADER_V41_SIZE` bytes,
-            // so its whole header is readable, as in the C++ struct cast.
+            // Probe (d): the last 8 bytes of the header. Together with the
+            // probe at `begin` this covers both ends of the 0x78-byte header,
+            // which spans at most two pages, so no page of it is unprobed.
+            if !check_point(begin.wrapping_add(HEADER_V41_SIZE - 8).cast()) {
+                log::debug!("dex_file {j} is invalid");
+                continue;
+            }
+            // SAFETY: `begin..begin + HEADER_V41_SIZE` is readable: its first
+            // 8 bytes were probed at `begin`, its last 8 bytes by probe (d),
+            // and a range of this size touches at most those two pages. The
+            // dex also declares `file_size >= HEADER_V41_SIZE`.
             let header_bytes = unsafe { std::slice::from_raw_parts(begin, HEADER_V41_SIZE) };
             if is_compact_dex(header_bytes) {
                 log::debug!("skip compact dex");
@@ -450,7 +492,10 @@ mod android {
                 return Ok(Step::Next);
             }
             // Like C++ (`ScopedUtfChars`), an unreadable string returns 0.
-            let Ok(file_name) = env.get_string(&file_name_obj) else {
+            // SAFETY: `mFileName` is declared `Ljava/lang/String;`, so the
+            // object is a `java.lang.String`; this is C++'s single
+            // `GetStringUTFChars` without the extra `IsInstanceOf` check.
+            let Ok(file_name) = (unsafe { env.get_string_unchecked(&file_name_obj) }) else {
                 return Ok(Step::Abort);
             };
             let file_name = String::from(file_name);
@@ -493,12 +538,6 @@ mod android {
         }
         Ok(Step::Next)
     }
-
-    const _: () = {
-        // The probe of the first 8 bytes covers vtable + `begin` on both widths
-        // only if `begin` directly follows the vtable pointer.
-        assert!(offset_of!(ArtDexFile, begin) == std::mem::size_of::<usize>());
-    };
 }
 
 #[cfg(test)]

@@ -167,10 +167,14 @@ pub fn insn_width(units: Units<'_>, pc: usize) -> Option<usize> {
             Some(2 + size * 4)
         }
         Some(Payload::ArrayData) => {
-            let elem_width = u64::from(units.get(pc.checked_add(1)?)?);
-            let len = u64::from(units.get_u32(pc.checked_add(2)?)?);
-            // The +1 rounds an odd byte count up to whole code units.
-            usize::try_from(4 + (elem_width * len).div_ceil(2)).ok()
+            let elem_width = u32::from(units.get(pc.checked_add(1)?)?);
+            let len = units.get_u32(pc.checked_add(2)?)?;
+            // C++ computes `(elemWidth * len + 1) / 2` in 32-bit unsigned
+            // arithmetic, so it wraps; mirror that so malformed payloads
+            // advance exactly like the C++ core. The +1 rounds an odd byte
+            // count up to whole code units.
+            let half = elem_width.wrapping_mul(len).wrapping_add(1) / 2;
+            usize::try_from(4 + u64::from(half)).ok()
         }
         None => Some(width_of(first as u8)),
     }
@@ -180,8 +184,10 @@ pub fn insn_width(units: Units<'_>, pc: usize) -> Option<usize> {
 /// `(pc, opcode, units)`. For payload pseudo-ops the opcode is `0` (NOP) and
 /// `units` holds the whole table, whose first unit is the signature.
 ///
-/// Iteration ends early when an instruction does not fit the remaining code
-/// units; [`InsnIter::is_malformed`] tells that case from a normal end.
+/// Like the C++ loop (`while (p < end) { op = (u8)*p; ...; p += width; }`), an
+/// instruction that overruns the end of the code is still yielded, with the
+/// units that remain, and iteration then stops; [`InsnIter::is_malformed`]
+/// tells that case from a normal end.
 #[derive(Debug, Clone)]
 pub struct InsnIter<'a> {
     units: Units<'a>,
@@ -217,8 +223,12 @@ impl<'a> Iterator for InsnIter<'a> {
             }
             None => {
                 self.malformed = true;
+                let rest = self
+                    .units
+                    .slice(pc, self.units.len() - pc)
+                    .unwrap_or_default();
                 self.pc = self.units.len();
-                None
+                Some((pc, first as u8, rest))
             }
         }
     }

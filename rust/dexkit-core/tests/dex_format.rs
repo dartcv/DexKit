@@ -24,7 +24,9 @@ use std::sync::Arc;
 
 use dexkit_core::dex::leb::{read_sleb128, read_uleb128};
 use dexkit_core::dex::opcodes::{format_of, width_of, Format};
-use dexkit_core::dex::{mutf8_cmp, mutf8_to_string, DexFile, InsnIter, Units, NO_INDEX};
+use dexkit_core::dex::{
+    check_dex_magic, mutf8_cmp, mutf8_to_string, DexFile, InsnIter, Units, NO_INDEX,
+};
 use dexkit_core::error::Error;
 use dexkit_core::mmap::{map_file, Image};
 use dexkit_core::zip::extract_dex_images;
@@ -106,9 +108,9 @@ fn out_of_range_accessors_are_total() {
     let img = first_dex();
     let dex = DexFile::parse(img.bytes()).unwrap();
     assert_eq!(dex.string(NO_INDEX), b"");
-    assert_eq!(dex.string(59_424), b"");
+    assert!(dex.try_string(59_424).is_none());
     assert_eq!(dex.type_desc(NO_INDEX), b"");
-    assert_eq!(dex.method(61_000).name_idx, NO_INDEX);
+    assert_eq!(dex.method(NO_INDEX).name_idx, NO_INDEX);
     assert!(dex.try_method(61_000).is_none());
     assert!(dex.try_field(32_251).is_none());
     assert!(dex.try_proto(14_132).is_none());
@@ -117,6 +119,15 @@ fn out_of_range_accessors_are_total() {
     assert!(dex.type_list(u32::MAX).is_empty());
     assert!(dex.annotations_directory(0).is_none());
     assert!(dex.annotations_directory(u32::MAX).is_none());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "out of range")]
+fn out_of_range_index_trips_debug_assert() {
+    let img = first_dex();
+    let dex = DexFile::parse(img.bytes()).unwrap();
+    let _ = dex.string(59_424);
 }
 
 #[test]
@@ -313,7 +324,7 @@ fn truncated_dex_is_rejected() {
 }
 
 #[test]
-fn rejects_bad_magic_endian_and_sections() {
+fn rejects_bad_header_fields_and_sections() {
     let img = first_dex();
     let good = img.bytes();
     let patched = |f: &dyn Fn(&mut Vec<u8>)| {
@@ -321,57 +332,177 @@ fn rejects_bad_magic_endian_and_sections() {
         f(&mut v);
         DexFile::parse(&v).err()
     };
-    assert_eq!(
-        patched(&|v| v[..8].copy_from_slice(b"cdex001\0")),
-        Some(Error::InvalidDexFile)
-    );
-    assert_eq!(
-        patched(&|v| v[..8].copy_from_slice(b"dex\n034\0")),
-        Some(Error::InvalidDexFile)
-    );
-    assert_eq!(
-        patched(&|v| v[..8].copy_from_slice(b"dex\n042\0")),
-        Some(Error::InvalidDexFile)
-    );
-    assert_eq!(
-        patched(&|v| v[..8].copy_from_slice(b"dex\n03x\0")),
-        Some(Error::InvalidDexFile)
-    );
-    assert_eq!(
-        patched(&|v| v[..8].copy_from_slice(b"dex\n0350")),
-        Some(Error::InvalidDexFile)
-    );
+    let bad = Some(Error::InvalidDexFile);
     assert_eq!(
         patched(&|v| v[40..44].copy_from_slice(&0x7856_3412u32.to_le_bytes())),
-        Some(Error::InvalidDexFile)
+        bad
     );
     assert_eq!(
         patched(&|v| v[36..40].copy_from_slice(&0x71u32.to_le_bytes())),
-        Some(Error::InvalidDexFile)
+        bad
+    );
+    // file_size below the 0x78 minimum of ParseLogicalDexOffsets.
+    assert_eq!(
+        patched(&|v| v[32..36].copy_from_slice(&0x70u32.to_le_bytes())),
+        bad
     );
     // type_ids_size >= 65536.
     assert_eq!(
         patched(&|v| v[0x40..0x44].copy_from_slice(&65_536u32.to_le_bytes())),
-        Some(Error::InvalidDexFile)
+        bad
     );
     // Unaligned class_defs_off.
     assert_eq!(
         patched(&|v| v[0x64..0x68].copy_from_slice(&1_189_617u32.to_le_bytes())),
-        Some(Error::InvalidDexFile)
+        bad
     );
     // map_off beyond the file.
     assert_eq!(
         patched(&|v| v[0x34..0x38].copy_from_slice(&u32::MAX.to_le_bytes())),
-        Some(Error::InvalidDexFile)
+        bad
     );
     // The whole apk is not a dex.
     let apk = map_file(&demo_apk()).unwrap();
-    assert_eq!(
-        DexFile::parse(apk.bytes()).err(),
-        Some(Error::InvalidDexFile)
-    );
+    assert_eq!(DexFile::parse(apk.bytes()).err(), bad);
     // Sanity: the unmodified file still parses.
     assert!(DexFile::parse(good).is_ok());
+}
+
+#[test]
+fn parse_ignores_magic_and_version_like_cpp() {
+    // C++ checks magic and version only in `DexKit::AddDexPath`, not in
+    // `Reader::ValidateHeader`, so `parse` must accept all of these.
+    let img = first_dex();
+    for magic in [
+        &b"dex\n034\0"[..],
+        b"dex\n042\0",
+        b"dex\n03x\0",
+        b"dex\n0350",
+        b"cdex001\0",
+        b"\0\0\0\0\0\0\0\0",
+    ] {
+        let mut v = img.bytes().to_vec();
+        v[..8].copy_from_slice(magic);
+        let dex = DexFile::parse(&v).unwrap_or_else(|e| panic!("magic {magic:?}: {e:?}"));
+        assert_eq!(dex.class_defs().len(), 7_748);
+    }
+}
+
+#[test]
+fn check_dex_magic_matches_add_dex_path() {
+    for ok in [
+        "dex\n035\0",
+        "dex\n037\0",
+        "dex\n039\0",
+        "dex\n040\0",
+        "dex\n041\0",
+    ] {
+        assert_eq!(check_dex_magic(ok.as_bytes()), Ok(()), "{ok:?}");
+    }
+    let good = first_dex();
+    assert_eq!(check_dex_magic(good.bytes()), Ok(()));
+    for bad in [
+        &b"dex\n034\0"[..],
+        b"dex\n042\0",
+        b"dex\n03x\0",
+        b"dex\n0350",
+        b"cdex001\0",
+        b"dex\n",
+        b"",
+        b"\0\0\0\0\0\0\0\0",
+    ] {
+        assert_eq!(check_dex_magic(bad), Err(Error::InvalidDexFile), "{bad:?}");
+    }
+}
+
+#[test]
+fn junk_map_items_still_parse() {
+    // C++ never reads map items; only the list header and array must fit.
+    let img = first_dex();
+    let good = img.bytes();
+    let map_off = u32::from_le_bytes(good[0x34..0x38].try_into().unwrap()) as usize;
+    let count = u32::from_le_bytes(good[map_off..map_off + 4].try_into().unwrap()) as usize;
+    assert!(count >= 2);
+    let mut v = good.to_vec();
+    let item0 = map_off + 4;
+    // type 0xF000, size 7, offset 0x7fffffff.
+    v[item0..item0 + 2].copy_from_slice(&0xF000u16.to_le_bytes());
+    v[item0 + 4..item0 + 8].copy_from_slice(&7u32.to_le_bytes());
+    v[item0 + 8..item0 + 12].copy_from_slice(&0x7fff_ffffu32.to_le_bytes());
+    // type 0x0001 (string ids) with an offset far outside the file.
+    let item1 = item0 + 12;
+    v[item1..item1 + 2].copy_from_slice(&0x0001u16.to_le_bytes());
+    v[item1 + 4..item1 + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+    v[item1 + 8..item1 + 12].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+    let dex = DexFile::parse(&v).expect("junk map items must not matter");
+    assert_eq!(dex.class_defs().len(), 7_748);
+
+    // The map list itself must still be sane: size 0 or an array past the end fails.
+    let mut v = good.to_vec();
+    v[map_off..map_off + 4].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(DexFile::parse(&v).err(), Some(Error::InvalidDexFile));
+    let mut v = good.to_vec();
+    v[map_off..map_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(DexFile::parse(&v).err(), Some(Error::InvalidDexFile));
+}
+
+#[test]
+fn v41_container_parses_both_dex() {
+    // Turn the demo dex into a v41 dex "A" by overlaying container_size and
+    // container_off on its first two string ids (strings shift by two), then
+    // append a header-only dex "B" that shares A's sections, as a container
+    // does: all offsets are container-relative.
+    let img = first_dex();
+    let orig = img.bytes();
+    let a_len = orig.len();
+    let total = a_len + 0x78;
+    let put =
+        |v: &mut Vec<u8>, at: usize, val: u32| v[at..at + 4].copy_from_slice(&val.to_le_bytes());
+    let mut c = orig.to_vec();
+    c[..8].copy_from_slice(b"dex\n041\0");
+    put(&mut c, 36, 0x78); // header_size
+    put(&mut c, 0x38, 59_424 - 2); // string_ids_size
+    put(&mut c, 0x3c, 0x78); // string_ids_off
+    put(&mut c, 0x70, total as u32); // container_size
+    put(&mut c, 0x74, 0); // container_off
+    let mut b = c[..0x78].to_vec();
+    put(&mut b, 32, 0x78); // file_size: header only
+    put(&mut b, 0x74, a_len as u32); // container_off
+    c.extend_from_slice(&b);
+
+    let a = DexFile::parse_at(&c, 0).expect("dex A");
+    let bd = DexFile::parse_at(&c, a_len).expect("dex B");
+    assert_eq!(a.version(), 41);
+    assert_eq!(bd.version(), 41);
+    assert_eq!(a.header().container_off(), 0);
+    assert_eq!(bd.header().container_off() as usize, a_len);
+    assert_eq!(bd.header().container_size() as usize, total);
+    assert_eq!(a.bytes().len(), total);
+    assert_eq!(bd.bytes().len(), total);
+    assert_eq!(bd.class_defs().len(), 7_748);
+    assert_eq!(bd.string_count(), 59_422);
+    assert_eq!(a.string(7), bd.string(7));
+    let c0 = bd.class_defs().get(0).unwrap();
+    assert_eq!(bd.type_desc(c0.class_idx), a.type_desc(c0.class_idx));
+
+    // from_layout over the container works for B too.
+    let again = DexFile::from_layout(&c, bd.layout());
+    assert_eq!(again.string(7), bd.string(7));
+
+    // A container_off that does not match the header position is invalid.
+    let mut wrong = c.clone();
+    put(&mut wrong, a_len + 0x74, 0);
+    assert_eq!(
+        DexFile::parse_at(&wrong, a_len).err(),
+        Some(Error::InvalidDexFile)
+    );
+    // A container_size beyond the buffer is invalid.
+    let mut wrong = c.clone();
+    put(&mut wrong, 0x70, total as u32 + 1);
+    assert_eq!(
+        DexFile::parse_at(&wrong, 0).err(),
+        Some(Error::InvalidDexFile)
+    );
 }
 
 #[test]
@@ -505,30 +636,56 @@ fn insn_iter_sizes_payload_pseudo_ops() {
             .sum::<usize>(),
         6
     );
-    // Huge array-data element counts do not overflow.
+    // Huge array-data element counts wrap in u32 like C++ and then overrun:
+    // the instruction is still yielded (see the truncation test below).
     let bytes = units_bytes(&[0x0300, 0xffff, 0xffff, 0xffff, 0, 0]);
     let mut it = InsnIter::new(Units::new(&bytes));
+    assert_eq!(it.next().map(|i| (i.0, i.1, i.2.len())), Some((0, 0, 6)));
     assert!(it.next().is_none());
     assert!(it.is_malformed());
 }
 
 #[test]
-fn insn_iter_stops_on_truncated_instructions() {
-    // const-wide (5 units) cut short after 3.
-    let bytes = units_bytes(&[0x0018, 1, 2]);
+fn truncated_final_instruction_yields_opcode_like_cpp() {
+    // C++ loops `while (p < end) { op = (u8)*p; record op; p += width; }`, so
+    // an instruction that overruns the end is still recorded.
+    // nop, then const-wide (5 units) cut short after 3.
+    let bytes = units_bytes(&[0x0000, 0x0018, 1, 2]);
     let mut it = InsnIter::new(Units::new(&bytes));
-    assert!(it.next().is_none());
+    assert_eq!(it.next().map(|i| (i.0, i.1, i.2.len())), Some((0, 0x00, 1)));
+    assert!(!it.is_malformed());
+    let last = it.next().expect("overrunning instruction is yielded");
+    assert_eq!((last.0, last.1, last.2.len()), (1, 0x18, 3));
+    assert_eq!(last.2.to_vec(), vec![0x0018, 1, 2]);
     assert!(it.is_malformed());
-    // A payload whose declared size exceeds the code item.
+    assert!(it.next().is_none());
+
+    // A payload whose declared size exceeds the code item: opcode 0 (NOP).
     let bytes = units_bytes(&[0x0100, 0xffff, 0, 0]);
     let mut it = InsnIter::new(Units::new(&bytes));
-    assert!(it.next().is_none());
+    assert_eq!(it.next().map(|i| (i.0, i.1, i.2.len())), Some((0, 0, 4)));
     assert!(it.is_malformed());
-    // Empty code is simply empty.
+    assert!(it.next().is_none());
+
+    // A payload whose header is itself cut off (no size unit).
+    let bytes = units_bytes(&[0x0000, 0x0200]);
+    let items: Vec<_> = InsnIter::new(Units::new(&bytes))
+        .map(|i| (i.0, i.1, i.2.len()))
+        .collect();
+    assert_eq!(items, vec![(0, 0, 1), (1, 0, 1)]);
+
+    // array-data width uses u32 wrapping arithmetic like C++: elem width 2,
+    // len 0x8000_0000 -> 2 * len wraps to 0, so the width is 4 + 0 = 4 units.
+    let bytes = units_bytes(&[0x0300, 2, 0, 0x8000, 0x000e]);
+    let items: Vec<_> = InsnIter::new(Units::new(&bytes))
+        .map(|i| (i.0, i.1, i.2.len()))
+        .collect();
+    assert_eq!(items, vec![(0, 0, 4), (4, 0x0e, 1)]);
+
+    // Empty code is simply empty; a dangling odd byte is ignored.
     let mut it = InsnIter::new(Units::new(&[]));
     assert!(it.next().is_none());
     assert!(!it.is_malformed());
-    // A dangling odd byte is ignored by `Units::new`.
     assert_eq!(Units::new(&[1, 0, 9]).len(), 1);
 }
 

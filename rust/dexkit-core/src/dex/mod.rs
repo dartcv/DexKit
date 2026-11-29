@@ -50,9 +50,7 @@ pub use ids::{ClassDef, ClassDefIter, ClassDefs, FieldId, MethodId, ProtoId, NO_
 pub use mutf8::{mutf8_cmp, mutf8_to_string};
 
 use crate::error::{Error, Result};
-use header::{
-    u16_at, u32_at, ENDIAN_CONSTANT, HEADER_V40_SIZE, HEADER_V41_SIZE, MAX_VERSION, MIN_VERSION,
-};
+use header::{u32_at, ENDIAN_CONSTANT, HEADER_V40_SIZE, HEADER_V41_SIZE, MAX_VERSION, MIN_VERSION};
 use ids::CLASS_DEF_SIZE;
 use leb::read_uleb128;
 
@@ -100,6 +98,18 @@ fn check_section(len: usize, off: u32, count: u32, item_size: usize) -> Result<(
     }
 }
 
+/// The magic/version test of `DexKit::AddDexPath`: `bytes` must start with
+/// `dex\n0NN\0` with `NN` in 35..=41. `parse`/`parse_at` deliberately do not
+/// do this (C++ only does it when loading a single dex file by path); compact
+/// dex (`cdex`) is rejected here too, since its magic differs.
+pub fn check_dex_magic(bytes: &[u8]) -> Result<()> {
+    let magic: Option<[u8; 8]> = bytes.first_chunk::<8>().copied();
+    match magic.and_then(|m| Header::version_of(&m)) {
+        Some(MIN_VERSION..=MAX_VERSION) => Ok(()),
+        _ => invalid(),
+    }
+}
+
 impl<'a> DexFile<'a> {
     /// Parse the dex that starts at `bytes[0]`.
     pub fn parse(bytes: &'a [u8]) -> Result<Self> {
@@ -109,11 +119,14 @@ impl<'a> DexFile<'a> {
     /// Parse the dex whose header sits at `header_off` inside `bytes`, which
     /// may hold several dex files back to back or a v41 container.
     ///
-    /// Checks mirror the C++ `Reader::ValidateHeader` (magic and version
-    /// 35..=41, header size, endianness, container bounds, 4-byte alignment,
-    /// `type_ids`/`proto_ids` below 65536, map and link ranges). On top of
-    /// that every id section and class_defs range is bounds-checked, and so is
-    /// every map item.
+    /// Checks mirror the C++ `Reader::ValidateHeader` plus the size filter of
+    /// `ParseLogicalDexOffsets` (header size, endianness, container bounds,
+    /// 4-byte alignment, `type_ids`/`proto_ids` below 65536, map and link
+    /// ranges, `file_size >= 0x78`), and additionally bounds-check every id
+    /// section and the class_defs range. Like C++ it does NOT look at the
+    /// magic or version (see [`check_dex_magic`]) and so accepts compact-dex
+    /// headers; map items are not interpreted either, only the map list must
+    /// fit.
     pub fn parse_at(bytes: &'a [u8], header_off: usize) -> Result<Self> {
         let avail = match bytes.get(header_off..) {
             Some(a) => a,
@@ -123,16 +136,16 @@ impl<'a> DexFile<'a> {
             Some(h) => h,
             None => return invalid(),
         };
-        match h.version() {
-            MIN_VERSION..=MAX_VERSION => {}
-            _ => return invalid(),
-        }
         let header_size = h.header_size as usize;
         if header_size != HEADER_V40_SIZE && header_size != HEADER_V41_SIZE {
             return invalid();
         }
         let file_size = h.file_size as usize;
-        if file_size < header_size || file_size > avail.len() || h.endian_tag != ENDIAN_CONSTANT {
+        if file_size < HEADER_V41_SIZE
+            || avail.len() < HEADER_V41_SIZE
+            || file_size > avail.len()
+            || h.endian_tag != ENDIAN_CONSTANT
+        {
             return invalid();
         }
 
@@ -143,9 +156,6 @@ impl<'a> DexFile<'a> {
         }
         let base = header_off - co;
         let len = cs;
-        if co.checked_add(file_size).is_none_or(|end| end > len) {
-            return invalid();
-        }
         let data = match bytes.get(base..base.saturating_add(len)) {
             Some(d) if d.len() == len => d,
             _ => return invalid(),
@@ -193,46 +203,21 @@ impl<'a> DexFile<'a> {
         })
     }
 
-    /// Validate the map list and every item it lists.
+    /// Validate the map list like `Reader::ValidateHeader`: it must have at
+    /// least one item and the item array must fit. The items are not read.
     fn check_map(data: &[u8], map_off: usize) -> Result<()> {
         let count = match u32_at(data, map_off) {
             Some(c) if c > 0 => c as usize,
             _ => return invalid(),
         };
-        let items = (|| {
-            let start = map_off.checked_add(4)?;
-            data.get(start..start.checked_add(count.checked_mul(12)?)?)
-        })();
-        let Some(items) = items else {
-            return invalid();
-        };
-        for item in items.as_chunks::<12>().0 {
-            let (Some(ty), Some(size), Some(off)) =
-                (u16_at(item, 0), u32_at(item, 4), u32_at(item, 8))
-            else {
-                return invalid();
-            };
-            let item_size = match ty {
-                0x0001 | 0x0002 | 0x0007 => 4, // string_id, type_id, call_site_id
-                0x0003 => ProtoId::SIZE,
-                0x0004 | 0x0005 | 0x0008 => 8, // field_id, method_id, method_handle
-                0x0006 => CLASS_DEF_SIZE,
-                _ => 0,
-            };
-            let ok = if item_size != 0 {
-                (size as usize)
-                    .checked_mul(item_size)
-                    .and_then(|n| n.checked_add(off as usize))
-                    .is_some_and(|end| end <= data.len())
-            } else {
-                // Variable-sized items: a non-empty section must start inside the file.
-                size == 0 || (off as usize) < data.len()
-            };
-            if !ok {
-                return invalid();
-            }
+        let fits = map_off.checked_add(4).and_then(|start| {
+            let end = start.checked_add(count.checked_mul(12)?)?;
+            data.get(start..end)
+        });
+        match fits {
+            Some(_) => Ok(()),
+            None => invalid(),
         }
-        Ok(())
     }
 
     /// The validated geometry, for storing next to the owner of the bytes.
@@ -308,8 +293,16 @@ impl<'a> DexFile<'a> {
         Some(&tail[..end])
     }
 
-    /// Raw MUTF-8 bytes of string `idx`; empty when `idx` is invalid.
+    /// Raw MUTF-8 bytes of string `idx`; empty when `idx` is invalid. Indices at
+    /// or past the declared count (other than `NO_INDEX`) trip a
+    /// `debug_assert!`, so off-by-one bugs fail loudly in tests; use
+    /// [`DexFile::try_string`] for untrusted indices. The same holds for
+    /// `type_desc`, `proto`, `field` and `method`.
     pub fn string(&self, idx: u32) -> &'a [u8] {
+        debug_assert!(
+            idx == NO_INDEX || (idx as usize) < self.string_count(),
+            "string index {idx} out of range"
+        );
         self.try_string(idx).unwrap_or(&[])
     }
 
@@ -322,6 +315,10 @@ impl<'a> DexFile<'a> {
 
     /// Descriptor of type `idx`, e.g. `Ljava/lang/Object;`; empty when invalid.
     pub fn type_desc(&self, idx: u32) -> &'a [u8] {
+        debug_assert!(
+            idx == NO_INDEX || (idx as usize) < self.type_count(),
+            "type index {idx} out of range"
+        );
         self.try_type_desc(idx).unwrap_or(&[])
     }
 
@@ -342,16 +339,28 @@ impl<'a> DexFile<'a> {
 
     /// Proto `idx`; [`ProtoId::INVALID`] (all fields `NO_INDEX`) when out of range.
     pub fn proto(&self, idx: u32) -> ProtoId {
+        debug_assert!(
+            idx == NO_INDEX || (idx as usize) < self.proto_count(),
+            "proto index {idx} out of range"
+        );
         self.try_proto(idx).unwrap_or(ProtoId::INVALID)
     }
 
     /// Field id `idx`; [`FieldId::INVALID`] when out of range.
     pub fn field(&self, idx: u32) -> FieldId {
+        debug_assert!(
+            idx == NO_INDEX || (idx as usize) < self.field_count(),
+            "field index {idx} out of range"
+        );
         self.try_field(idx).unwrap_or(FieldId::INVALID)
     }
 
     /// Method id `idx`; [`MethodId::INVALID`] when out of range.
     pub fn method(&self, idx: u32) -> MethodId {
+        debug_assert!(
+            idx == NO_INDEX || (idx as usize) < self.method_count(),
+            "method index {idx} out of range"
+        );
         self.try_method(idx).unwrap_or(MethodId::INVALID)
     }
 

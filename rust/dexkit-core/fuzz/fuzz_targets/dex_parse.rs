@@ -29,11 +29,12 @@ fn walk(dex: &DexFile<'_>) {
     let _ = dex.header();
     let _ = dex.version();
     for i in 0..dex.string_count().min(64) as u32 {
-        let _ = dex.string(i);
-        let _ = dex.type_desc(i);
-        let _ = dex.proto(i);
-        let _ = dex.field(i);
-        let _ = dex.method(i);
+        // `try_*` because the plain accessors debug_assert on bad indices.
+        let _ = dex.try_string(i);
+        let _ = dex.try_type_desc(i);
+        let _ = dex.try_proto(i);
+        let _ = dex.try_field(i);
+        let _ = dex.try_method(i);
     }
     let _ = dex.string(u32::MAX);
     let _ = dex.code(u32::MAX);
@@ -41,10 +42,10 @@ fn walk(dex: &DexFile<'_>) {
     let _ = dex.annotations_directory(u32::MAX);
     // Bound the work per input: the class table can be large.
     for def in dex.class_defs().iter().take(256) {
-        let _ = dex.type_desc(def.class_idx);
-        let _ = dex.type_desc(def.superclass_idx);
+        let _ = dex.try_type_desc(def.class_idx);
+        let _ = dex.try_type_desc(def.superclass_idx);
         for t in dex.type_list(def.interfaces_off) {
-            let _ = dex.type_desc(u32::from(t));
+            let _ = dex.try_type_desc(u32::from(t));
         }
         if let Some(dir) = dex.annotations_directory(def.annotations_off) {
             let _ = dir.fields().count() + dir.methods().count() + dir.parameters().count();
@@ -53,12 +54,13 @@ fn walk(dex: &DexFile<'_>) {
             continue;
         };
         for f in data.static_fields().chain(data.instance_fields()).take(4096) {
-            let _ = dex.field(f.field_idx);
+            let _ = dex.try_field(f.field_idx);
         }
         for m in data.methods().take(4096) {
-            let mid = dex.method(m.method_idx);
-            let _ = dex.string(mid.name_idx);
-            let _ = dex.proto(u32::from(mid.proto_idx));
+            if let Some(mid) = dex.try_method(m.method_idx) {
+                let _ = dex.try_string(mid.name_idx);
+                let _ = dex.try_proto(u32::from(mid.proto_idx));
+            }
             if let Some(code) = dex.code(m.code_off) {
                 let _ = code.insns().to_vec();
                 let mut it = code.iter();

@@ -300,7 +300,7 @@ fn write_edge(
 
 impl DexKit {
     /// The cross-ref phase of `InitDexCache` for the normalized init flags `required`.
-    pub(crate) fn warm_up_cross_ref(&self, items: &[Arc<DexItem>], required: u32) {
+    pub(crate) fn ensure_cross_ref(&self, items: &[Arc<DexItem>], required: u32) {
         let cross_flags = required & K_CROSS_REF_IDENTITY_FLAGS;
         if cross_flags == 0 {
             return;

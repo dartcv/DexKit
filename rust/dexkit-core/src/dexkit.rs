@@ -250,7 +250,7 @@ impl DexKit {
         if cache_flags != 0 {
             self.warm_up(&items, cache_flags);
         }
-        self.warm_up_cross_ref(&items, required);
+        self.ensure_cross_ref(&items, required);
         QueryGuard {
             items,
             executor: SerialExecutor::new(),

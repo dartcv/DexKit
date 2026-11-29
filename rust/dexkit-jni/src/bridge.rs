@@ -22,8 +22,8 @@
 //!
 //! Every symbol and Java signature mirrors `dexkit/src/main/cpp/native-bridge.cpp`
 //! and the `external fun` declarations in `DexKitBridge.kt`. The loading,
-//! lifecycle, class-loader, configuration and data getter entry points are implemented; the
-//! rest still throw `IllegalStateException("not implemented")`.
+//! lifecycle, class-loader, configuration, data getter and cross-reference getter entry points
+//! are implemented; the rest still throw `IllegalStateException("not implemented")`.
 
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -410,16 +410,20 @@ jni_exports! {
         => |env| id_getter(env, ptr, |kit| kit.get_parameter_annotations(method_id));
     obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetMethodOpCodes(ptr: jlong, method_id: jlong) -> jintArray
         => |env| method_op_codes(env, ptr, method_id);
-    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetCallMethods(_ptr: jlong, _encode_id: jlong) -> jbyteArray;
-    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetInvokeMethods(_ptr: jlong, _encode_id: jlong) -> jbyteArray;
+    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetCallMethods(ptr: jlong, encode_id: jlong) -> jbyteArray
+        => |env| id_getter(env, ptr, |kit| kit.get_call_methods(encode_id));
+    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetInvokeMethods(ptr: jlong, encode_id: jlong) -> jbyteArray
+        => |env| id_getter(env, ptr, |kit| kit.get_invoke_methods(encode_id));
     obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetMethodUsingStrings(ptr: jlong, encode_id: jlong) -> jobjectArray
         => |env| using_strings(env, ptr, encode_id);
     obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetMethodUsingNumbers(ptr: jlong, encode_id: jlong) -> jbyteArray
         => |env| id_getter(env, ptr, |kit| kit.get_using_numbers(encode_id));
     obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetMethodUsingFields(ptr: jlong, encode_id: jlong) -> jbyteArray
         => |env| id_getter(env, ptr, |kit| kit.get_using_fields(encode_id));
-    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeFieldGetMethods(_ptr: jlong, _encode_id: jlong) -> jbyteArray;
-    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeFieldPutMethods(_ptr: jlong, _encode_id: jlong) -> jbyteArray;
+    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeFieldGetMethods(ptr: jlong, encode_id: jlong) -> jbyteArray
+        => |env| id_getter(env, ptr, |kit| kit.field_get_methods(encode_id));
+    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeFieldPutMethods(ptr: jlong, encode_id: jlong) -> jbyteArray
+        => |env| id_getter(env, ptr, |kit| kit.field_put_methods(encode_id));
 }
 
 #[cfg(test)]

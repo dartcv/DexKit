@@ -63,7 +63,66 @@ class DexModelTest {
         val a by method { name = "a" }
     }
 
+    // Kotlin assigns INSTANCE before running property initializers, so objects may name each other eagerly.
+    object MutualA : DexEntity("x.MA") {
+        val a by method(searchIn = MutualB) { name = "a" }
+    }
+
+    object MutualB : DexEntity("x.MB") {
+        val b by method(searchIn = MutualA) { name = "b" }
+    }
+
+    class Leaf : DexSchema() {
+        val c by method { name = "c" }
+    }
+
+    object Outer : DexSchema() {
+        val b by Leaf()
+    }
+
+    object Clash : DexSchema() {
+        val c by method { name = "c" }
+    }
+
+    object Listed : DexSchema() {
+        val x by method { name = "x" }
+    }
+
+    object Rebinder : DexSchema() {
+        val listed by Listed
+    }
+
+    object NoAlternatives : DexSchema() {
+        val none by firstOf(*emptyArray<MethodQuery>())
+    }
+
     private val catalog = DexCatalog("model", "Shelf" to Shelf, "Book" to Book, "Right" to Right, "Left" to Left)
+
+    @Test
+    fun objectsMayEagerlyReferToEachOther() {
+        val catalog = DexCatalog("mutual", "MutualA" to MutualA, "MutualB" to MutualB)
+        assertEquals(listOf("MutualA", "MutualA.a", "MutualB", "MutualB.b"), catalog.nodes.map { it.name })
+    }
+
+    @Test
+    fun clashingNodeNamesAreRejectedBeforeAnyNameIsBound() {
+        assertThrows(IllegalArgumentException::class.java) { DexCatalog("clash", "A" to Outer, "A.b" to Clash) }
+        assertThrows(IllegalStateException::class.java) { Outer.name }
+        assertThrows(IllegalStateException::class.java) { Clash.name }
+    }
+
+    @Test
+    fun aCataloguedOwnerCannotAlsoBeDeclaredInsideAnother() {
+        DexCatalog("listed", "Listed" to Listed)
+        val error = assertThrows(ExceptionInInitializerError::class.java) { Rebinder.name }
+        assertEquals("Listed is in a DexCatalog as Listed and cannot also be declared inside Rebinder", error.cause!!.message)
+    }
+
+    @Test
+    fun firstOfNeedsAnAlternative() {
+        val error = assertThrows(ExceptionInInitializerError::class.java) { NoAlternatives.name }
+        assertEquals("firstOf of NoAlternatives needs at least one alternative", error.cause!!.message)
+    }
 
     @Test
     fun nodesAreNamedAndOrderedByOwnerThenDeclaration() = assertEquals(

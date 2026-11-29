@@ -38,7 +38,7 @@ sealed interface DexNode<T> {
 
 class MethodNode internal constructor(
     override val owner: DexOwner,
-    private val property: String,
+    internal val property: String,
     internal val definition: MethodDefinition,
 ) : DexNode<Method>, MethodQuery {
     override val name: String get() = owner.memberName(property)
@@ -47,7 +47,7 @@ class MethodNode internal constructor(
 
 class MethodsNode internal constructor(
     override val owner: DexOwner,
-    private val property: String,
+    internal val property: String,
     internal val definition: MethodsDefinition,
 ) : DexNode<List<Method>>, MethodsQuery {
     override val name: String get() = owner.memberName(property)
@@ -56,7 +56,7 @@ class MethodsNode internal constructor(
 
 class ConstructorNode internal constructor(
     override val owner: DexOwner,
-    private val property: String,
+    internal val property: String,
     internal val definition: ConstructorDefinition,
 ) : DexNode<Constructor<*>>, ConstructorQuery {
     override val name: String get() = owner.memberName(property)
@@ -65,7 +65,7 @@ class ConstructorNode internal constructor(
 
 class FieldNode internal constructor(
     override val owner: DexOwner,
-    private val property: String,
+    internal val property: String,
     internal val definition: FieldDefinition,
 ) : DexNode<Field>, FieldQuery {
     override val name: String get() = owner.memberName(property)

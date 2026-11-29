@@ -68,13 +68,13 @@ val ClassQuery.className: String get() = data.name
 /** The resolved class; this query must find exactly one. */
 val ClassQuery.data: ClassData
     get() {
-        val classes = DexSession.current().classes(this)
+        val classes = DexSession.current(this).classes(this)
         check(classes.size == 1) { "$this located ${classes.size} classes; a relation needs exactly one" }
         return classes.single()
     }
 
 /** The resolved method. */
-val MethodQuery.data: MethodData get() = DexSession.current().methods(this).single()
+val MethodQuery.data: MethodData get() = DexSession.current(this).methods(this).single()
 
 /** The resolved field. */
-val FieldQuery.data: FieldData get() = DexSession.current().fields(this).single()
+val FieldQuery.data: FieldData get() = DexSession.current(this).fields(this).single()

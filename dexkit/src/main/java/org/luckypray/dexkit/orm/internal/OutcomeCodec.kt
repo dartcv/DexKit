@@ -36,6 +36,7 @@ internal object OutcomeCodec {
 
     // Anything else is not ours, and reads as "not analysed".
     fun decode(value: String): DexOutcome? = when {
+        value == "+" -> DexOutcome.Located(emptyList())
         value.startsWith("+") -> DexOutcome.Located(value.substring(1).split('\n'))
         value.startsWith("-") -> DexOutcome.Failed(value.substring(1))
         else -> null

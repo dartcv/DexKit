@@ -160,7 +160,9 @@ class DexRepository private constructor(
         remaining += targets
         val outcomes = IdentityHashMap<DexNode<*>, DexOutcome>()
         var done = 0
-        analyzer.analyze(targets, ::outcomeOf, { step -> onProgress(step, done, targets.size) }) { node, outcome ->
+        // A dependency outside this catalog cannot be stored or named here, so it fails as "not in catalog".
+        val stored = { node: DexNode<*> -> if (node in catalog) outcomeOf(node) else DexOutcome.Failed(NOT_IN_CATALOG) }
+        analyzer.analyze(targets, stored, { step -> onProgress(step, done, targets.size) }) { node, outcome ->
             if (node in catalog) {
                 val encoded = OutcomeCodec.encode(outcome)
                 store.put(node.name, encoded)
@@ -182,6 +184,7 @@ class DexRepository private constructor(
     companion object {
         private const val SCOPE_KEY = "#scope"
         private const val NOT_ANALYSED = "not analysed by the main process"
+        private const val NOT_IN_CATALOG = "not in catalog"
 
         /** Serves lookups from a [snapshot] taken by the main process; it never searches. */
         fun readOnly(catalog: DexCatalog, snapshot: Map<String, String>): DexRepository =

@@ -7,6 +7,7 @@ import org.junit.Test
 import org.luckypray.dexkit.loadLibrary
 import org.luckypray.dexkit.orm.fixture.ChatModel
 import org.luckypray.dexkit.orm.fixture.Content
+import org.luckypray.dexkit.orm.fixture.Listener
 import org.luckypray.dexkit.orm.fixture.Sender
 import org.luckypray.dexkit.orm.fixture.Twins
 import org.luckypray.dexkit.query.enums.UsingType
@@ -24,6 +25,8 @@ class DexSessionTest {
         val byData by method(searchIn = Sender) { name = Sender.send.data.name }
         val boom by method { throw IllegalStateException("boom") }
         val todo by method { TODO("later") }
+        val many: ClassDefinition = findClasses { usingStrings("orm_fixture_") }
+        val manyRelation by method { returnType(many) }
     }
 
     // Unnamed definitions that refer to each other: resolution must report a cycle, not overflow the stack.
@@ -128,6 +131,19 @@ class DexSessionTest {
 
     @Test
     fun sessionValuesNeedASession() {
-        assertThrows(IllegalStateException::class.java) { Content.className }
+        assertEquals(
+            "Content can only be resolved during a Dex analysis",
+            assertThrows(IllegalStateException::class.java) { Content.className }.message,
+        )
+    }
+
+    @Test
+    fun unnamedQueriesDescribeThemselves() {
+        assertEquals("Sender.send.paramTypes[0]", Listener.locate().toString())
+        assertEquals("findClasses in Lookups", Lookups.many.toString())
+        assertEquals(
+            "java.lang.IllegalStateException: findClasses in Lookups located 3 classes; a relation needs exactly one",
+            reason(Lookups.manyRelation),
+        )
     }
 }

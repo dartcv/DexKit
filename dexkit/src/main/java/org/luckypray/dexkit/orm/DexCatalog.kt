@@ -47,12 +47,18 @@ class DexCatalog(val fingerprint: String, vararg owners: Pair<String, DexOwner>)
             require(names.add(name)) { "Dex owner name $name is listed more than once" }
         }
         for ((name, owner) in owners) owner.checkBindable(name)
+        val nodeNames = HashSet<String>()
+        for ((name, owner) in owners) {
+            for (nodeName in owner.nodeNames(name)) {
+                require(nodeNames.add(nodeName)) { "Dex node $nodeName is declared more than once" }
+            }
+        }
         for ((name, owner) in owners) owner.bindName(name)
         val collected = ArrayList<DexNode<*>>()
         for ((_, owner) in owners.sortedBy { it.first }) collect(owner, collected)
         val index = LinkedHashMap<String, DexNode<*>>()
         for (node in collected) {
-            require(index.put(node.name, node) == null) { "Dex node ${node.name} is declared more than once" }
+            index[node.name] = node
             members += node
         }
         nodes = collected

@@ -83,9 +83,28 @@ abstract class DexOwner internal constructor() {
     }
 
     internal fun bindParent(parent: DexOwner, property: String) {
-        check(this.parent == null && boundName == null) { "$label is already declared as $label" }
+        boundName?.let {
+            throw IllegalStateException("$label is in a DexCatalog as $it and cannot also be declared inside ${parent.label}")
+        }
+        this.parent?.let { throw IllegalStateException("$label is already declared inside ${it.label}") }
         this.parent = parent
         parentProperty = property
+    }
+
+    // The names the nodes would get if this owner were named prefix, so a catalog can reject a clash before binding.
+    internal fun nodeNames(prefix: String): List<String> {
+        val names = ArrayList<String>()
+        if (this is DexEntity) names += prefix
+        for (member in declared) {
+            when (member) {
+                is DexOwner -> names += member.nodeNames("$prefix.${member.parentProperty}")
+                is MethodNode -> names += "$prefix.${member.property}"
+                is MethodsNode -> names += "$prefix.${member.property}"
+                is ConstructorNode -> names += "$prefix.${member.property}"
+                is FieldNode -> names += "$prefix.${member.property}"
+            }
+        }
+        return names
     }
 
     /** Exactly one method; inside an entity it is searched in the entity's class unless [searchIn] says otherwise. */
@@ -166,6 +185,7 @@ abstract class DexOwner internal constructor() {
 
     // A null element is an argument read from an object that is still being initialized.
     private fun <Q : Any> checkAlternatives(alternatives: Array<out Q>): List<Q> {
+        require(alternatives.isNotEmpty()) { "firstOf of $label needs at least one alternative" }
         val elements: Array<out Any?> = alternatives
         elements.forEachIndexed { index, element ->
             requireNotNull(element) {
@@ -177,7 +197,10 @@ abstract class DexOwner internal constructor() {
 }
 
 /** A namespace for standalone nodes; its members are searched in the whole dex by default. */
-abstract class DexSchema : DexOwner()
+abstract class DexSchema : DexOwner() {
+    // Names come from the catalog or the declaring property only.
+    final override val name: String get() = super.name
+}
 
 /** Declares [this] owner inside [thisRef]: `val appApi by RewardAdApi(APP)` names its nodes `<parent>.appApi.<node>`. */
 operator fun <O : DexOwner> O.provideDelegate(thisRef: DexOwner, property: KProperty<*>): ReadOnlyProperty<DexOwner, O> {

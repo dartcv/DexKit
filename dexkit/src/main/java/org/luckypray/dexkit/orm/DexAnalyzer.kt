@@ -64,7 +64,7 @@ class DexKitAnalyzer(
     }
 }
 
-/** Answers every node from [answer] without DexKit, for tests; null means the node was not located. */
+/** Answers every node from [answer] without DexKit, for tests; null or empty means the node was not located. */
 fun mapAnalyzer(answer: (DexNode<*>) -> List<String>?): DexAnalyzer = object : DexAnalyzer {
     override fun analyze(
         nodes: List<DexNode<*>>,
@@ -73,6 +73,9 @@ fun mapAnalyzer(answer: (DexNode<*>) -> List<String>?): DexAnalyzer = object : D
         onOutcome: (DexNode<*>, DexOutcome) -> Unit,
     ) {
         DexAnalysisStep.values().forEach(onStep)
-        for (node in nodes) onOutcome(node, answer(node)?.let { DexOutcome.Located(it) } ?: DexOutcome.Failed("not located"))
+        for (node in nodes) {
+            val located = answer(node)?.takeIf { it.isNotEmpty() }
+            onOutcome(node, located?.let { DexOutcome.Located(it) } ?: DexOutcome.Failed("not located"))
+        }
     }
 }

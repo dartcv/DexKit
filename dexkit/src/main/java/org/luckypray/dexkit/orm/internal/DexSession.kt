@@ -131,7 +131,7 @@ internal class DexSession(
         val start = stack.indexOfFirst { it === node }
         if (start >= 0) {
             // Thrown to the dependent, which records the cycle; nothing is memoized for a node still being resolved.
-            val path = (stack.subList(start, stack.size) + node).joinToString(" -> ") { it.name }
+            val path = (stack.subList(start, stack.size) + node).joinToString(" -> ") { it.toString() }
             throw ResolutionFailure("cycle: $path")
         }
         stack += node
@@ -162,7 +162,7 @@ internal class DexSession(
     @Suppress("UNCHECKED_CAST")
     private fun <D> dependency(node: DexNode<*>): List<D> {
         val resolution = resolveNode(node)
-        resolution.failure?.let { throw ResolutionFailure("depends on ${node.name}: $it") }
+        resolution.failure?.let { throw ResolutionFailure("depends on $node: $it") }
         return resolution.data as List<D>
     }
 
@@ -304,7 +304,7 @@ internal class DexSession(
         private const val SAMPLE = 8
         private val active = ThreadLocal<DexSession?>()
 
-        fun current(): DexSession =
-            active.get() ?: throw IllegalStateException("Dex queries can only be resolved during a Dex analysis")
+        fun current(query: Any): DexSession =
+            active.get() ?: throw IllegalStateException("$query can only be resolved during a Dex analysis")
     }
 }

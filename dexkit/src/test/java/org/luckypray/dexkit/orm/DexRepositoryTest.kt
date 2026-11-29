@@ -11,6 +11,7 @@ import org.luckypray.dexkit.orm.fixture.Content
 import org.luckypray.dexkit.orm.fixture.Nav
 import org.luckypray.dexkit.orm.fixture.Sender
 import org.luckypray.dexkit.orm.fixture.Twins
+import org.luckypray.dexkit.orm.internal.OutcomeCodec
 
 class DexRepositoryTest {
     companion object {
@@ -147,6 +148,28 @@ class DexRepositoryTest {
         assertEquals(1, loaded)
         assertEquals(listOf("${FX}Sender;->send(${FX}Listener;)V"), repo.resolve(listOf(Sender.send)).getValue(Sender.send))
         assertEquals(setOf<DexNode<*>>(Twins.ambiguous, Nav.hopeless), repo.failures().keys)
+    }
+
+    object Outsider : DexEntity("org.luckypray.dexkit.ormfixture.Chat\$Twins")
+
+    object UsesOutsider : DexSchema() {
+        val left by method(searchIn = Outsider) { name = "left" }
+    }
+
+    @Test
+    fun dependenciesOutsideTheCatalogFailAsNotInCatalog() {
+        val repo = DexRepository(
+            DexCatalog("outsider", "UsesOutsider" to UsesOutsider), MemoryDexStore(), "o",
+            DexKitAnalyzer({}) { fixtureBridge() },
+        )
+        repo.analyze()
+        assertEquals(mapOf<DexNode<*>, String>(UsesOutsider.left to "depends on Outsider: not in catalog"), repo.failures())
+    }
+
+    @Test
+    fun anEmptySuccessRoundTrips() {
+        val empty = DexOutcome.Located(emptyList())
+        assertEquals(empty, OutcomeCodec.decode(OutcomeCodec.encode(empty)))
     }
 
     @Test

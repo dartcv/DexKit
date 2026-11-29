@@ -257,9 +257,11 @@ version = "0.1.0"
 name = "dexkit-core"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "flatbuffers",
  "flate2",
  "hashbrown 0.15.5",
+ "memchr",
  "memmap2",
  "parking_lot",
  "thiserror 2.0.21",

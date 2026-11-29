@@ -14,6 +14,8 @@ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 thiserror = "2"
 hashbrown = "0.15"
 parking_lot = "0.12"
+memchr = "2"
+aho-corasick = "1"
 
 [dev-dependencies]
 zip = "2"

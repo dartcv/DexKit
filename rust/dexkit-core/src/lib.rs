@@ -31,6 +31,7 @@ pub mod index;
 pub mod mmap;
 pub mod results;
 pub mod schema;
+pub mod string_match;
 pub mod xref;
 pub mod zip;
 

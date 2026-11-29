@@ -54,13 +54,14 @@ impl<V: Copy> DescTable<V> {
         self.table.is_empty()
     }
 
-    /// Inserts `value` under `desc` unless the key is already present
-    /// (first wins). Returns whether it was inserted.
-    pub fn insert_first<'k>(
+    /// Inserts `value` under `desc`, or replaces the stored value `old` when
+    /// `replace(old, value)` holds. Returns whether `value` was stored.
+    pub fn insert_if<'k>(
         &mut self,
         desc: &[u8],
         value: V,
         key_of: impl Fn(V) -> &'k [u8],
+        replace: impl FnOnce(V, V) -> bool,
     ) -> bool {
         let hash = self.hasher.hash_one(desc);
         let hasher = &self.hasher;
@@ -69,7 +70,13 @@ impl<V: Copy> DescTable<V> {
             |&v| key_of(v) == desc,
             |&v| hasher.hash_one(key_of(v)),
         ) {
-            Entry::Occupied(_) => false,
+            Entry::Occupied(mut slot) => {
+                let stored = replace(*slot.get(), value);
+                if stored {
+                    *slot.get_mut() = value;
+                }
+                stored
+            }
             Entry::Vacant(slot) => {
                 slot.insert(value);
                 true
@@ -103,7 +110,7 @@ impl<V: Copy> DescTable<V> {
 }
 
 /// `class_declare_dex_map`: descriptor -> `(dex_id, type_idx)` of the dex
-/// that defines the class.
+/// that defines the class (see `DexKit::class_decl` for which one).
 pub type ClassDeclMap = DescTable<(u16, u32)>;
 
 #[cfg(test)]
@@ -111,16 +118,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_and_last_wins() {
+    fn conditional_and_last_wins() {
         let keys: [&[u8]; 3] = [b"La;", b"Lb;", b"La;"];
         let key_of = |i: usize| keys[i];
-        let mut first = DescTable::default();
-        assert!(first.insert_first(keys[0], 0, key_of));
-        assert!(first.insert_first(keys[1], 1, key_of));
-        assert!(!first.insert_first(keys[2], 2, key_of));
-        assert_eq!(first.get(b"La;", key_of), Some(0));
-        assert_eq!(first.get(b"Lc;", key_of), None);
-        assert_eq!(first.len(), 2);
+        let mut highest = DescTable::default();
+        // Insertion order does not matter for an order-based predicate.
+        for i in [2, 1, 0] {
+            highest.insert_if(keys[i], i, key_of, |old, new| new > old);
+        }
+        assert_eq!(highest.get(b"La;", key_of), Some(2));
+        assert_eq!(highest.get(b"Lb;", key_of), Some(1));
+        assert_eq!(highest.get(b"Lc;", key_of), None);
+        assert_eq!(highest.len(), 2);
 
         let mut last = DescTable::default();
         for (i, k) in keys.iter().enumerate() {
@@ -136,7 +145,7 @@ mod tests {
         let key_of = |i: u32| keys[i as usize].as_slice();
         let mut t = DescTable::with_capacity(1);
         for i in 0..1000u32 {
-            assert!(t.insert_first(&keys[i as usize], i, key_of));
+            assert!(t.insert_if(&keys[i as usize], i, key_of, |_, _| false));
         }
         for i in 0..1000u32 {
             assert_eq!(t.get(&keys[i as usize], key_of), Some(i));

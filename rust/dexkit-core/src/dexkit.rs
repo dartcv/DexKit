@@ -55,7 +55,7 @@ struct State {
     /// All dex files; `items[i].id() == i`.
     items: Vec<Arc<DexItem>>,
     /// `class_declare_dex_map`: descriptor -> `(dex_id, type_idx)` of its
-    /// first definition.
+    /// definition in the highest dex id (ruling R30).
     class_decl: ClassDeclMap,
 }
 
@@ -72,21 +72,28 @@ impl State {
 
     /// `PutDeclaredClass` for every class_def of `items[from..]`.
     ///
-    /// Intentional divergence from C++, which assigns
-    /// `class_declare_dex_map[name] = ...` from dex items built in parallel,
-    /// so a class defined twice ends up at whichever dex finished last. Here
-    /// the first definition wins (lowest dex id, then first class_def),
-    /// which is deterministic and matches ART's first-dex-wins class lookup.
+    /// Ruling R30: a class defined in several dex files resolves to the
+    /// highest dex id; within one dex the later class_def wins. C++ assigns
+    /// `class_declare_dex_map[name] = ...` (dexkit.cpp:1479) as each item is
+    /// built, which gives exactly this on its serial `AddDex`/`AddImage`
+    /// paths and is one possible outcome of its parallel multi-image paths.
+    /// The rule is applied by comparing dex ids at insert time, so the
+    /// result does not depend on the order or parallelism of the builds.
     fn put_declared_classes(&mut self, from: usize) {
         let State {
             items, class_decl, ..
         } = self;
         for item in &items[from..] {
             for t in item.class_def_types() {
-                class_decl.insert_first(item.type_name(t), (item.id(), t), |(d, t)| {
+                let key_of = |(d, t): (u16, u32)| {
                     items
                         .get(usize::from(d))
                         .map_or(&[][..], |i| i.type_name(t))
+                };
+                // `>=`: class_defs of one dex are visited in order, so a
+                // later duplicate replaces an earlier one, as in C++.
+                class_decl.insert_if(item.type_name(t), (item.id(), t), key_of, |old, new| {
+                    new.0 >= old.0
                 });
             }
         }
@@ -172,7 +179,8 @@ impl DexKit {
     }
 
     /// `GetClassDeclaredPair`: `(dex_id, type_idx)` of the dex that defines
-    /// class `desc` (a descriptor such as `La/B;`), first definition first.
+    /// class `desc` (a descriptor such as `La/B;`). A class defined in
+    /// several dex files resolves to the highest dex id (ruling R30).
     pub fn class_decl(&self, desc: &[u8]) -> Option<(u16, u32)> {
         self.read().class_decl(desc)
     }

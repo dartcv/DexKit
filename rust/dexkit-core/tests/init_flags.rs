@@ -28,7 +28,7 @@ use std::sync::{Arc, Barrier};
 use dexkit_core::exec::{run_all, Executor, ScopedExecutor, SerialExecutor};
 use dexkit_core::flags::*;
 use dexkit_core::index::{decode_id, encode_id, try_decode_id, NumberLiteral};
-use dexkit_core::mmap::map_file;
+use dexkit_core::mmap::{map_file, Image};
 use dexkit_core::zip::extract_dex_images;
 use dexkit_core::{DexItem, DexKit};
 
@@ -142,17 +142,30 @@ fn class_decl_finds_defined_classes_only() {
     assert_eq!(kit.class_decl(b"Lno/such/Type;"), None);
 }
 
+/// Ruling R30: the highest dex id defining a class wins, as C++'s serial
+/// `AddDex`/`AddImage` paths produce, whatever order the items are built in.
 #[test]
-fn class_decl_is_first_wins_across_dex_files() {
+fn duplicate_class_highest_dex_wins() {
+    const MAIN: &[u8] = b"Lorg/luckypray/dexkit/demo/MainActivity;";
+    // One image per call: serial in C++ too.
     let kit = DexKit::new();
-    let dex = demo_dex();
-    kit.add_dex_bytes(dex.clone()).unwrap();
-    kit.add_dex_bytes(dex).unwrap();
+    kit.add_dex_bytes(demo_dex()).unwrap();
+    kit.add_dex_bytes(demo_dex()).unwrap();
     assert_eq!(kit.dex_num(), 2);
-    let (dex_id, _) = kit
-        .class_decl(b"Lorg/luckypray/dexkit/demo/MainActivity;")
-        .expect("declared");
-    assert_eq!(dex_id, 0);
+    assert_eq!(kit.class_decl(MAIN).expect("declared").0, 1);
+    kit.add_dex_bytes(demo_dex()).unwrap();
+    assert_eq!(kit.class_decl(MAIN).unwrap().0, 2);
+
+    // Several images in one call are built in parallel; still the highest id.
+    for threads in [1, 4] {
+        let kit = DexKit::new();
+        kit.set_thread_num(threads);
+        let images = (0..5).map(|_| Image::Owned(demo_dex())).collect();
+        kit.add_images(images).unwrap();
+        let (dex_id, type_idx) = kit.class_decl(MAIN).unwrap();
+        assert_eq!(dex_id, 4);
+        assert_eq!(kit.dex_item(4).unwrap().type_name(type_idx), MAIN);
+    }
 }
 
 #[test]

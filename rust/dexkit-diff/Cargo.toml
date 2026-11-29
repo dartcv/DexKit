@@ -10,6 +10,9 @@ build = "build.rs"
 dexkit-core = { path = "../dexkit-core" }
 flatbuffers = "=23.5.26"
 
+[dev-dependencies]
+zip = "2"
+
 [build-dependencies]
 cc = "1"
 cmake = "0.1"

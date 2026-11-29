@@ -260,6 +260,7 @@ dependencies = [
  "cmake",
  "dexkit-core",
  "flatbuffers",
+ "zip",
 ]
 
 [[package]]

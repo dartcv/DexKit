@@ -88,6 +88,11 @@ pub fn release(token: jlong) {
 
 /// `nativeInitDexKit`: a null path returns 0; everything else goes through
 /// `AddDexPath`, whose failure is thrown as `IllegalStateException`.
+///
+/// Intentional divergence from C++: a path is read as a Rust `String`, which decodes
+/// JNI modified UTF-8 correctly, including characters outside the BMP (stored as surrogate
+/// pairs). C++ (`ScopedUtfChars`) hands the raw modified UTF-8 (CESU-8) bytes to `open(2)`,
+/// which names a different file for such characters.
 fn init_by_path(env: &mut JNIEnv, apk_path: &JString) -> Result<jlong, JniFail> {
     if apk_path.is_null() {
         return Ok(0);
@@ -150,6 +155,8 @@ fn get_dex_num(ptr: jlong) -> Result<jint, JniFail> {
     Ok(jint::try_from(handle(ptr)?.dex_num()).unwrap_or(jint::MAX))
 }
 
+/// `nativeExportDexFile`. The directory string is decoded like the path in [`init_by_path`], with
+/// the same intentional divergence for non-BMP characters.
 fn export_dex_file(env: &mut JNIEnv, ptr: jlong, out_dir: &JString) -> Result<(), JniFail> {
     let kit = handle(ptr)?;
     if out_dir.is_null() {

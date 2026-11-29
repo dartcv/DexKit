@@ -17,6 +17,39 @@
 // along with this program. If not, see
 // <https://www.gnu.org/licenses/>.
 
+// The shim reads a DexItem's header and section counts, which the core keeps private. Only access
+// is relaxed, never layout, and only in this translation unit.
+// Every standard header the core pulls in is included first, because libstdc++ does not survive
+// the macro.
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <functional>
+#include <future>
+#include <iostream>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <shared_mutex>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <variant>
+#include <vector>
+#define private public
 #include "shim.h"
 
 #include <cstdlib>
@@ -237,6 +270,52 @@ void *dk_open_path(const char *path, int *error) {
         if (error) *error = -1;
         return nullptr;
     }
+}
+
+void *dk_open_bytes(const uint8_t *const *images, const size_t *lens, size_t count, int *error) {
+    if (error) *error = 0;
+    try {
+        auto dk = std::make_unique<dexkit::DexKit>();
+        std::vector<std::unique_ptr<dexkit::MemMap>> maps;
+        for (size_t i = 0; i < count; ++i) {
+            maps.emplace_back(std::make_unique<dexkit::MemMap>(images[i], lens[i]));
+        }
+        auto ret = dk->AddImage(std::move(maps));
+        if (ret != dexkit::Error::SUCCESS) {
+            if (error) *error = static_cast<int>(ret);
+            return nullptr;
+        }
+        return dk.release();
+    } catch (...) {
+        if (error) *error = -1;
+        return nullptr;
+    }
+}
+
+int dk_dex_info_at(void *dk, int index, dk_dex_info *out) {
+    auto *kit = static_cast<dexkit::DexKit *>(dk);
+    if (index < 0 || index >= kit->GetDexNum()) {
+        return 1;
+    }
+    auto *item = kit->GetDexItem(static_cast<uint16_t>(index));
+    auto *image = item->GetImage();
+    out->dex_id = item->GetDexId();
+    out->image_len = image->len();
+    uint64_t hash = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < image->len(); ++i) {
+        hash = (hash ^ image->data()[i]) * 0x100000001b3ULL;
+    }
+    out->image_hash = hash;
+    const auto &reader = item->reader;
+    out->header_off = reinterpret_cast<const uint8_t *>(reader.header_) - image->data();
+    out->file_size = reader.header_->file_size;
+    out->string_count = reader.StringIds().size();
+    out->type_count = reader.TypeIds().size();
+    out->proto_count = reader.ProtoIds().size();
+    out->field_count = reader.FieldIds().size();
+    out->method_count = reader.MethodIds().size();
+    out->class_def_count = reader.ClassDefs().size();
+    return 0;
 }
 
 void *dk_create_path(const char *path) {

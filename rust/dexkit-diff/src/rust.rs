@@ -23,9 +23,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use dexkit_core::error::{Error, Result};
+use dexkit_core::mmap::Image;
 use dexkit_core::DexKit;
 
-use crate::backend::{Backend, Op};
+use crate::backend::{fnv1a64, Backend, DexItemInfo, Op};
 
 /// The Rust `DexKit`, opened on one APK or dex file.
 pub struct RustBackend {
@@ -46,6 +47,13 @@ impl RustBackend {
         })
     }
 
+    /// Loads in-memory images like `nativeInitDexKitByBytesArray`.
+    pub fn open_images(images: &[&[u8]]) -> Result<Self> {
+        let kit = DexKit::new();
+        kit.add_images(images.iter().map(|i| Image::Owned(i.to_vec())).collect())?;
+        Ok(Self { kit: Arc::new(kit) })
+    }
+
     /// The wrapped engine.
     pub fn kit(&self) -> &Arc<DexKit> {
         &self.kit
@@ -60,6 +68,25 @@ impl RustBackend {
 impl Backend for RustBackend {
     fn dex_num(&self) -> usize {
         self.kit.dex_num()
+    }
+
+    fn dex_item_info(&self, index: usize) -> Option<DexItemInfo> {
+        let item = self.kit.dex_item(u16::try_from(index).ok()?)?;
+        let dex = item.dex();
+        let count = |n: usize| u32::try_from(n).expect("section counts fit in u32");
+        Some(DexItemInfo {
+            dex_id: u32::from(item.id()),
+            image_len: item.image().len(),
+            image_hash: fnv1a64(item.image().bytes()),
+            header_off: item.header_offset(),
+            file_size: dex.header().file_size,
+            string_count: count(dex.string_count()),
+            type_count: count(dex.type_count()),
+            proto_count: count(dex.proto_count()),
+            field_count: count(dex.field_count()),
+            method_count: count(dex.method_count()),
+            class_def_count: count(dex.class_defs().len()),
+        })
     }
 
     fn set_thread_num(&self, n: u32) {

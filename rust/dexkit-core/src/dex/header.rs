@@ -73,21 +73,42 @@ pub struct Header {
 }
 
 impl Header {
-    /// Parse the version out of `dex\n0NN\0`; `None` for anything else
-    /// (including `cdex`). Mirrors `Header::GetVersion`: three ASCII digits
-    /// and a NUL terminator.
+    /// The version of `dex\n0NN\0`, exactly as C++ `Header::GetVersion`: the
+    /// magic must start with `dex\n` and have a NUL at byte 7, and the three
+    /// bytes in between are read with `strtol(.., 10)`. That skips leading
+    /// whitespace, accepts one optional sign and stops at the first non-digit,
+    /// so `" 35"`, `"+35"`, `"35\0"` and `"35a"` all give 35. Like the
+    /// `u4` the C++ function returns, a negative number wraps to a huge value.
+    /// `None` when the magic prefix or the NUL terminator is wrong; compact dex
+    /// (`cdex`) is such a case.
     pub fn version_of(magic: &[u8; 8]) -> Option<u32> {
         if &magic[..4] != b"dex\n" || magic[7] != 0 {
             return None;
         }
-        let mut v = 0u32;
-        for &d in &magic[4..7] {
-            if !d.is_ascii_digit() {
-                return None;
-            }
-            v = v * 10 + u32::from(d - b'0');
+        let field = &magic[4..7];
+        let mut i = 0;
+        // C `isspace` in the "C" locale.
+        while i < field.len() && matches!(field[i], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+            i += 1;
         }
-        Some(v)
+        let negative = match field.get(i) {
+            Some(b'-') => {
+                i += 1;
+                true
+            }
+            Some(b'+') => {
+                i += 1;
+                false
+            }
+            _ => false,
+        };
+        let mut v = 0i64;
+        while let Some(d) = field.get(i).filter(|d| d.is_ascii_digit()) {
+            v = v * 10 + i64::from(d - b'0');
+            i += 1;
+        }
+        // `long` to `u4`: truncation, as in C.
+        Some((if negative { -v } else { v }) as u32)
     }
 
     /// Read the header at the start of `data`. `None` when `data` is shorter

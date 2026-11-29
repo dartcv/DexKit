@@ -84,8 +84,31 @@ void *dk_create_path(const char *path);
 // Like dk_create_path, and stores the dexkit::Error code (1..) of a failed load in `*error`
 // (-1 when the core threw). `error` may be NULL.
 void *dk_open_path(const char *path, int *error);
+// Loads in-memory dex images the way nativeInitDexKitByBytesArray does: one copied image per
+// entry, then DexKit::AddImage(vector). NULL on failure, with the dexkit::Error code in `*error`
+// (-1 when the core threw). `error` may be NULL.
+void *dk_open_bytes(const uint8_t *const *images, const size_t *lens, size_t count, int *error);
 void dk_release(void *dk);
 int dk_dex_num(void *dk);
+
+// What a loaded dex shows about itself: its id, the length of its image and an FNV-1a 64 hash of
+// the image bytes (identifying the image it lives in), the offset and file size of its header
+// and the sizes of its id sections.
+typedef struct dk_dex_info {
+    uint32_t dex_id;
+    size_t image_len;
+    uint64_t image_hash;
+    size_t header_off;
+    uint32_t file_size;
+    uint32_t string_count;
+    uint32_t type_count;
+    uint32_t proto_count;
+    uint32_t field_count;
+    uint32_t method_count;
+    uint32_t class_def_count;
+} dk_dex_info;
+// Returns 0 and fills `out`, or 1 when `index >= dk_dex_num(dk)`.
+int dk_dex_info_at(void *dk, int index, dk_dex_info *out);
 
 // Exports every loaded image into `dir` (DexKit::ExportDexFile). Returns 0 on success, the
 // dexkit::Error code on failure and -1 when the core threw.

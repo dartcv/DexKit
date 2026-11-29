@@ -23,7 +23,22 @@ use std::ffi::{c_char, c_int, c_void, CString};
 use std::fmt;
 use std::path::Path;
 
-use crate::backend::{Backend, Op};
+use crate::backend::{Backend, DexItemInfo, Op};
+
+#[repr(C)]
+struct DkDexInfo {
+    dex_id: u32,
+    image_len: usize,
+    image_hash: u64,
+    header_off: usize,
+    file_size: u32,
+    string_count: u32,
+    type_count: u32,
+    proto_count: u32,
+    field_count: u32,
+    method_count: u32,
+    class_def_count: u32,
+}
 
 #[repr(C)]
 struct DkBuf {
@@ -35,6 +50,13 @@ extern "C" {
     fn dk_create_path(path: *const c_char) -> *mut c_void;
     fn dk_open_path(path: *const c_char, error: *mut c_int) -> *mut c_void;
     fn dk_export(dk: *mut c_void, dir: *const c_char) -> c_int;
+    fn dk_open_bytes(
+        images: *const *const u8,
+        lens: *const usize,
+        count: usize,
+        error: *mut c_int,
+    ) -> *mut c_void;
+    fn dk_dex_info_at(dk: *mut c_void, index: c_int, out: *mut DkDexInfo) -> c_int;
     fn dk_release(dk: *mut c_void);
     fn dk_dex_num(dk: *mut c_void) -> c_int;
     fn dk_query(
@@ -136,6 +158,24 @@ impl CppBackend {
         }
     }
 
+    /// Loads in-memory images like `nativeInitDexKitByBytesArray` (copied, then `AddImage`), and
+    /// returns the `dexkit::Error` code of a failed load (`-1` when the core threw).
+    pub fn open_images(images: &[&[u8]]) -> Result<Self, i32> {
+        let ptrs: Vec<*const u8> = images.iter().map(|i| i.as_ptr()).collect();
+        let lens: Vec<usize> = images.iter().map(|i| i.len()).collect();
+        let mut error: c_int = 0;
+        // SAFETY: `ptrs` and `lens` hold `images.len()` valid entries, each pointer is valid for
+        // its length for the duration of the call (the shim copies the bytes), and `error` is a
+        // valid out parameter.
+        let handle =
+            unsafe { dk_open_bytes(ptrs.as_ptr(), lens.as_ptr(), images.len(), &mut error) };
+        if handle.is_null() {
+            Err(error)
+        } else {
+            Ok(Self { handle })
+        }
+    }
+
     /// `DexKit::ExportDexFile`: the `dexkit::Error` code of a failure (`-1` when the core threw).
     pub fn export_dex_file(&self, dir: &str) -> Result<(), i32> {
         let c_dir = CString::new(dir).map_err(|_| -1)?;
@@ -191,6 +231,40 @@ impl Backend for CppBackend {
         // SAFETY: `handle` is live.
         let n = unsafe { dk_dex_num(self.handle) };
         usize::try_from(n).expect("dex count is never negative")
+    }
+
+    fn dex_item_info(&self, index: usize) -> Option<DexItemInfo> {
+        let mut out = DkDexInfo {
+            dex_id: 0,
+            image_len: 0,
+            image_hash: 0,
+            header_off: 0,
+            file_size: 0,
+            string_count: 0,
+            type_count: 0,
+            proto_count: 0,
+            field_count: 0,
+            method_count: 0,
+            class_def_count: 0,
+        };
+        let index = c_int::try_from(index).ok()?;
+        // SAFETY: `handle` is live and `out` is a valid out parameter.
+        match unsafe { dk_dex_info_at(self.handle, index, &mut out) } {
+            0 => Some(DexItemInfo {
+                dex_id: out.dex_id,
+                image_len: out.image_len,
+                image_hash: out.image_hash,
+                header_off: out.header_off,
+                file_size: out.file_size,
+                string_count: out.string_count,
+                type_count: out.type_count,
+                proto_count: out.proto_count,
+                field_count: out.field_count,
+                method_count: out.method_count,
+                class_def_count: out.class_def_count,
+            }),
+            _ => None,
+        }
     }
 
     fn query(&self, op: Op, input: &[u8]) -> Vec<u8> {

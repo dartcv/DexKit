@@ -415,6 +415,41 @@ fn check_dex_magic_matches_add_dex_path() {
     }
 }
 
+/// `Header::GetVersion` is `strtol(magic + 4, nullptr, 10)` when `magic[7] == 0` (else 0), cast
+/// to `u4`, and `AddDexPath` accepts 35..=41. Each entry is derived by hand from `strtol`:
+/// leading whitespace is skipped, an optional sign is read, digits are consumed and the first
+/// other byte (including the NUL) ends the number.
+#[test]
+fn check_dex_magic_mirrors_strtol() {
+    let accepted: &[&[u8; 8]] = &[
+        b"dex\n+35\0",  // sign: +35
+        b"dex\n 35\0",  // leading space: 35
+        b"dex\n35\0\0", // two digits then NUL: 35
+        b"dex\n35a\0",  // stops at 'a': 35
+        b"dex\n\t41\0", // leading tab: 41
+    ];
+    for ok in accepted {
+        assert_eq!(check_dex_magic(&ok[..]), Ok(()), "{ok:?}");
+    }
+    let rejected: &[&[u8; 8]] = &[
+        b"dex\n-35\0",    // -35 wraps to a huge u4
+        b"dex\n 42\0",    // 42: above the maximum
+        b"dex\n+34\0",    // 34: below the minimum
+        b"dex\n35\0x",    // magic[7] != 0: version 0
+        b"dex\n+\0\0\0",  // a sign without digits converts nothing: 0
+        b"dex\n\0\0\0\0", // empty: 0
+        b"dex\nx35\0",    // no conversion: 0
+        b"dex\n3 5\0",    // stops at the space: 3
+    ];
+    for bad in rejected {
+        assert_eq!(
+            check_dex_magic(&bad[..]),
+            Err(Error::InvalidDexFile),
+            "{bad:?}"
+        );
+    }
+}
+
 #[test]
 fn junk_map_items_still_parse() {
     // C++ never reads map items; only the list header and array must fit.

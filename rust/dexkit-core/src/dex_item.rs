@@ -66,6 +66,11 @@ impl DexItem {
         &self.image
     }
 
+    /// Offset of this dex's header inside its image.
+    pub fn header_offset(&self) -> usize {
+        self.layout.header_offset()
+    }
+
     /// The parsed dex, borrowing this item's image.
     pub fn dex(&self) -> DexFile<'_> {
         DexFile::from_layout(self.image.bytes(), self.layout)

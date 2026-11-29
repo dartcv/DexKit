@@ -24,12 +24,41 @@
 pub trait Backend {
     fn dex_num(&self) -> usize;
 
+    /// What the dex with id `index` shows about itself, or `None` past `dex_num()`.
+    fn dex_item_info(&self, index: usize) -> Option<DexItemInfo>;
+
     /// Sets the number of worker threads used by queries; `n` must be > 0.
     fn set_thread_num(&self, n: u32);
 
     /// Runs `op` on `input` (see [`InputKind`]) and returns the raw result bytes, or an empty
     /// vector when the operation yields a null result (a FlatBuffers buffer is never empty).
     fn query(&self, op: Op, input: &[u8]) -> Vec<u8>;
+}
+
+/// The part of a loaded dex that both cores expose: its id, the image and header offset it lives
+/// at, and the sizes of its id sections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DexItemInfo {
+    pub dex_id: u32,
+    pub image_len: usize,
+    /// [`fnv1a64`] of the image bytes.
+    pub image_hash: u64,
+    /// Offset of the dex header inside its image.
+    pub header_off: usize,
+    pub file_size: u32,
+    pub string_count: u32,
+    pub type_count: u32,
+    pub proto_count: u32,
+    pub field_count: u32,
+    pub method_count: u32,
+    pub class_def_count: u32,
+}
+
+/// FNV-1a, 64 bit: the hash the C++ shim computes over an image.
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &b| {
+        (hash ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    })
 }
 
 /// What `Backend::query` expects as input for an operation.

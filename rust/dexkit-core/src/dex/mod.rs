@@ -70,6 +70,11 @@ impl DexLayout {
     pub fn header(&self) -> &Header {
         &self.header
     }
+
+    /// Offset of this dex's header inside the buffer it was parsed from.
+    pub fn header_offset(&self) -> usize {
+        self.base + self.header.container_off() as usize
+    }
 }
 
 /// A parsed dex borrowing its bytes.
@@ -99,7 +104,8 @@ fn check_section(len: usize, off: u32, count: u32, item_size: usize) -> Result<(
 }
 
 /// The magic/version test of `DexKit::AddDexPath`: `bytes` must start with
-/// `dex\n0NN\0` with `NN` in 35..=41. `parse`/`parse_at` deliberately do not
+/// `dex\n`, have a NUL at byte 7, and the `strtol` reading of bytes 4..7 (see
+/// [`Header::version_of`]) must be in 35..=41. `parse`/`parse_at` deliberately do not
 /// do this (C++ only does it when loading a single dex file by path); compact
 /// dex (`cdex`) is rejected here too, since its magic differs.
 pub fn check_dex_magic(bytes: &[u8]) -> Result<()> {

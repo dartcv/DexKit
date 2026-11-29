@@ -186,6 +186,10 @@ impl DexKit {
     }
 
     /// `AddZip`: loads `classes.dex`, `classes2.dex`, ... of a zip image.
+    ///
+    /// Intentional divergence from C++: an entry that cannot be extracted (empty, encrypted,
+    /// corrupt) is dropped. C++ keeps a null image in its `images` list for it, which adds no
+    /// dex items (so dex ids agree) but which `ExportDexFile` would then dereference.
     fn add_zip(&self, image: Arc<Image>, unzip_threads: usize) -> Result<()> {
         let threads = if unzip_threads == 0 {
             self.thread_num() as usize
@@ -233,6 +237,10 @@ impl DexKit {
     /// `ExportDexFile`: writes every loaded image to `dir` as
     /// `classes_<byte length>.dex`. Images of equal length share a file name
     /// and the later one overwrites the earlier, as in C++.
+    ///
+    /// Intentional divergence from C++: zip entries that failed to extract leave no image
+    /// behind (see `add_zip`), so there is nothing to export for them; C++ would crash on their
+    /// null slot.
     pub fn export_dex_file(&self, dir: &Path) -> Result<()> {
         let images = self.read().images.clone();
         for image in images {

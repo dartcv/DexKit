@@ -28,7 +28,7 @@ pub mod rust;
 
 use std::path::PathBuf;
 
-pub use backend::{Backend, Op};
+pub use backend::{Backend, DexItemInfo, Op};
 pub use compare::{assert_same, find_mismatch, Mismatch, UNORDERED_OPS};
 pub use cpp::{cpp_verify, CppBackend, CppError};
 pub use normalize::Value;

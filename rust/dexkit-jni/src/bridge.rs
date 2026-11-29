@@ -22,17 +22,20 @@
 //!
 //! Every symbol and Java signature mirrors `dexkit/src/main/cpp/native-bridge.cpp`
 //! and the `external fun` declarations in `DexKitBridge.kt`. The loading,
-//! lifecycle, class-loader and configuration entry points are implemented; the rest still
-//! throw `IllegalStateException("not implemented")`.
+//! lifecycle, class-loader, configuration and data getter entry points are implemented; the
+//! rest still throw `IllegalStateException("not implemented")`.
 
 use std::collections::HashMap;
+use std::ffi::CString;
 use std::path::Path;
+use std::ptr;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use dexkit_core::mmap::Image;
 use dexkit_core::DexKit;
 use jni::objects::{JByteArray, JClass, JLongArray, JObject, JObjectArray, JString};
+use jni::strings::JNIStr;
 use jni::sys::{jboolean, jbyteArray, jint, jintArray, jlong, jobjectArray};
 use jni::JNIEnv;
 
@@ -168,6 +171,150 @@ fn export_dex_file(env: &mut JNIEnv, ptr: jlong, out_dir: &JString) -> Result<()
     Ok(())
 }
 
+/// The engine behind `token`, or `None` for the zero token, for which every
+/// getter of `native-bridge.cpp` returns null without throwing.
+fn handle_or_null(token: jlong) -> Result<Option<Arc<DexKit>>, JniFail> {
+    if token == 0 {
+        Ok(None)
+    } else {
+        handle(token).map(Some)
+    }
+}
+
+/// A finished FlatBuffers result as a `byte[]`; `None` is a null array.
+fn byte_array(env: &mut JNIEnv, bytes: Option<Vec<u8>>) -> Result<jbyteArray, JniFail> {
+    match bytes {
+        None => Ok(ptr::null_mut()),
+        Some(bytes) => Ok(env
+            .byte_array_from_slice(&bytes)
+            .map_err(jni_fail)?
+            .into_raw()),
+    }
+}
+
+/// `checkAndSetFlatBufferResult` for a getter taking one encoded id.
+fn id_getter(
+    env: &mut JNIEnv,
+    token: jlong,
+    f: impl FnOnce(&DexKit) -> Vec<u8>,
+) -> Result<jbyteArray, JniFail> {
+    match handle_or_null(token)? {
+        None => Ok(ptr::null_mut()),
+        Some(kit) => byte_array(env, Some(f(&kit))),
+    }
+}
+
+/// A getter taking a descriptor: the raw modified UTF-8 bytes of the Java string
+/// (`GetStringUTFChars`), as the core compares them with the dex's strings.
+fn descriptor_getter(
+    env: &mut JNIEnv,
+    token: jlong,
+    descriptor: &JString,
+    f: impl FnOnce(&DexKit, &[u8]) -> Option<Vec<u8>>,
+) -> Result<jbyteArray, JniFail> {
+    let Some(kit) = handle_or_null(token)? else {
+        return Ok(ptr::null_mut());
+    };
+    if descriptor.is_null() {
+        return Err(JniFail::Arg("dexDescriptor must not be null".to_owned()));
+    }
+    // A string that cannot be read leaves the JNI exception pending.
+    let Ok(chars) = env.get_string(descriptor) else {
+        return Ok(ptr::null_mut());
+    };
+    // `ScopedUtfChars::c_str()` is a C string: the core sees it up to the first NUL.
+    let bytes = chars.to_bytes();
+    let result = f(&kit, bytes);
+    drop(chars);
+    byte_array(env, result)
+}
+
+/// A getter taking a `long[]` of encoded ids.
+fn ids_getter(
+    env: &mut JNIEnv,
+    token: jlong,
+    ids: &JLongArray,
+    f: impl FnOnce(&DexKit, &[i64]) -> Vec<u8>,
+) -> Result<jbyteArray, JniFail> {
+    let Some(kit) = handle_or_null(token)? else {
+        return Ok(ptr::null_mut());
+    };
+    if ids.is_null() {
+        return Err(JniFail::Arg("ids must not be null".to_owned()));
+    }
+    let len = env.get_array_length(ids).map_err(jni_fail)?;
+    let mut buf = vec![0i64; usize::try_from(len).unwrap_or(0)];
+    env.get_long_array_region(ids, 0, &mut buf)
+        .map_err(jni_fail)?;
+    byte_array(env, Some(f(&kit, &buf)))
+}
+
+/// `NewStringUTF` on raw modified UTF-8 bytes, up to the first NUL like the C string the C++
+/// core hands it.
+fn mutf8_string<'l>(env: &mut JNIEnv<'l>, bytes: &[u8]) -> Result<JString<'l>, JniFail> {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let c_string =
+        CString::new(&bytes[..end]).map_err(|_| JniFail::Jni("NUL in string".to_owned()))?;
+    // SAFETY: `c_string` is NUL-terminated and outlives `chars`, which `to_owned` copies.
+    let chars = unsafe { JNIStr::from_ptr(c_string.as_ptr()) };
+    env.new_string(chars.to_owned()).map_err(jni_fail)
+}
+
+/// A `String[]`; a `None` element is a null element.
+fn string_array(env: &mut JNIEnv, strings: &[Option<Vec<u8>>]) -> Result<jobjectArray, JniFail> {
+    let len =
+        jint::try_from(strings.len()).map_err(|_| JniFail::Jni("array too long".to_owned()))?;
+    let class = env.find_class("java/lang/String").map_err(jni_fail)?;
+    let array = env
+        .new_object_array(len, &class, JObject::null())
+        .map_err(jni_fail)?;
+    for (i, s) in (0..len).zip(strings) {
+        if let Some(bytes) = s {
+            let string = mutf8_string(env, bytes)?;
+            env.set_object_array_element(&array, i, &string)
+                .map_err(jni_fail)?;
+            // Many strings must not exhaust the local reference table.
+            env.delete_local_ref(string).map_err(jni_fail)?;
+        }
+    }
+    Ok(array.into_raw())
+}
+
+fn parameter_names(env: &mut JNIEnv, token: jlong, id: jlong) -> Result<jobjectArray, JniFail> {
+    let Some(kit) = handle_or_null(token)? else {
+        return Ok(ptr::null_mut());
+    };
+    match kit.get_parameter_names(id) {
+        None => Ok(ptr::null_mut()),
+        Some(names) => string_array(env, &names),
+    }
+}
+
+fn using_strings(env: &mut JNIEnv, token: jlong, id: jlong) -> Result<jobjectArray, JniFail> {
+    let Some(kit) = handle_or_null(token)? else {
+        return Ok(ptr::null_mut());
+    };
+    let strings: Vec<_> = kit.get_using_strings(id).into_iter().map(Some).collect();
+    string_array(env, &strings)
+}
+
+/// `nativeGetMethodOpCodes`: the opcodes widened to an `int[]`.
+fn method_op_codes(env: &mut JNIEnv, token: jlong, id: jlong) -> Result<jintArray, JniFail> {
+    let Some(kit) = handle_or_null(token)? else {
+        return Ok(ptr::null_mut());
+    };
+    let codes: Vec<jint> = kit
+        .get_method_op_codes(id)
+        .into_iter()
+        .map(jint::from)
+        .collect();
+    let len = jint::try_from(codes.len()).map_err(|_| JniFail::Jni("array too long".to_owned()))?;
+    let array = env.new_int_array(len).map_err(jni_fail)?;
+    env.set_int_array_region(&array, 0, &codes)
+        .map_err(jni_fail)?;
+    Ok(array.into_raw())
+}
+
 fn not_implemented<R>() -> Result<R, JniFail> {
     Err(JniFail::State("not implemented"))
 }
@@ -195,6 +342,13 @@ macro_rules! jni_exports {
         #[allow(non_snake_case, clippy::unused_unit)]
         pub extern "system" fn $name(mut env: JNIEnv, _class: JClass, $($arg: $ty),*) -> $ret {
             guard(&mut env, $body)
+        }
+    };
+    (@one obj $name:ident ($($arg:ident : $ty:ty),*) $ret:ty [$body:expr]) => {
+        #[no_mangle]
+        #[allow(non_snake_case)]
+        pub extern "system" fn $name(mut env: JNIEnv, _class: JClass, $($arg: $ty),*) -> $ret {
+            guard_obj(&mut env, $body)
         }
     };
     (@one obj $name:ident ($($arg:ident : $ty:ty),*) $ret:ty []) => {
@@ -232,23 +386,38 @@ jni_exports! {
     obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeFindClass(_ptr: jlong, _bytes: JByteArray) -> jbyteArray;
     obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeFindMethod(_ptr: jlong, _bytes: JByteArray) -> jbyteArray;
     obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeFindField(_ptr: jlong, _bytes: JByteArray) -> jbyteArray;
-    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetClassData(_ptr: jlong, _dex_descriptor: JString) -> jbyteArray;
-    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetMethodData(_ptr: jlong, _dex_descriptor: JString) -> jbyteArray;
-    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetFieldData(_ptr: jlong, _dex_descriptor: JString) -> jbyteArray;
-    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetClassByIds(_ptr: jlong, _ids: JLongArray) -> jbyteArray;
-    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetMethodByIds(_ptr: jlong, _ids: JLongArray) -> jbyteArray;
-    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetFieldByIds(_ptr: jlong, _ids: JLongArray) -> jbyteArray;
-    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetClassAnnotations(_ptr: jlong, _class_id: jlong) -> jbyteArray;
-    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetFieldAnnotations(_ptr: jlong, _field_id: jlong) -> jbyteArray;
-    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetMethodAnnotations(_ptr: jlong, _method_id: jlong) -> jbyteArray;
-    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetParameterNames(_ptr: jlong, _method_id: jlong) -> jobjectArray;
-    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetParameterAnnotations(_ptr: jlong, _method_id: jlong) -> jbyteArray;
-    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetMethodOpCodes(_ptr: jlong, _method_id: jlong) -> jintArray;
+    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetClassData(ptr: jlong, dex_descriptor: JString) -> jbyteArray
+        => |env| descriptor_getter(env, ptr, &dex_descriptor, |kit, d| kit.get_class_data(d));
+    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetMethodData(ptr: jlong, dex_descriptor: JString) -> jbyteArray
+        => |env| descriptor_getter(env, ptr, &dex_descriptor, |kit, d| kit.get_method_data(d));
+    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetFieldData(ptr: jlong, dex_descriptor: JString) -> jbyteArray
+        => |env| descriptor_getter(env, ptr, &dex_descriptor, |kit, d| kit.get_field_data(d));
+    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetClassByIds(ptr: jlong, ids: JLongArray) -> jbyteArray
+        => |env| ids_getter(env, ptr, &ids, |kit, ids| kit.get_class_by_ids(ids));
+    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetMethodByIds(ptr: jlong, ids: JLongArray) -> jbyteArray
+        => |env| ids_getter(env, ptr, &ids, |kit, ids| kit.get_method_by_ids(ids));
+    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetFieldByIds(ptr: jlong, ids: JLongArray) -> jbyteArray
+        => |env| ids_getter(env, ptr, &ids, |kit, ids| kit.get_field_by_ids(ids));
+    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetClassAnnotations(ptr: jlong, class_id: jlong) -> jbyteArray
+        => |env| id_getter(env, ptr, |kit| kit.get_class_annotations(class_id));
+    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetFieldAnnotations(ptr: jlong, field_id: jlong) -> jbyteArray
+        => |env| id_getter(env, ptr, |kit| kit.get_field_annotations(field_id));
+    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetMethodAnnotations(ptr: jlong, method_id: jlong) -> jbyteArray
+        => |env| id_getter(env, ptr, |kit| kit.get_method_annotations(method_id));
+    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetParameterNames(ptr: jlong, method_id: jlong) -> jobjectArray
+        => |env| parameter_names(env, ptr, method_id);
+    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetParameterAnnotations(ptr: jlong, method_id: jlong) -> jbyteArray
+        => |env| id_getter(env, ptr, |kit| kit.get_parameter_annotations(method_id));
+    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetMethodOpCodes(ptr: jlong, method_id: jlong) -> jintArray
+        => |env| method_op_codes(env, ptr, method_id);
     obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetCallMethods(_ptr: jlong, _encode_id: jlong) -> jbyteArray;
     obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetInvokeMethods(_ptr: jlong, _encode_id: jlong) -> jbyteArray;
-    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetMethodUsingStrings(_ptr: jlong, _encode_id: jlong) -> jobjectArray;
-    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetMethodUsingNumbers(_ptr: jlong, _encode_id: jlong) -> jbyteArray;
-    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetMethodUsingFields(_ptr: jlong, _encode_id: jlong) -> jbyteArray;
+    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetMethodUsingStrings(ptr: jlong, encode_id: jlong) -> jobjectArray
+        => |env| using_strings(env, ptr, encode_id);
+    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetMethodUsingNumbers(ptr: jlong, encode_id: jlong) -> jbyteArray
+        => |env| id_getter(env, ptr, |kit| kit.get_using_numbers(encode_id));
+    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetMethodUsingFields(ptr: jlong, encode_id: jlong) -> jbyteArray
+        => |env| id_getter(env, ptr, |kit| kit.get_using_fields(encode_id));
     obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeFieldGetMethods(_ptr: jlong, _encode_id: jlong) -> jbyteArray;
     obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeFieldPutMethods(_ptr: jlong, _encode_id: jlong) -> jbyteArray;
 }

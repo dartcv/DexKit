@@ -134,49 +134,127 @@ fn extract_skips_gaps_like_add_zip() {
     assert_eq!(images.len(), 1);
 }
 
+fn cd_offset(zip: &[u8]) -> usize {
+    let eocd = find_last(zip, *b"PK\x05\x06");
+    u32::from_le_bytes(zip[eocd + 16..eocd + 20].try_into().unwrap()) as usize
+}
+
+fn sorted_names(archive: &ZipArchive) -> Vec<String> {
+    let mut names: Vec<String> = archive.entries().map(|e| e.name().into_owned()).collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn truncated_central_directory_recovers_via_local_scan() {
+    // Archives with and without data descriptors; cut the central directory
+    // after its first 10 bytes, so no EOCD exists. (The first bytes of the
+    // central directory stay as the "next header" that terminates the last
+    // entry's data descriptor search, exactly as in the C++ scan.)
+    let mut fixtures = vec![
+        small_zip(CompressionMethod::Stored),
+        small_zip(CompressionMethod::Deflated),
+        hand_built_data_descriptor_zip(),
+        std::fs::read(demo_apk()).unwrap(),
+    ];
+    // Also a damaged EOCD (central directory size lies) and a bad local header offset.
+    let good = small_zip(CompressionMethod::Deflated);
+    let eocd = find_last(&good, *b"PK\x05\x06");
+    let mut lying_cd = good.clone();
+    patch_u32(&mut lying_cd, eocd + 12, good.len() as u32 + 1);
+    fixtures.push(lying_cd);
+    let mut bad_lfh = good.clone();
+    patch_u32(&mut bad_lfh, cd_offset(&good) + 42, good.len() as u32);
+    fixtures.push(bad_lfh);
+
+    for (n, full) in fixtures.iter().enumerate() {
+        let intact = ZipArchive::open(full);
+        // Damaged fixtures are compared against their pristine source.
+        let reference_bytes = if n >= 4 { &good } else { full };
+        let reference = ZipArchive::open(reference_bytes).expect("intact archive opens");
+        let broken: Vec<u8> = if n < 4 {
+            full[..cd_offset(full) + 10].to_vec()
+        } else {
+            drop(intact);
+            full.clone()
+        };
+        let recovered = ZipArchive::open(&broken).unwrap_or_else(|e| panic!("fixture {n}: {e}"));
+        assert_eq!(
+            sorted_names(&recovered),
+            sorted_names(&reference),
+            "fixture {n}"
+        );
+        for entry in reference.entries() {
+            let name = entry.name().into_owned();
+            let want = entry.read().unwrap();
+            let got = recovered
+                .find(&name)
+                .unwrap_or_else(|| panic!("{name} missing"));
+            let data = got
+                .read()
+                .unwrap_or_else(|e| panic!("fixture {n}: {name}: {e}"));
+            assert_eq!(data, want, "fixture {n}: {name}");
+        }
+    }
+
+    // Dex extraction over a recovered demo.apk equals the intact result.
+    let full = std::fs::read(demo_apk()).unwrap();
+    let broken = full[..cd_offset(&full) + 10].to_vec();
+    let want = extract_dex_images(Arc::new(Image::Owned(full)), 2).unwrap();
+    let got = extract_dex_images(Arc::new(Image::Owned(broken)), 2).unwrap();
+    assert!(!want.is_empty());
+    assert_eq!(got.len(), want.len());
+    for (g, w) in got.iter().zip(&want) {
+        assert_eq!(g.bytes(), w.bytes());
+    }
+}
+
 #[test]
 fn zip_with_lying_sizes_is_rejected() {
     let good = small_zip(CompressionMethod::Stored);
     ZipArchive::open(&good).expect("baseline opens");
-
-    // Central directory cut off: the EOCD record is gone.
     let eocd = find_last(&good, *b"PK\x05\x06");
-    let cd_off = u32::from_le_bytes(good[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
-    let truncated = &good[..cd_off + 10];
+    let cd_off = cd_offset(&good);
+
+    // No valid local header anywhere (first signature destroyed), central
+    // directory cut off, and a central-directory size that lies: C++ finds no
+    // entries through either path.
+    let mut garbage = good[..cd_off + 30].to_vec();
+    garbage[0] = b'X';
+    patch_u32(&mut garbage, cd_off + 24, good.len() as u32 * 2);
     assert_eq!(
-        ZipArchive::open(truncated).err(),
+        ZipArchive::open(&garbage).err(),
         Some(Error::OpenZipFileFailed)
     );
 
-    // EOCD claims a central directory larger than the file.
-    let mut lying_cd = good.clone();
-    patch_u32(&mut lying_cd, eocd + 12, good.len() as u32 + 1);
+    // Same, but the EOCD survives and claims a central directory larger than the file.
+    let mut lying_eocd = good.clone();
+    lying_eocd[0] = b'X';
+    patch_u32(&mut lying_eocd, eocd + 12, good.len() as u32 + 1);
+    patch_u32(&mut lying_eocd, cd_off + 24, good.len() as u32 * 2);
     assert_eq!(
-        ZipArchive::open(&lying_cd).err(),
+        ZipArchive::open(&lying_eocd).err(),
         Some(Error::OpenZipFileFailed)
     );
 
-    // Truncated central directory plus an uncompressed size larger than the file.
-    let mut both = good.clone();
-    let cfh = cd_off;
-    patch_u32(&mut both, cfh + 24, good.len() as u32 * 2);
-    let both = &both[..cd_off + 20];
-    assert_eq!(ZipArchive::open(both).err(), Some(Error::OpenZipFileFailed));
-
-    // Local header offset beyond the file.
-    let mut bad_lfh = good.clone();
-    patch_u32(&mut bad_lfh, cfh + 42, good.len() as u32);
+    // Pure garbage and tiny inputs.
     assert_eq!(
-        ZipArchive::open(&bad_lfh).err(),
+        ZipArchive::open(&[0xAA; 300]).err(),
         Some(Error::OpenZipFileFailed)
     );
-
-    // Not a zip at all, and empty input.
     assert_eq!(
         ZipArchive::open(b"nope").err(),
         Some(Error::OpenZipFileFailed)
     );
     assert_eq!(ZipArchive::open(&[]).err(), Some(Error::OpenZipFileFailed));
+
+    // Encrypted first local header with no usable central directory: C++ gives up.
+    let mut encrypted = good[..cd_off].to_vec();
+    encrypted[6] |= 1;
+    assert_eq!(
+        ZipArchive::open(&encrypted).err(),
+        Some(Error::OpenZipFileFailed)
+    );
 }
 
 #[test]
@@ -278,10 +356,24 @@ fn zip64_and_data_descriptor_entries_read() {
             .as_ref(),
         b"zip64 payload"
     );
-    // Same archive with a damaged locator signature must be rejected.
+    // A damaged ZIP64 locator makes the central directory unusable, but the
+    // local headers still carry the ZIP64 sizes, so the local scan recovers
+    // the entry (as C++ does).
     let mut bad = bytes.clone();
     let loc = find_last(&bad, *b"PK\x06\x07");
     bad[loc] = b'X';
+    let recovered = ZipArchive::open(&bad).unwrap();
+    assert_eq!(
+        recovered
+            .find("classes.dex")
+            .unwrap()
+            .read()
+            .unwrap()
+            .as_ref(),
+        b"zip64 payload"
+    );
+    // With the local header destroyed as well there is nothing to recover.
+    bad[0] = b'X';
     assert_eq!(ZipArchive::open(&bad).err(), Some(Error::OpenZipFileFailed));
 }
 

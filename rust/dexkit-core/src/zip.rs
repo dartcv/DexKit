@@ -44,9 +44,12 @@ const EOCD_LEN: usize = 22;
 const ZIP64_LOC_LEN: usize = 20;
 const ZIP64_EOCD_LEN: usize = 56;
 
+const SIG_DATA_DESC: u32 = 0x08074B50;
+
 const COMP_STORE: u16 = 0;
 const COMP_DEFLATE: u16 = 8;
 const FLAG_ENCRYPTED: u16 = 1;
+const FLAG_HAS_DATA_DESC: u16 = 0x0008;
 /// A deflate stream cannot expand by more than this factor.
 const MAX_DEFLATE_RATIO: u64 = 1032;
 
@@ -76,6 +79,7 @@ struct EntryMeta<'a> {
     comp_size: u64,
     uncomp_size: u64,
     data_offset: u64,
+    zip64: bool,
 }
 
 /// A parsed zip file borrowing its bytes.
@@ -94,70 +98,123 @@ pub struct ZipEntry<'a> {
 }
 
 impl<'a> ZipArchive<'a> {
-    /// Parse the central directory. Fails with `OpenZipFileFailed` when no
-    /// valid, non-empty central directory is found.
+    /// Open an archive like the C++ `ZipArchive::Open`: trust the central
+    /// directory when it yields entries, otherwise recover entries by
+    /// scanning local file headers. Fails with `OpenZipFileFailed` when
+    /// neither yields any entry.
     pub fn open(bytes: &'a [u8]) -> Result<Self> {
-        Self::parse(bytes).ok_or(Error::OpenZipFileFailed)
-    }
-
-    fn parse(bytes: &'a [u8]) -> Option<Self> {
-        let eocd = find_eocd(bytes)?;
-        let mut cd_off = u64::from(u32_at(bytes, eocd + 16)?);
-        let mut cd_len = u64::from(u32_at(bytes, eocd + 12)?);
-        let entries_on_disk = u16_at(bytes, eocd + 8)?;
-        let entries_total = u16_at(bytes, eocd + 10)?;
-        let is_zip64 = cd_off == 0xFFFF_FFFF
-            || cd_len == 0xFFFF_FFFF
-            || entries_total == 0xFFFF
-            || entries_on_disk == 0xFFFF;
-        if is_zip64 {
-            let loc = eocd.checked_sub(ZIP64_LOC_LEN)?;
-            if u32_at(bytes, loc)? != SIG_ZIP64_LOC {
-                return None;
-            }
-            let z64 = usize::try_from(u64_at(bytes, loc + 8)?).ok()?;
-            z64.checked_add(ZIP64_EOCD_LEN)
-                .filter(|&e| e <= bytes.len())?;
-            if u32_at(bytes, z64)? != SIG_ZIP64_EOCD {
-                return None;
-            }
-            cd_len = u64_at(bytes, z64 + 40)?;
-            cd_off = u64_at(bytes, z64 + 48)?;
+        let mut archive = ZipArchive {
+            bytes,
+            entries: Vec::new(),
+            index: HashMap::new(),
+        };
+        // A failed central-directory parse keeps the entries read before the
+        // failure, and the local scan then merges into them (C++ does too).
+        if archive.parse_from_central() || archive.scan_from_local() {
+            Ok(archive)
+        } else {
+            Err(Error::OpenZipFileFailed)
         }
-        Self::parse_central_directory(bytes, cd_off, cd_len)
     }
 
-    fn parse_central_directory(bytes: &'a [u8], cd_off: u64, cd_len: u64) -> Option<Self> {
-        let cd_end = cd_off
+    fn push_entry(&mut self, meta: EntryMeta<'a>) {
+        self.index.insert(meta.name, self.entries.len());
+        self.entries.push(meta);
+    }
+
+    fn parse_from_central(&mut self) -> bool {
+        let bytes = self.bytes;
+        let Some(eocd) = find_eocd(bytes) else {
+            return false;
+        };
+        let (Some(cd_off32), Some(cd_len32), Some(on_disk), Some(total)) = (
+            u32_at(bytes, eocd + 16),
+            u32_at(bytes, eocd + 12),
+            u16_at(bytes, eocd + 8),
+            u16_at(bytes, eocd + 10),
+        ) else {
+            return false;
+        };
+        let (mut cd_off, mut cd_len) = (u64::from(cd_off32), u64::from(cd_len32));
+        let is_zip64 = cd_off32 == 0xFFFF_FFFF
+            || cd_len32 == 0xFFFF_FFFF
+            || total == 0xFFFF
+            || on_disk == 0xFFFF;
+        if is_zip64 {
+            let z64 = eocd
+                .checked_sub(ZIP64_LOC_LEN)
+                .filter(|&loc| u32_at(bytes, loc) == Some(SIG_ZIP64_LOC))
+                .and_then(|loc| u64_at(bytes, loc + 8))
+                .and_then(|off| usize::try_from(off).ok())
+                .filter(|&off| {
+                    off.checked_add(ZIP64_EOCD_LEN)
+                        .is_some_and(|e| e <= bytes.len())
+                })
+                .filter(|&off| u32_at(bytes, off) == Some(SIG_ZIP64_EOCD));
+            let Some(z64) = z64 else { return false };
+            let (Some(len), Some(off)) = (u64_at(bytes, z64 + 40), u64_at(bytes, z64 + 48)) else {
+                return false;
+            };
+            cd_len = len;
+            cd_off = off;
+        }
+        self.parse_central_directory(cd_off, cd_len)
+    }
+
+    fn parse_central_directory(&mut self, cd_off: u64, cd_len: u64) -> bool {
+        let bytes = self.bytes;
+        let Some(cd_end) = cd_off
             .checked_add(cd_len)
-            .filter(|&e| e <= bytes.len() as u64)?;
+            .filter(|&e| e <= bytes.len() as u64)
+        else {
+            return false;
+        };
         let (mut p, end) = (cd_off as usize, cd_end as usize);
-        let mut entries = Vec::new();
-        let mut index = HashMap::new();
+        self.entries.clear();
+        self.index.clear();
         while p.checked_add(CFR_LEN).is_some_and(|e| e <= end) {
-            if u32_at(bytes, p)? != SIG_CFR {
+            if u32_at(bytes, p) != Some(SIG_CFR) {
                 break;
             }
-            let name_len = usize::from(u16_at(bytes, p + 28)?);
-            let extra_len = usize::from(u16_at(bytes, p + 30)?);
-            let cmt_len = usize::from(u16_at(bytes, p + 32)?);
+            // All reads below are inside `p..p + CFR_LEN`, which is in bounds.
+            let (Some(name_len), Some(extra_len), Some(cmt_len)) = (
+                u16_at(bytes, p + 28),
+                u16_at(bytes, p + 30),
+                u16_at(bytes, p + 32),
+            ) else {
+                return false;
+            };
+            let (name_len, extra_len, cmt_len) = (
+                usize::from(name_len),
+                usize::from(extra_len),
+                usize::from(cmt_len),
+            );
             let hdr_total = CFR_LEN + name_len + extra_len + cmt_len;
-            if p.checked_add(hdr_total)? > end {
-                return None;
+            if p.checked_add(hdr_total).is_none_or(|e| e > end) {
+                return false;
             }
-            let name = bytes.get(p + CFR_LEN..p + CFR_LEN + name_len)?;
-            let extra = bytes.get(p + CFR_LEN + name_len..p + CFR_LEN + name_len + extra_len)?;
-            let comp32 = u32_at(bytes, p + 20)?;
-            let uncomp32 = u32_at(bytes, p + 24)?;
-            let lfh32 = u32_at(bytes, p + 42)?;
+            let name = &bytes[p + CFR_LEN..p + CFR_LEN + name_len];
+            let extra = &bytes[p + CFR_LEN + name_len..p + CFR_LEN + name_len + extra_len];
+            let (Some(comp32), Some(uncomp32), Some(lfh32), Some(flags), Some(method)) = (
+                u32_at(bytes, p + 20),
+                u32_at(bytes, p + 24),
+                u32_at(bytes, p + 42),
+                u16_at(bytes, p + 8),
+                u16_at(bytes, p + 10),
+            ) else {
+                return false;
+            };
             let mut comp_size = u64::from(comp32);
             let mut uncomp_size = u64::from(uncomp32);
             let mut lfh_offset = u64::from(lfh32);
+            let mut zip64 = false;
 
             let mut ex = 0usize;
             while ex + 4 <= extra.len() {
-                let tag = u16_at(extra, ex)?;
-                let xlen = usize::from(u16_at(extra, ex + 2)?);
+                let (Some(tag), Some(xlen)) = (u16_at(extra, ex), u16_at(extra, ex + 2)) else {
+                    break;
+                };
+                let xlen = usize::from(xlen);
                 ex += 4;
                 if ex + xlen > extra.len() {
                     break;
@@ -166,50 +223,199 @@ impl<'a> ZipArchive<'a> {
                     let field = &extra[ex..ex + xlen];
                     let mut q = 0usize;
                     if uncomp32 == 0xFFFF_FFFF && q + 8 <= field.len() {
-                        uncomp_size = u64_at(field, q)?;
+                        uncomp_size = u64_at(field, q).unwrap_or(uncomp_size);
                         q += 8;
+                        zip64 = true;
                     }
                     if comp32 == 0xFFFF_FFFF && q + 8 <= field.len() {
-                        comp_size = u64_at(field, q)?;
+                        comp_size = u64_at(field, q).unwrap_or(comp_size);
                         q += 8;
+                        zip64 = true;
                     }
                     if lfh32 == 0xFFFF_FFFF && q + 8 <= field.len() {
-                        lfh_offset = u64_at(field, q)?;
+                        lfh_offset = u64_at(field, q).unwrap_or(lfh_offset);
+                        zip64 = true;
                     }
                 }
                 ex += xlen;
             }
 
-            let lfh = usize::try_from(lfh_offset).ok()?;
-            if lfh.checked_add(LFH_LEN)? > bytes.len() || u32_at(bytes, lfh)? != SIG_LOCAL_FILE {
-                return None;
+            let Some(lfh) = usize::try_from(lfh_offset)
+                .ok()
+                .filter(|&l| l.checked_add(LFH_LEN).is_some_and(|e| e <= bytes.len()))
+            else {
+                return false;
+            };
+            if u32_at(bytes, lfh) != Some(SIG_LOCAL_FILE) {
+                return false;
             }
-            let lname = usize::from(u16_at(bytes, lfh + 26)?);
-            let lextra = usize::from(u16_at(bytes, lfh + 28)?);
-            let data_offset = lfh.checked_add(LFH_LEN + lname + lextra)?;
-            if data_offset > bytes.len() {
-                return None;
-            }
+            let (Some(lname), Some(lextra)) = (u16_at(bytes, lfh + 26), u16_at(bytes, lfh + 28))
+            else {
+                return false;
+            };
+            let Some(data_offset) = lfh
+                .checked_add(LFH_LEN + usize::from(lname) + usize::from(lextra))
+                .filter(|&d| d <= bytes.len())
+            else {
+                return false;
+            };
 
-            index.insert(name, entries.len());
-            entries.push(EntryMeta {
+            self.push_entry(EntryMeta {
                 name,
-                method: u16_at(bytes, p + 10)?,
-                flags: u16_at(bytes, p + 8)?,
+                method,
+                flags,
                 comp_size,
                 uncomp_size,
                 data_offset: data_offset as u64,
+                zip64,
             });
             p += hdr_total;
         }
-        if entries.is_empty() {
+        !self.entries.is_empty()
+    }
+
+    /// Recover entries by walking local file headers (port of `scan_from_local`).
+    fn scan_from_local(&mut self) -> bool {
+        let bytes = self.bytes;
+        let mut off = 0usize;
+        while off.checked_add(LFH_LEN).is_some_and(|e| e <= bytes.len()) {
+            if u32_at(bytes, off) != Some(SIG_LOCAL_FILE) {
+                break;
+            }
+            let (Some(flags), Some(method), Some(comp32), Some(uncomp32), Some(nlen), Some(elen)) = (
+                u16_at(bytes, off + 6),
+                u16_at(bytes, off + 8),
+                u32_at(bytes, off + 18),
+                u32_at(bytes, off + 22),
+                u16_at(bytes, off + 26),
+                u16_at(bytes, off + 28),
+            ) else {
+                break;
+            };
+            // Android does not support encrypted entries.
+            if flags & FLAG_ENCRYPTED != 0 {
+                return false;
+            }
+            let (nlen, elen) = (usize::from(nlen), usize::from(elen));
+            let name_start = off + LFH_LEN;
+            let data_off = name_start + nlen + elen;
+            if data_off > bytes.len() {
+                return false;
+            }
+            let mut e = EntryMeta {
+                name: &bytes[name_start..name_start + nlen],
+                method,
+                flags,
+                comp_size: u64::from(comp32),
+                uncomp_size: u64::from(uncomp32),
+                data_offset: data_off as u64,
+                zip64: false,
+            };
+            parse_lfh_extra(
+                &bytes[name_start + nlen..data_off],
+                comp32,
+                uncomp32,
+                &mut e,
+            );
+
+            let need_dd = flags & FLAG_HAS_DATA_DESC != 0 || e.comp_size == 0 || e.uncomp_size == 0;
+            let advance = if need_dd {
+                match self.parse_data_descriptor_after(data_off, &mut e) {
+                    Some(advance) => advance,
+                    None => break,
+                }
+            } else {
+                e.comp_size
+            };
+
+            match self.index.get(e.name) {
+                Some(&i) => {
+                    let tgt = &mut self.entries[i];
+                    if need_dd {
+                        tgt.comp_size = e.comp_size;
+                        tgt.uncomp_size = e.uncomp_size;
+                        tgt.zip64 |= e.zip64;
+                    }
+                    tgt.data_offset = e.data_offset;
+                    tgt.flags = e.flags;
+                    tgt.method = e.method;
+                }
+                None => self.push_entry(e),
+            }
+
+            match u64::try_from(data_off)
+                .ok()
+                .and_then(|d| d.checked_add(advance))
+                .and_then(|o| usize::try_from(o).ok())
+            {
+                Some(next) => off = next,
+                None => break,
+            }
+        }
+        !self.entries.is_empty()
+    }
+
+    /// Port of `parse_data_descriptor_after`: find the next header after the
+    /// entry data and validate the descriptor in front of it. Returns the
+    /// number of bytes (data plus descriptor) to advance. When no descriptor
+    /// validates, C++ returns `!entries.empty()` with advance 0.
+    fn parse_data_descriptor_after(&self, data_off: usize, e: &mut EntryMeta<'a>) -> Option<u64> {
+        if e.method != COMP_STORE && e.method != COMP_DEFLATE {
             return None;
         }
-        Some(ZipArchive {
-            bytes,
-            entries,
-            index,
-        })
+        let bytes = self.bytes;
+        let dd_body: usize = if e.zip64 { 4 + 8 + 8 } else { 4 + 4 + 4 };
+        let is_next_header = |p: usize| {
+            matches!(
+                u32_at(bytes, p),
+                Some(SIG_LOCAL_FILE | SIG_CFR | SIG_EOCD | SIG_ZIP64_LOC)
+            )
+        };
+        let validate = |next: usize, e: &mut EntryMeta<'a>| -> Option<u64> {
+            if next < data_off || next - data_off < dd_body {
+                return None;
+            }
+            let mut dd_start = next - dd_body;
+            let mut with_sig = false;
+            if dd_start >= data_off + 4 && u32_at(bytes, dd_start - 4) == Some(SIG_DATA_DESC) {
+                with_sig = true;
+                dd_start -= 4;
+            }
+            let mut q = dd_start + if with_sig { 4 } else { 0 };
+            let crc_end = q + 4;
+            let _crc = u32_at(bytes, q)?;
+            q = crc_end;
+            let (comp, uncomp) = if e.zip64 {
+                (u64_at(bytes, q)?, u64_at(bytes, q + 8)?)
+            } else {
+                (
+                    u64::from(u32_at(bytes, q)?),
+                    u64::from(u32_at(bytes, q + 4)?),
+                )
+            };
+            let data_len = (dd_start - data_off) as u64;
+            if e.method == COMP_STORE {
+                if !(comp == uncomp && comp == data_len) {
+                    return None;
+                }
+            } else if comp != data_len {
+                return None;
+            }
+            e.comp_size = comp;
+            e.uncomp_size = uncomp;
+            Some(data_len + (dd_body + if with_sig { 4 } else { 0 }) as u64)
+        };
+        let mut scan = data_off;
+        while scan.checked_add(4).is_some_and(|e| e <= bytes.len()) {
+            if is_next_header(scan) {
+                if let Some(advance) = validate(scan, e) {
+                    return Some(advance);
+                }
+            }
+            scan += 1;
+        }
+        // C++ reports success (without advancing) when other entries exist.
+        (!self.entries.is_empty()).then_some(0)
     }
 
     /// All entries in central-directory order.
@@ -227,6 +433,41 @@ impl<'a> ZipArchive<'a> {
             bytes: self.bytes,
             meta: self.entries[i],
         })
+    }
+}
+
+/// Port of `parse_lfh_extra`: ZIP64 sizes in the local header extra field.
+fn parse_lfh_extra(extra: &[u8], comp32: u32, uncomp32: u32, e: &mut EntryMeta<'_>) {
+    let mut ex = 0usize;
+    loop {
+        if extra.len() - ex < 4 {
+            break;
+        }
+        let (Some(tag), Some(xlen)) = (u16_at(extra, ex), u16_at(extra, ex + 2)) else {
+            break;
+        };
+        let xlen = usize::from(xlen);
+        ex += 4;
+        if xlen > extra.len() - ex {
+            break;
+        }
+        if tag == 0x0001 {
+            let field = &extra[ex..ex + xlen];
+            let mut q = 0usize;
+            if uncomp32 == 0xFFFF_FFFF && q + 8 <= field.len() {
+                e.uncomp_size = u64_at(field, q).unwrap_or(e.uncomp_size);
+                q += 8;
+                e.zip64 = true;
+            }
+            if comp32 == 0xFFFF_FFFF && q + 8 <= field.len() {
+                e.comp_size = u64_at(field, q).unwrap_or(e.comp_size);
+                e.zip64 = true;
+            }
+        }
+        ex += xlen;
+        if ex == extra.len() {
+            break;
+        }
     }
 }
 
@@ -340,8 +581,11 @@ fn extract_one(img: &Arc<Image>, entry: &ZipEntry<'_>) -> Option<Image> {
 
 /// Extract `classes.dex`, `classes2.dex`, ... in index order, stopping at the
 /// first missing index (like `DexKit::AddZip`). Entries that cannot be
-/// extracted (empty, encrypted, corrupt) are skipped, as the C++ core leaves
-/// them out. `unzip_threads == 0` selects the available parallelism.
+/// extracted (empty, encrypted, corrupt) are left out. In C++ such an entry
+/// leaves a null slot in `images`, and `ParseLogicalDexOffsets(null)` yields no
+/// dex items, so it consumes no dex id: dex ids come from `dex_items`, not from
+/// the image index. Compacting the returned Vec therefore gives the same dex
+/// ids as C++. `unzip_threads == 0` selects the available parallelism.
 pub fn extract_dex_images(img: Arc<Image>, unzip_threads: usize) -> Result<Vec<Image>> {
     let archive = ZipArchive::open(img.bytes())?;
     let mut entries = Vec::new();

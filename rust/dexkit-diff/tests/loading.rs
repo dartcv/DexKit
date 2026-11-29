@@ -344,6 +344,10 @@ fn broken_v41_containers_by_path_fail_like_cpp() {
         ("B container_size", |c, b| put_u32(c, b + 0x70, 0x1000)),
         ("A container_size", |c, _| put_u32(c, 0x70, 0x1000)),
         ("B magic", |c, b| c[b..b + 4].copy_from_slice(b"cdex")),
+        // Only the version tells this header from a valid one.
+        ("B version 42", |c, b| {
+            c[b..b + 8].copy_from_slice(b"dex\n042\0")
+        }),
         ("B header_size", |c, b| put_u32(c, b + 36, 0x70)),
         ("B file_size beyond file", |c, b| put_u32(c, b + 32, 0x1000)),
     ];

@@ -27,14 +27,14 @@
 //! - random batches;
 //! - keywords that normalize to the empty text, whose C++ automaton hits are observable.
 //!
-//! Every query runs as both operations and in two passes over one pair of engines, with C++ and
-//! Rust on 1 thread and then on N. Only the first query is cold (both cores build the
-//! string table and the inverted index of every dex for it); `cold_engines_match_cpp` runs
-//! queries on engines that have run nothing before. A batch has one task per dex, so
-//! only APKs with several run in parallel: the (small) multi-dex fixture, and the five dex
-//! files of `parallel_tasks_match_cpp`, whose tasks are made to overlap. A scope with an empty
-//! exclude list filters nothing but takes the scanning path, so the
-//! inverted index path and the scan are both diffed.
+//! Every query runs as both operations, with C++ and Rust on 1 thread and then on N, in two
+//! passes over one pair of engines. Only the first query is cold (both cores build the string
+//! table and the inverted index of every dex for it). Two tests differ: `cold_engines_match_cpp`
+//! runs every query once, on engines that have run nothing before, and
+//! `parallel_tasks_match_cpp` makes one pass over five dex files whose tasks are made to overlap
+//! (a batch has one task per dex, so only APKs with several run in parallel). A scope with an
+//! empty exclude list filters nothing but takes the scanning path, so the inverted index path
+//! and the scan are both diffed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

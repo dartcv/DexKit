@@ -28,13 +28,16 @@
 //! - keywords that normalize to the empty text, whose C++ automaton hits are observable.
 //!
 //! Every query runs as both operations and twice per engine (before and after the inverted
-//! index exists), with C++ and Rust on 1 thread and then on N, Rust genuinely in parallel. A
-//! scope with an empty exclude list filters nothing but takes the scanning path, so the
+//! index exists), with C++ and Rust on 1 thread and then on N. A batch has one task per dex, so
+//! only APKs with several run in parallel: the (small) multi-dex fixture, and the five dex
+//! files of `parallel_tasks_match_cpp`, whose tasks are made to overlap. A scope with an empty
+//! exclude list filters nothing but takes the scanning path, so the
 //! inverted index path and the scan are both diffed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
 
 use dexkit_core::exec::{Executor, Job, ScopedExecutor};
 use dexkit_core::index::encode_id;
@@ -1446,6 +1449,84 @@ fn duplicate_classes_match_cpp() {
         let doubled: Vec<_> = single.into_iter().map(|(k, n)| (k, 2 * n)).collect();
         assert_eq!(twice, doubled, "{}", op.name());
     }
+}
+
+// ---- parallel tasks --------------------------------------------------------------------------
+
+/// Runs every job on its own thread, all released together, and counts the jobs of the largest
+/// call: unlike a pool, it cannot end up running them one after the other.
+#[derive(Default)]
+struct Together {
+    most: AtomicUsize,
+}
+
+impl Executor for Together {
+    fn should_skip(&self) -> bool {
+        false
+    }
+    fn execute<'scope>(&self, jobs: Vec<Job<'scope>>) {
+        self.most.fetch_max(jobs.len(), Ordering::SeqCst);
+        let barrier = &Barrier::new(jobs.len());
+        std::thread::scope(|s| {
+            for job in jobs {
+                s.spawn(move || {
+                    barrier.wait();
+                    job();
+                });
+            }
+        });
+    }
+}
+
+/// A batch has one task per dex and the demo APK has one dex, so no thread setting runs its
+/// batches in parallel. Here the demo dex is loaded twice around the multi-dex ones: five tasks,
+/// two of them large, that Rust runs at the same time, cold and warm, against C++ on 1 and on N
+/// threads.
+#[test]
+fn parallel_tasks_match_cpp() {
+    let demo = dex_files(&demo_apk());
+    let multidex = dex_files(&multidex_apk());
+    let images: Vec<&[u8]> = demo
+        .iter()
+        .chain(&multidex)
+        .chain(&demo)
+        .map(Vec::as_slice)
+        .collect();
+    assert_eq!(images.len(), 5);
+    let mut tally = Tally::default();
+    for t in [1, threads()] {
+        let cpp = CppBackend::open_images(&images).expect("C++ loads");
+        let rust = RustBackend::open_images(&images).expect("Rust loads");
+        cpp.set_thread_num(t);
+        let exec = Arc::new(Together::default());
+        rust.kit().set_test_executor(Some(exec.clone()));
+        let mut cases = Vec::new();
+        for (scope_label, scope) in scopes(&rust, &DEMO) {
+            if ["none", "scan", "search", "in_classes", "in_methods"].contains(&scope_label) {
+                for (label, groups) in groups(&DEMO) {
+                    cases.push(case(format!("{label} / {scope_label}"), &scope, groups));
+                }
+            }
+        }
+        for (text, ty) in [("$", T::SimilarRegex), ("^$", T::SimilarRegex)] {
+            let texts = [(DEMO.equal, T::Contains, false), (text, ty, false)];
+            for (label, scope) in &scopes(&rust, &DEMO)[..2] {
+                let groups = vec![group("k", &texts), group("l", &texts[1..])];
+                cases.push(case(format!("{text} / {label}"), scope, groups));
+            }
+        }
+        for pass in ["cold", "warm"] {
+            for c in &cases {
+                for op in OPS {
+                    let setting = format!("cpp={t}/{pass}");
+                    diff_one("five", &cpp, &rust, op, c, &setting, &mut tally);
+                }
+            }
+        }
+        assert_eq!(exec.most.load(Ordering::SeqCst), 5, "tasks of one query");
+    }
+    tally.report("parallel");
+    tally.floor(4, &[("five", [(288, 24638), (284, 50785)])]);
 }
 
 // ---- executors -------------------------------------------------------------------------------

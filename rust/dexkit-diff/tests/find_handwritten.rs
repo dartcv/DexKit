@@ -28,14 +28,16 @@
 //!
 //! Every query runs twice per engine (cold, then with the inverted string index and the
 //! cross-ref tables built), at 1 and at N threads on both cores. `find_first` must pick the
-//! same single result.
+//! same single result (see `FIND_FIRST_RACES` for the one thing multi-threaded C++ varies in).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use dexkit_core::index::encode_id;
 use dexkit_core::schema::*;
-use dexkit_diff::{assert_same, demo_apk, multidex_apk, Backend, CppBackend, Op, RustBackend};
+use dexkit_diff::{
+    assert_same, demo_apk, multidex_apk, Backend, CppBackend, Op, RustBackend, Value,
+};
 use flatbuffers::{FlatBufferBuilder, ForwardsUOffset, Vector, WIPOffset};
 
 type B<'a> = FlatBufferBuilder<'a>;
@@ -1303,10 +1305,31 @@ fn without_find_first(op: Op, bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// `find_first`: Rust picks the first match in result order, which is what C++ picks on one
-/// thread, so there the results must be the same. On N threads C++ picks whichever task
-/// requests the early exit first, which is a match but not always the first one: Rust must
-/// still return the first row of the full C++ result, and C++ some row of it.
+/// The only `find_first` queries whose multi-threaded C++ result varies from run to run (see
+/// `cpp_find_first_race_evidence`): they scan several tasks and have matches in more than one,
+/// and whichever task matches first stops the others. Every other `find_first` query is
+/// compared strictly at every thread count. (`UNORDERED_OPS` cannot express this: it reorders
+/// the rows of a list, while here the one row is another row.)
+const FIND_FIRST_RACES: &[&str] = &[
+    "class: find_first all",
+    "method: find_first void",
+    "field: find_first name",
+];
+
+/// The rows of a decoded find result.
+fn decoded_rows(op: Op, bytes: &[u8]) -> Vec<Value> {
+    match dexkit_diff::normalize::decode(op, bytes).expect("decodes") {
+        Value::Table(t) => match t.into_values().next() {
+            Some(Value::List(rows)) => rows,
+            other => panic!("not a row list: {other:?}"),
+        },
+        other => panic!("not a table: {other:?}"),
+    }
+}
+
+/// `find_first`: at any thread count Rust returns exactly what single-threaded C++ returns.
+/// Multi-threaded C++ must return that too, except for [`FIND_FIRST_RACES`], where it must
+/// return one of the rows of its own full result.
 fn check_find_first(
     cpp: &CppBackend,
     cpp_threads: u32,
@@ -1324,23 +1347,54 @@ fn check_find_first(
         assert_same(q.op, &q.bytes, c, r);
         return;
     }
-    let full_query = without_find_first(q.op, &q.bytes);
-    let full = cpp.try_query(q.op, &full_query).expect("C++ full query");
-    let full_rows = row_ids(q.op, &full);
-    let (rust_row, cpp_row) = (row_ids(q.op, r), row_ids(q.op, c));
-    assert_eq!(
-        rust_row,
-        full_rows.first().copied().into_iter().collect::<Vec<_>>(),
-        "{}: Rust find_first is not the first match",
-        q.label
-    );
+    cpp.set_thread_num(1);
+    let serial = cpp.try_query(q.op, &q.bytes).expect("C++ query");
+    cpp.set_thread_num(cpp_threads);
+    assert_same(q.op, &q.bytes, &serial, r);
+    if !FIND_FIRST_RACES.contains(&q.label.as_str()) {
+        assert_same(q.op, &q.bytes, c, r);
+        return;
+    }
+    let full = cpp
+        .try_query(q.op, &without_find_first(q.op, &q.bytes))
+        .expect("C++ full query");
+    let full = decoded_rows(q.op, &full);
+    let picked = decoded_rows(q.op, c);
     assert!(
-        cpp_row.iter().all(|row| full_rows.contains(row)),
-        "{}: C++ find_first {cpp_row:?} is not a match",
+        picked.len() == 1 && full.contains(&picked[0]),
+        "{}: C++ find_first {picked:?} is not one of its own matches",
         q.label
     );
-    if cpp_row != rust_row {
+    if row_ids(q.op, c) != row_ids(q.op, r) {
         tally.find_first_diverged.push(q.label.clone());
+    }
+}
+
+/// Why `FIND_FIRST_RACES` exists: prints how often each `find_first` result of multi-threaded
+/// C++ occurs. Asserts what the list relies on: one thread never varies, and a query outside
+/// the list never does.
+#[test]
+fn cpp_find_first_race_evidence() {
+    for (apk, path, names) in [
+        ("demo", demo_apk(), &DEMO),
+        ("multidex", multidex_apk(), &MULTIDEX),
+    ] {
+        let corpus = generated_corpus(names, &samples(&RustBackend::open(&path)));
+        for n in [1, 2, 4, threads()] {
+            let cpp = CppBackend::open(&path);
+            cpp.set_thread_num(n);
+            for q in corpus.0.iter().filter(|q| q.find_first) {
+                let mut seen: BTreeMap<Vec<(u32, u32)>, usize> = BTreeMap::new();
+                for _ in 0..200 {
+                    let c = cpp.try_query(q.op, &q.bytes).expect("C++ query");
+                    *seen.entry(row_ids(q.op, &c)).or_default() += 1;
+                }
+                println!("find_first {apk} threads={n} {}: {seen:?}", q.label);
+                if n == 1 || !FIND_FIRST_RACES.contains(&q.label.as_str()) {
+                    assert_eq!(seen.len(), 1, "{apk} threads={n} {}", q.label);
+                }
+            }
+        }
     }
 }
 
@@ -1400,7 +1454,13 @@ fn root_string_prefilter_changes_no_result() {
     let mut routes = std::collections::BTreeSet::new();
     let mut compared = 0;
     for (path, names) in [(demo_apk(), &DEMO), (multidex_apk(), &MULTIDEX)] {
-        let corpus = generated_corpus(names, &samples(&RustBackend::open(&path)));
+        let ids = samples(&RustBackend::open(&path));
+        let mut corpus = generated_corpus(names, &ids);
+        if names.pkg == MULTIDEX.pkg {
+            // Cheap to reload per query: also the composite shapes and random scopes.
+            corpus.0.extend(composite_corpus(names).0);
+            corpus.0.extend(random_corpus(names, &ids, 400, 0xD1B5).0);
+        }
         for q in &corpus.0 {
             // Fresh engines per query: each query plans on a cold, then on a built index.
             let on = RustBackend::open(&path);
@@ -1687,4 +1747,328 @@ fn composite_using_strings_match_cpp() {
         diff_corpus(apk, &path, |_| composite_corpus(names), &mut tally);
     }
     tally.report();
+}
+
+// ---- random queries --------------------------------------------------------------------------
+
+/// A small deterministic generator (xorshift64*).
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % n
+    }
+    fn chance(&mut self, percent: usize) -> bool {
+        self.next(100) < percent
+    }
+    fn pick<T: Copy>(&mut self, xs: &[T]) -> T {
+        xs[self.next(xs.len())]
+    }
+}
+
+/// A random `using_strings` list. An empty text is only used as `Equal` (C++ `DEXKIT_CHECK`s
+/// it) and a regex never normalizes to one.
+fn random_texts(r: &mut Rng, n: &'static Names) -> Vec<Text> {
+    use StringMatchType as T;
+    (0..1 + r.next(3))
+        .map(|_| {
+            let text = r.pick(&[n.contains, n.equal, n.prefix, n.icase, "", "zz-none", "e"]);
+            let ty = match text {
+                "" => T::Equal,
+                _ => r.pick(&[
+                    T::Contains,
+                    T::StartWith,
+                    T::EndWith,
+                    T::Equal,
+                    T::SimilarRegex,
+                ]),
+            };
+            (text, ty, r.chance(40))
+        })
+        .collect()
+}
+
+/// `count` random queries: every scope field, `using_strings` (every type and case flag),
+/// names, declared classes and composites, in every combination.
+fn random_corpus(n: &'static Names, ids: &Samples, count: usize, seed: u64) -> Corpus {
+    let mut r = Rng(seed);
+    let mut c = Corpus::default();
+    let pkgs = [n.pkg, n.sub_pkg, n.exclude, n.case_pkg, "", "no.such.pkg"];
+    for i in 0..count {
+        let search = [r.pick(&pkgs), r.pick(&pkgs)];
+        let exclude = [r.pick(&pkgs)];
+        let wide = [n.pkg];
+        let kind = r.next(3);
+        let members = [&ids.methods, &ids.methods, &ids.fields][kind];
+        let s = Scope {
+            search: match r.next(6) {
+                0 => Some(&search[..]),
+                1 => Some(&wide[..]),
+                _ => None,
+            },
+            exclude: r.chance(30).then_some(&exclude[..]),
+            ignore_case: r.chance(30),
+            in_classes: r.chance(15).then_some(&ids.classes[..]),
+            in_members: r.chance(15).then_some(&members[..]),
+            find_first: r.chance(15),
+        };
+        let texts = random_texts(&mut r, n);
+        let has_texts = r.chance(80);
+        let name = r.pick(&[
+            None,
+            None,
+            None,
+            None,
+            Some(n.method),
+            Some(n.class),
+            Some("e"),
+        ]);
+        let name_type = r.pick(&[StringMatchType::Equal, StringMatchType::Contains]);
+        let icase = r.chance(25);
+        let composite = r.pick(&["", "", "any", "all", "none"]);
+        let owner = r.chance(20);
+        c.add(format!("random {seed:x}/{i}"), |b| match kind {
+            0 => {
+                let using_strings = has_texts.then(|| strings(b, &texts));
+                let class_name = name.map(|v| sm(b, v, name_type, icase));
+                let child = {
+                    let using_strings = Some(strings(b, &texts));
+                    class(
+                        b,
+                        ClassMatcherArgs {
+                            using_strings,
+                            ..Default::default()
+                        },
+                    )
+                };
+                let empty = class(b, ClassMatcherArgs::default());
+                let super_class = owner.then(|| named(b, n.super_class));
+                let list = b.create_vector(&[child, empty]);
+                let one = b.create_vector(&[child]);
+                let m = class(
+                    b,
+                    ClassMatcherArgs {
+                        using_strings,
+                        class_name,
+                        super_class,
+                        any_of: (composite == "any").then_some(list),
+                        all_of: (composite == "all").then_some(one),
+                        none_of: (composite == "none").then_some(one),
+                        ..Default::default()
+                    },
+                );
+                find_class(b, &s, Some(m))
+            }
+            1 => {
+                let using_strings = has_texts.then(|| strings(b, &texts));
+                let method_name = name.map(|v| sm(b, v, name_type, icase));
+                let child = {
+                    let using_strings = Some(strings(b, &texts));
+                    method(
+                        b,
+                        MethodMatcherArgs {
+                            using_strings,
+                            ..Default::default()
+                        },
+                    )
+                };
+                let declaring_class = owner.then(|| named(b, n.class));
+                let one = b.create_vector(&[child]);
+                let m = method(
+                    b,
+                    MethodMatcherArgs {
+                        using_strings,
+                        method_name,
+                        declaring_class,
+                        any_of: (composite == "any").then_some(one),
+                        all_of: (composite == "all").then_some(one),
+                        none_of: (composite == "none").then_some(one),
+                        ..Default::default()
+                    },
+                );
+                find_method(b, &s, Some(m))
+            }
+            _ => {
+                let field_name = name.map(|v| sm(b, v, name_type, icase));
+                let type_class = owner.then(|| named(b, n.field_type));
+                let declaring_class = r_owner(b, owner && !icase, n.class);
+                let child = field(
+                    b,
+                    FieldMatcherArgs {
+                        type_class,
+                        ..Default::default()
+                    },
+                );
+                let one = b.create_vector(&[child]);
+                let m = field(
+                    b,
+                    FieldMatcherArgs {
+                        field_name,
+                        declaring_class,
+                        any_of: (composite == "any").then_some(one),
+                        all_of: (composite == "all").then_some(one),
+                        none_of: (composite == "none").then_some(one),
+                        ..Default::default()
+                    },
+                );
+                find_field(b, &s, Some(m))
+            }
+        });
+    }
+    c
+}
+
+fn r_owner<'a>(b: &mut B<'a>, set: bool, name: &str) -> Option<WIPOffset<ClassMatcher<'a>>> {
+    set.then(|| named(b, name))
+}
+
+/// Random queries, on one thread and on N. `find_first` runs on one thread only: with more,
+/// C++ varies (see `FIND_FIRST_RACES`), and any of these queries may be such a query.
+#[test]
+fn random_queries_match_cpp() {
+    for (apk, path, names, count) in [
+        ("demo", demo_apk(), &DEMO, 150),
+        ("multidex", multidex_apk(), &MULTIDEX, 1500),
+    ] {
+        let n = threads();
+        for t in [1, n] {
+            let cpp = CppBackend::open(&path);
+            let rust = RustBackend::open(&path);
+            cpp.set_thread_num(t);
+            rust.set_thread_num(t);
+            let corpus = random_corpus(names, &samples(&rust), count, 0x9E37_79B9_7F4A_7C15);
+            let (mut compared, mut non_empty) = (0, 0);
+            for q in &corpus.0 {
+                if q.find_first {
+                    cpp.set_thread_num(1);
+                }
+                let c = cpp.try_query(q.op, &q.bytes).expect("C++ query");
+                cpp.set_thread_num(t);
+                assert_same(q.op, &q.bytes, &c, &rust.query(q.op, &q.bytes));
+                compared += 1;
+                non_empty += usize::from(rows(q.op, &c) > 0);
+            }
+            println!("find[random {apk} threads={t}]: {compared} compared, {non_empty} non-empty");
+            assert!(
+                non_empty * 5 > compared,
+                "too few non-empty results to mean anything"
+            );
+        }
+    }
+}
+
+// ---- duplicate classes -----------------------------------------------------------------------
+
+/// The dex files of the multi-dex fixture, every one loaded twice. Every class is then defined
+/// in two dex files: find_class returns both, find_method and find_field each member once, from
+/// the lower dex id. (Which dex *declares* such a class is nondeterministic in C++, R30, so
+/// only queries that do not depend on it are diffed.)
+#[test]
+fn duplicate_classes_match_cpp() {
+    use std::io::Read;
+    let file = std::fs::File::open(multidex_apk()).expect("fixture");
+    let mut zip = zip::ZipArchive::new(file).expect("zip");
+    let mut dexes: Vec<Vec<u8>> = Vec::new();
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i).expect("entry");
+        if f.name().ends_with(".dex") {
+            let mut bytes = Vec::new();
+            f.read_to_end(&mut bytes).expect("read");
+            dexes.push(bytes);
+        }
+    }
+    let images: Vec<&[u8]> = dexes.iter().chain(&dexes).map(|d| d.as_slice()).collect();
+    let n = &MULTIDEX;
+    let mut dup_rows = 0;
+    for t in [1, threads()] {
+        let cpp = CppBackend::open_images(&images).expect("C++ loads");
+        let rust = RustBackend::open_images(&images).expect("Rust loads");
+        cpp.set_thread_num(t);
+        rust.set_thread_num(t);
+        let (none, texts) = (
+            Scope::default(),
+            [(n.contains, StringMatchType::Contains, false)],
+        );
+        let pkg = [n.pkg];
+        let in_pkg = Scope {
+            search: Some(&pkg),
+            ..Default::default()
+        };
+        let mut c = Corpus::default();
+        c.add("class all", |b| find_class(b, &none, None));
+        c.add("class in package", |b| find_class(b, &in_pkg, None));
+        c.add("class strings", |b| {
+            let using_strings = Some(strings(b, &texts));
+            let m = class(
+                b,
+                ClassMatcherArgs {
+                    using_strings,
+                    ..Default::default()
+                },
+            );
+            find_class(b, &none, Some(m))
+        });
+        c.add("method all", |b| find_method(b, &none, None));
+        c.add("method in package", |b| find_method(b, &in_pkg, None));
+        c.add("field all", |b| find_field(b, &none, None));
+        for q in &c.0 {
+            let c = cpp.try_query(q.op, &q.bytes).expect("C++ query");
+            assert_same(q.op, &q.bytes, &c, &rust.query(q.op, &q.bytes));
+            if q.label == "class all" {
+                dup_rows += rows(q.op, &c);
+            }
+        }
+    }
+    assert!(dup_rows > 0);
+}
+
+// ---- malformed queries -----------------------------------------------------------------------
+
+/// Query input never panics: every truncation of a verified query is rejected by the
+/// verifier or runs, and a matcher nested past the depth bound is an error.
+#[test]
+fn malformed_queries_are_errors_not_panics() {
+    let rust = RustBackend::open(multidex_apk());
+    let kit = rust.kit();
+    let mut b = FlatBufferBuilder::new();
+    let m = readme_class(&mut b, true);
+    let (_, bytes) = find_class(&mut b, &Scope::default(), Some(m));
+    let mut rejected = 0;
+    for len in 0..bytes.len() {
+        match flatbuffers::root::<FindClass>(&bytes[..len]) {
+            Ok(q) => drop(kit.find_class(q)),
+            Err(_) => rejected += 1,
+        }
+    }
+    assert!(rejected > 0);
+    for i in 0..bytes.len() {
+        for flip in [1u8, 0x80, 0xff] {
+            let mut bad = bytes.clone();
+            bad[i] ^= flip;
+            if let Ok(q) = flatbuffers::root::<FindClass>(&bad) {
+                drop(kit.find_class(q));
+            }
+        }
+    }
+    let mut b = FlatBufferBuilder::new();
+    let mut m = named(&mut b, "p2.Derived");
+    for _ in 0..dexkit_core::matcher::MAX_MATCHER_DEPTH + 1 {
+        m = class(
+            &mut b,
+            ClassMatcherArgs {
+                super_class: Some(m),
+                ..Default::default()
+            },
+        );
+    }
+    let (_, bytes) = find_class(&mut b, &Scope::default(), Some(m));
+    let opts = flatbuffers::VerifierOptions {
+        max_depth: 1 << 16,
+        ..Default::default()
+    };
+    let q = flatbuffers::root_with_opts::<FindClass>(&opts, &bytes).expect("verifies");
+    assert!(kit.find_class(q).is_err(), "too deep a matcher is rejected");
 }

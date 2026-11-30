@@ -37,7 +37,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use dexkit_core::exec::{Executor, Job, ScopedExecutor};
 use dexkit_core::index::encode_id;
@@ -1453,11 +1454,67 @@ fn duplicate_classes_match_cpp() {
 
 // ---- parallel tasks --------------------------------------------------------------------------
 
-/// Runs every job on its own thread, all released together, and counts the jobs of the largest
-/// call: unlike a pool, it cannot end up running them one after the other.
+/// Runs every job on its own thread and lets none begin before all have arrived: unlike a pool,
+/// it cannot end up running them one after the other. A job that cannot be started, or does not
+/// arrive, fails the query instead of leaving the others waiting. Logs every call.
 #[derive(Default)]
 struct Together {
-    most: AtomicUsize,
+    runs: Mutex<Vec<Run>>,
+    /// The job whose thread is given a stack no system can map (to test the failure).
+    unstartable: Option<usize>,
+}
+
+/// One `execute` call: when each job began and ended, by position.
+struct Run {
+    spans: Vec<(Instant, Instant)>,
+}
+
+impl Run {
+    /// Whether jobs `a` and `b` were running at the same time.
+    fn overlapped(&self, a: usize, b: usize) -> bool {
+        let (a, b) = (self.spans[a], self.spans[b]);
+        a.0 < b.1 && b.0 < a.1
+    }
+}
+
+/// Where the jobs of one call wait for each other.
+#[derive(Default)]
+struct Gate {
+    /// The jobs that arrived, and why the call failed.
+    state: Mutex<(usize, Option<String>)>,
+    changed: Condvar,
+}
+
+impl Gate {
+    fn fail(&self, why: String) {
+        self.state.lock().unwrap().1.get_or_insert(why);
+        self.changed.notify_all();
+    }
+
+    /// Waits until all `jobs` arrived; false if the call failed.
+    fn pass(&self, jobs: usize) -> bool {
+        let mut state = self.state.lock().unwrap();
+        state.0 += 1;
+        self.changed.notify_all();
+        let waiting = |s: &mut (usize, Option<String>)| s.0 < jobs && s.1.is_none();
+        let (state, timeout) = self
+            .changed
+            .wait_timeout_while(state, Duration::from_secs(60), waiting)
+            .unwrap();
+        let failed = state.1.is_some();
+        drop(state);
+        if timeout.timed_out() {
+            self.fail("a job did not arrive".to_owned());
+        }
+        !failed && !timeout.timed_out()
+    }
+}
+
+impl Together {
+    /// The calls since the last `take`.
+    fn take(&self) -> Vec<Run> {
+        std::mem::take(&mut *self.runs.lock().unwrap())
+    }
 }
 
 impl Executor for Together {
@@ -1465,16 +1522,65 @@ impl Executor for Together {
         false
     }
     fn execute<'scope>(&self, jobs: Vec<Job<'scope>>) {
-        self.most.fetch_max(jobs.len(), Ordering::SeqCst);
-        let barrier = &Barrier::new(jobs.len());
+        let (gate, count) = (&Gate::default(), jobs.len());
+        let spans: &Mutex<Vec<_>> = &Mutex::new(vec![None; count]);
         std::thread::scope(|s| {
-            for job in jobs {
-                s.spawn(move || {
-                    barrier.wait();
-                    job();
+            for (i, job) in jobs.into_iter().enumerate() {
+                let mut thread = std::thread::Builder::new();
+                if self.unstartable == Some(i) {
+                    thread = thread.stack_size(usize::MAX / 8);
+                }
+                let spawned = thread.spawn_scoped(s, move || {
+                    if gate.pass(count) {
+                        let begin = Instant::now();
+                        job();
+                        spans.lock().unwrap()[i] = Some((begin, Instant::now()));
+                    }
                 });
+                if let Err(e) = spawned {
+                    gate.fail(format!("job {i} could not be started: {e}"));
+                    break;
+                }
             }
         });
+        if let Some(why) = gate.state.lock().unwrap().1.take() {
+            panic!("{why}");
+        }
+        let spans = std::mem::take(&mut *spans.lock().unwrap());
+        self.runs.lock().unwrap().push(Run {
+            spans: spans.into_iter().map(|s| s.expect("ran")).collect(),
+        });
+    }
+}
+
+/// A thread that cannot be started fails the call; the jobs already waiting do not hang.
+#[test]
+fn together_fails_when_a_job_cannot_start() {
+    for unstartable in 0..3 {
+        let exec = Together {
+            unstartable: Some(unstartable),
+            ..Default::default()
+        };
+        let ran = AtomicUsize::new(0);
+        let jobs = || -> Vec<Job<'_>> {
+            (0..3)
+                .map(|_| {
+                    Box::new(|| {
+                        ran.fetch_add(1, Ordering::SeqCst);
+                    }) as Job<'_>
+                })
+                .collect()
+        };
+        let call = std::panic::AssertUnwindSafe(|| exec.execute(jobs()));
+        let payload = std::panic::catch_unwind(call).expect_err("the call fails");
+        let why = payload.downcast_ref::<String>().expect("a message");
+        assert!(
+            why.starts_with(&format!("job {unstartable} could not be started")),
+            "{why}"
+        );
+        assert_eq!((ran.load(Ordering::SeqCst), exec.take().len()), (0, 0));
+        Together::default().execute(jobs());
+        assert_eq!(ran.load(Ordering::SeqCst), 3);
     }
 }
 
@@ -1494,6 +1600,7 @@ fn parallel_tasks_match_cpp() {
         .collect();
     assert_eq!(images.len(), 5);
     let mut tally = Tally::default();
+    let mut overlaps: BTreeMap<bool, (usize, usize)> = BTreeMap::new();
     for t in [1, threads()] {
         let cpp = CppBackend::open_images(&images).expect("C++ loads");
         let rust = RustBackend::open_images(&images).expect("Rust loads");
@@ -1520,10 +1627,22 @@ fn parallel_tasks_match_cpp() {
                 for op in OPS {
                     let setting = format!("cpp={t}/{pass}");
                     diff_one("five", &cpp, &rust, op, c, &setting, &mut tally);
+                    let runs = exec.take();
+                    assert_eq!(runs.len(), 1, "{}: calls of the executor", c.label);
+                    assert_eq!(runs[0].spans.len(), 5, "{}: tasks", c.label);
+                    let e = overlaps.entry(c.scope.exclude.is_some()).or_insert((0, 0));
+                    e.0 += 1;
+                    e.1 += usize::from(runs[0].overlapped(0, 4));
                 }
             }
         }
-        assert_eq!(exec.most.load(Ordering::SeqCst), 5, "tasks of one query");
+    }
+    println!("parallel: (queries, queries whose large tasks overlapped) by scan: {overlaps:?}");
+    for (queries, overlapped) in overlaps.values() {
+        assert!(
+            overlapped * 2 > *queries,
+            "{overlapped} of {queries} overlapped"
+        );
     }
     tally.report("parallel");
     tally.floor(4, &[("five", [(288, 24638), (284, 50785)])]);

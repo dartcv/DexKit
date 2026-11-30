@@ -1136,6 +1136,55 @@ fn handwritten_batches_match_cpp() {
     assert!(OPS.into_iter().all(|op| empty(op) > Some(0)));
 }
 
+/// Ids whose dex id has the bits of a real one below a higher bit: they are of no dex, however
+/// few bits of the dex id an engine keeps.
+#[test]
+fn high_dex_ids_match_cpp() {
+    let mut tally = Tally::default();
+    let highs: [i64; 4] = [0, 1 << 8, 1 << 16, 1 << 31];
+    for (apk, path, n) in apks() {
+        let cases = |rust: &RustBackend| {
+            let mut cases = Vec::new();
+            for high in highs {
+                let (mut classes, mut methods) = (Vec::new(), Vec::new());
+                for item in rust.kit().dex_items() {
+                    let dex = (high | i64::from(item.id())) << 32;
+                    classes.extend(item.class_def_types().map(|t| dex | i64::from(t)));
+                    methods.extend((0..item.dex().method_count() as i64).map(|m| dex | m));
+                }
+                for (label, in_classes, in_methods) in [
+                    ("classes", Some(classes), None),
+                    ("methods", None, Some(methods)),
+                ] {
+                    let scope = Scope {
+                        in_classes,
+                        in_methods,
+                        ..Default::default()
+                    };
+                    let groups = vec![group("k", &[(n.equal, T::Equal, false)])];
+                    cases.push(case(format!("{label} {high:#x}"), &scope, groups));
+                }
+            }
+            cases
+        };
+        diff(apk, &path, cases, &mut tally);
+        for op in OPS {
+            let rows =
+                |label: &str, high: i64| tally.rows(apk, op, &format!("{label} {high:#x}"))[0].1;
+            // Every class and every method is listed, so nothing is dropped; a method list is
+            // no filter for classes, whose table has no such field.
+            let all = rows("classes", 0);
+            assert!(all > 0 && rows("methods", 0) == all, "{apk}");
+            for high in &highs[1..] {
+                assert_eq!(rows("classes", *high), 0, "{apk} {} {high:#x}", op.name());
+                let unfiltered = if op == OPS[0] { all } else { 0 };
+                assert_eq!(rows("methods", *high), unfiltered, "{apk} {high:#x}");
+            }
+        }
+    }
+    tally.report("high dex ids");
+}
+
 // ---- keywords that normalize to the empty text -----------------------------------------------
 
 /// What each group of an empty-text query is: the matchers whose text normalizes to `""`.

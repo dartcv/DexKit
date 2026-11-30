@@ -1109,6 +1109,9 @@ mod tests {
         assert_eq!(seen, vec![0, 1, 2, 3]);
         assert!(!cx.early.should_exit(4) && !cx.early.should_exit(5));
         assert!(cx.early.should_exit(6));
+        // A later match recorded after an earlier one does not hide it.
+        cx.early.request(8);
+        assert!(cx.early.should_exit(6));
         cx.scan(6, 0..10, |_| panic!("an earlier task matched"))
             .expect("no matcher fails");
         let tasks: Vec<_> = (0..4)

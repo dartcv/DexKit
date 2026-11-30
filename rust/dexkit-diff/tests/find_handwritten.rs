@@ -2053,24 +2053,31 @@ fn random_queries_match_cpp() {
 
 // ---- duplicate classes -----------------------------------------------------------------------
 
+/// The bytes of every dex file of an APK, in `classes.dex`, `classes2.dex`, ... order.
+fn dex_files(apk: &Path) -> Vec<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(apk).expect("the APK");
+    let mut zip = zip::ZipArchive::new(file).expect("a zip");
+    (1..)
+        .map_while(|i| {
+            let name = match i {
+                1 => "classes.dex".to_owned(),
+                _ => format!("classes{i}.dex"),
+            };
+            let mut bytes = Vec::new();
+            zip.by_name(&name).ok()?.read_to_end(&mut bytes).ok()?;
+            Some(bytes)
+        })
+        .collect()
+}
+
 /// The dex files of the multi-dex fixture, every one loaded twice. Every class is then defined
 /// in two dex files: find_class returns both, find_method and find_field each member once, from
 /// the lower dex id. (Which dex *declares* such a class is nondeterministic in C++, R30, so
 /// only queries that do not depend on it are diffed.)
 #[test]
 fn duplicate_classes_match_cpp() {
-    use std::io::Read;
-    let file = std::fs::File::open(multidex_apk()).expect("fixture");
-    let mut zip = zip::ZipArchive::new(file).expect("zip");
-    let mut dexes: Vec<Vec<u8>> = Vec::new();
-    for i in 0..zip.len() {
-        let mut f = zip.by_index(i).expect("entry");
-        if f.name().ends_with(".dex") {
-            let mut bytes = Vec::new();
-            f.read_to_end(&mut bytes).expect("read");
-            dexes.push(bytes);
-        }
-    }
+    let dexes = dex_files(&multidex_apk());
     let images: Vec<&[u8]> = dexes.iter().chain(&dexes).map(|d| d.as_slice()).collect();
     let n = &MULTIDEX;
     let mut dup_rows = 0;
@@ -2522,4 +2529,91 @@ fn find_first_is_the_first_match_on_any_executor() {
         }
     }
     assert_eq!(raced, 0, "find_first depended on the task schedule");
+}
+
+/// Task order holds across dex files: the first match is in a later task of the first dex,
+/// while the first task of a later dex matches too. Were tasks numbered per dex, the later
+/// dex's match would stop the first dex before it finds its own.
+#[test]
+fn find_first_order_holds_across_dex_files() {
+    let mut dexes = dex_files(&demo_apk());
+    dexes.extend(dex_files(&multidex_apk()));
+    let images: Vec<&[u8]> = dexes.iter().map(|d| d.as_slice()).collect();
+    let cpp = CppBackend::open_images(&images).expect("C++ loads");
+    cpp.set_thread_num(1);
+    let rust = RustBackend::open_images(&images).expect("Rust loads");
+    let first = Scope {
+        find_first: true,
+        ..Default::default()
+    };
+    let owners = [DEMO.class, MULTIDEX.class];
+    let mut b = FlatBufferBuilder::new();
+    let any: Vec<_> = owners.iter().map(|n| named(&mut b, n)).collect();
+    let args = ClassMatcherArgs {
+        any_of: Some(b.create_vector(&any)),
+        ..Default::default()
+    };
+    let m = class(&mut b, args);
+    let classes = find_class(&mut b, &first, Some(m));
+    let mut b = FlatBufferBuilder::new();
+    let any: Vec<_> = owners
+        .iter()
+        .map(|n| {
+            let declaring_class = Some(named(&mut b, n));
+            method(
+                &mut b,
+                MethodMatcherArgs {
+                    declaring_class,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    let args = MethodMatcherArgs {
+        any_of: Some(b.create_vector(&any)),
+        ..Default::default()
+    };
+    let m = method(&mut b, args);
+    let methods = find_method(&mut b, &first, Some(m));
+    let mut b = FlatBufferBuilder::new();
+    let any: Vec<_> = owners
+        .iter()
+        .map(|n| {
+            let declaring_class = Some(named(&mut b, n));
+            field(
+                &mut b,
+                FieldMatcherArgs {
+                    declaring_class,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    let args = FieldMatcherArgs {
+        any_of: Some(b.create_vector(&any)),
+        ..Default::default()
+    };
+    let m = field(&mut b, args);
+    let fields = find_field(&mut b, &first, Some(m));
+    for (op, bytes) in [classes, methods, fields] {
+        let want = cpp.try_query(op, &bytes).expect("C++ query");
+        let want_id = row_ids(op, &want);
+        println!("across dex files: {} -> {want_id:?}", op.name());
+        // What makes the query meaningful, in terms of the result rows.
+        assert_eq!(want_id.len(), 1);
+        assert!(want_id[0].0 == 0 && want_id[0].1 >= 1000, "{want_id:?}");
+        let full = cpp
+            .try_query(op, &without_find_first(op, &bytes))
+            .expect("C++ query");
+        assert!(row_ids(op, &full).iter().any(|id| id.0 > 0 && id.1 < 1000));
+        for (exec, times) in [
+            (Arc::new(Reversed) as Arc<dyn Executor + Send + Sync>, 1),
+            (Arc::new(ScopedExecutor::new(8)), 200),
+        ] {
+            rust.kit().set_test_executor(Some(exec));
+            for _ in 0..times {
+                assert_same(op, &bytes, &want, &rust.query(op, &bytes));
+            }
+        }
+    }
 }

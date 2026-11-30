@@ -48,6 +48,11 @@
 //! [`run_all_skippable`], which mirrors `BuildPackagedQueryTask` by turning a
 //! task that starts after the hint fires into `T::default()`.
 //!
+//! The find queries do not use the hint: `find_first` must return the first match in
+//! submission order (R38), so `find.rs` skips a task itself, and only once an *earlier* one
+//! matched. An executor that drops the tasks of a `find_first` query after any match, as the
+//! C++ scheduler does, returns wrong rows.
+//!
 //! A job must not call `execute` on the executor running it: a bounded pool
 //! may deadlock. [`SerialExecutor`] runs everything inline and allows it.
 

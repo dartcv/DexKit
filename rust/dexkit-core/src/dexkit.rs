@@ -110,7 +110,7 @@ impl State {
 #[must_use = "the query runs while the guard is alive"]
 pub struct QueryGuard {
     items: Vec<Arc<DexItem>>,
-    executor: SerialExecutor<'static>,
+    executor: Arc<dyn Executor + Send + Sync>,
 }
 
 impl QueryGuard {
@@ -121,16 +121,7 @@ impl QueryGuard {
 
     /// The executor for this query's tasks.
     pub fn executor(&self) -> &dyn Executor {
-        &self.executor
-    }
-
-    /// The executor for the tasks of a query that may stop early (`CreateQueryExecutor` with
-    /// `ShouldEarlyExit` as `should_skip_task`): its [`Executor::should_skip`] is `skip`.
-    pub fn executor_with_skip<'a>(
-        &'a self,
-        skip: &'a (dyn Fn() -> bool + Sync),
-    ) -> impl Executor + 'a {
-        SerialExecutor::with_skip(skip)
+        &*self.executor
     }
 }
 
@@ -144,6 +135,8 @@ pub struct DexKit {
     /// Whether find queries plan root string candidates (always, as C++; off only to test
     /// that the prefilter does not change results).
     root_string_prefilter: AtomicBool,
+    /// Runs the tasks of every query instead of the default executor, if set (tests only).
+    test_executor: RwLock<Option<Arc<dyn Executor + Send + Sync>>>,
     /// Aggregate builds per flag bit, to prove each is built once.
     #[cfg(test)]
     aggregate_builds: [AtomicU32; 32],
@@ -169,6 +162,7 @@ impl DexKit {
             max_concurrent_queries: AtomicU32::new(0),
             aggregate_gate: FlagGate::default(),
             root_string_prefilter: AtomicBool::new(true),
+            test_executor: RwLock::new(None),
             #[cfg(test)]
             aggregate_builds: Default::default(),
             #[cfg(test)]
@@ -266,7 +260,12 @@ impl DexKit {
         self.ensure_cross_ref(&items, required);
         QueryGuard {
             items,
-            executor: SerialExecutor::new(),
+            executor: self
+                .test_executor
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+                .unwrap_or_else(|| Arc::new(SerialExecutor::new())),
         }
     }
 
@@ -308,6 +307,16 @@ impl DexKit {
     #[doc(hidden)]
     pub fn set_root_string_prefilter(&self, enabled: bool) {
         self.root_string_prefilter.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Runs the tasks of every later query on `exec` (`None`: the default executor). For tests
+    /// that a query's result does not depend on how its tasks are scheduled.
+    #[doc(hidden)]
+    pub fn set_test_executor(&self, exec: Option<Arc<dyn Executor + Send + Sync>>) {
+        *self
+            .test_executor
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = exec;
     }
 
     /// Maximum number of queries running at once; 0 means unlimited.

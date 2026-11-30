@@ -30,9 +30,12 @@
 //! index, whatever runs the tasks. Methods and fields are deduplicated by descriptor (a class
 //! defined in two dex files yields its members once, from the lower dex id); classes are not.
 //!
-//! `find_first` turns on early exit: a task stops at its first match and asks every other
-//! task to stop (`RequestEarlyExit`); tasks not yet started are skipped through
-//! [`Executor::should_skip`]; the first non-empty batch in submission order is the result.
+//! `find_first` turns on early exit, and returns the first match in submission order (what
+//! C++ returns on one thread) whatever runs the tasks (R38): a task stops at its own first
+//! match, and a task stops or never starts only once a task submitted *before* it matched
+//! ([`EarlyExit`]). So every task up to the first one with a match runs to its end, and the
+//! first non-empty batch is that one's. C++ stops all tasks at any match, and so may return a
+//! later one on several threads.
 //!
 //! Without `find_first`, a dex may narrow the root matcher's `using_strings` through its
 //! inverted string index (`PlanRootStringCandidates`, see
@@ -47,13 +50,14 @@
 
 use flatbuffers::{FlatBufferBuilder, ForwardsUOffset, Vector};
 use hashbrown::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use thiserror::Error;
 
 use crate::analyze::{analyze_find_class, analyze_find_field, analyze_find_method, AnalyzeError};
 use crate::dex_item::DexItem;
 use crate::dexkit::DexKit;
-use crate::exec::{run_all_skippable, Executor};
+use crate::exec::{run_all, Executor};
 use crate::find_prefilter::StringsPrefilter;
 use crate::index::inverted_string::{QueryPlan, Route};
 use crate::index::package_trie::PackageTrie;
@@ -126,26 +130,30 @@ fn declared_lookup_name(name: &[u8]) -> Vec<u8> {
     }
 }
 
-/// The early exit state of a query (`EnableEarlyExit` / `RequestEarlyExit` / `ShouldEarlyExit`).
+/// The early exit state of a query (`EnableEarlyExit` / `RequestEarlyExit` / `ShouldEarlyExit`,
+/// ordered). Tasks are numbered in submission order, across dex files.
 struct EarlyExit {
     enabled: bool,
-    requested: AtomicBool,
+    /// The lowest task that matched, `usize::MAX` if none did.
+    lowest_match: AtomicUsize,
 }
 
 impl EarlyExit {
     fn new(enabled: bool) -> Self {
         EarlyExit {
             enabled,
-            requested: AtomicBool::new(false),
+            lowest_match: AtomicUsize::new(usize::MAX),
         }
     }
 
-    fn should_exit(&self) -> bool {
-        self.requested.load(Ordering::Acquire)
+    /// Whether the result of `task` can no longer matter: an earlier task matched.
+    fn should_exit(&self, task: usize) -> bool {
+        self.enabled && self.lowest_match.load(Ordering::Acquire) < task
     }
 
-    fn request(&self) {
-        self.requested.store(true, Ordering::Release);
+    /// Records that `task` matched.
+    fn request(&self, task: usize) {
+        self.lowest_match.fetch_min(task, Ordering::AcqRel);
     }
 }
 
@@ -197,23 +205,20 @@ impl<'q> Cx<'q> {
         self.search_packages || self.exclude_packages
     }
 
-    /// `ScanFindRange` / `ScanFindItems`: `try_match` on every id, stopping after the first
-    /// match (and before any id once another task matched) when early exit is on.
+    /// `ScanFindRange` / `ScanFindItems`: `try_match` on every id. With early exit, `task`
+    /// stops after its first match, and before any id once an earlier task matched.
     fn scan(
         &self,
-        early: bool,
+        task: usize,
         ids: impl IntoIterator<Item = u32>,
         mut try_match: impl FnMut(u32) -> Result<bool, MatchError>,
     ) -> Result<(), MatchError> {
         for id in ids {
-            if early && self.early.should_exit() {
+            if self.early.should_exit(task) {
                 break;
             }
-            if !try_match(id)? {
-                continue;
-            }
-            if early {
-                self.early.request();
+            if try_match(id)? && self.early.enabled {
+                self.early.request(task);
                 break;
             }
         }
@@ -241,14 +246,8 @@ impl Scope<'_> {
     }
 }
 
-/// The result of one task: matched ids of its dex. A skipped task found nothing.
+/// The result of one task: matched ids of its dex.
 struct Batch(Result<Vec<u32>, MatchError>);
-
-impl Default for Batch {
-    fn default() -> Self {
-        Batch(Ok(Vec::new()))
-    }
-}
 
 /// The batches of a query, in submission order, with the dex each searched.
 struct Found {
@@ -256,8 +255,9 @@ struct Found {
     rows: Vec<(usize, u32)>,
 }
 
-/// Runs `tasks` and concatenates their results in order; with early exit only the first
-/// non-empty batch is kept (the others are drained).
+/// Runs `tasks` and concatenates their results in order. Each task is given its number (its
+/// position in `tasks`). With early exit a task is skipped once an earlier one matched, and
+/// only the first non-empty batch is kept.
 fn gather<F>(
     cx: &Cx<'_>,
     exec: &dyn Executor,
@@ -265,11 +265,18 @@ fn gather<F>(
     found: &mut Found,
 ) -> Result<(), MatchError>
 where
-    F: FnOnce() -> Batch + Send,
+    F: FnOnce(usize) -> Batch + Send,
 {
-    let (dexes, tasks): (Vec<usize>, Vec<F>) = tasks.into_iter().unzip();
-    let batches = run_all_skippable(exec, tasks);
-    for (dex, Batch(batch)) in dexes.into_iter().zip(batches) {
+    let mut dexes = Vec::with_capacity(tasks.len());
+    let mut jobs = Vec::with_capacity(tasks.len());
+    for (number, (dex, task)) in tasks.into_iter().enumerate() {
+        dexes.push(dex);
+        jobs.push(move || match cx.early.should_exit(number) {
+            true => Batch(Ok(Vec::new())),
+            false => task(number),
+        });
+    }
+    for (dex, Batch(batch)) in dexes.into_iter().zip(run_all(exec, jobs)) {
         let ids = batch?;
         if ids.is_empty() {
             continue;
@@ -325,8 +332,8 @@ fn class_batch(
     s: Scope<'_>,
     item: &DexItem,
     m: Option<ClassMatcher<'_>>,
-    start: usize,
-    end: usize,
+    task: usize,
+    Range { start, end }: Range<usize>,
     plan: QueryPlan,
 ) -> Result<Vec<u32>, MatchError> {
     if plan.route == Route::Empty {
@@ -410,9 +417,9 @@ fn class_batch(
             });
             // class_def order need not equal type id order.
             definitions.sort_unstable();
-            cx.scan(false, definitions, try_match)?;
+            cx.scan(task, definitions, try_match)?;
         } else {
-            cx.scan(cx.early.enabled, start as u32..end as u32, try_match)?;
+            cx.scan(task, start as u32..end as u32, try_match)?;
         }
         Ok(found)
     })
@@ -436,9 +443,6 @@ fn class_declared(
         let ctx = MatchCtx::new(cx.kit, item, cache);
         if !class_matches(&ctx, type_idx, m)? {
             return Ok(Vec::new());
-        }
-        if cx.early.enabled {
-            cx.early.request();
         }
         Ok(vec![type_idx])
     })
@@ -464,8 +468,8 @@ fn method_batch(
     s: Scope<'_>,
     item: &DexItem,
     m: Option<MethodMatcher<'_>>,
-    start: usize,
-    end: usize,
+    task: usize,
+    Range { start, end }: Range<usize>,
     plan: QueryPlan,
 ) -> Result<Vec<u32>, MatchError> {
     if plan.route == Route::Empty {
@@ -545,9 +549,9 @@ fn method_batch(
             // cross-dex bindings through `method_matches` without the scope.
             let mut ids = Vec::new();
             c.each(|id| ids.push(id));
-            cx.scan(false, ids, try_match)?;
+            cx.scan(task, ids, try_match)?;
         } else {
-            cx.scan(cx.early.enabled, start as u32..end as u32, try_match)?;
+            cx.scan(task, start as u32..end as u32, try_match)?;
         }
         Ok(found)
     })
@@ -585,7 +589,7 @@ fn method_declared(
             Ok(true)
         };
         let ids = item.class_method_ids(type_idx).iter().copied();
-        cx.scan(cx.early.enabled, ids, try_match)?;
+        cx.scan(0, ids, try_match)?;
         Ok(found)
     })
 }
@@ -603,8 +607,8 @@ fn field_batch(
     s: Scope<'_>,
     item: &DexItem,
     m: Option<FieldMatcher<'_>>,
-    start: usize,
-    end: usize,
+    task: usize,
+    Range { start, end }: Range<usize>,
 ) -> Result<Vec<u32>, MatchError> {
     let cx = s.cx;
     let dex = item.dex();
@@ -624,7 +628,7 @@ fn field_batch(
             found.push(id);
             Ok(true)
         };
-        cx.scan(cx.early.enabled, start as u32..end as u32, try_match)?;
+        cx.scan(task, start as u32..end as u32, try_match)?;
         Ok(found)
     })
 }
@@ -659,11 +663,7 @@ fn field_declared(
             found.push(id);
             Ok(true)
         };
-        cx.scan(
-            cx.early.enabled,
-            item.class_field_ids(type_idx).iter(),
-            try_match,
-        )?;
+        cx.scan(0, item.class_field_ids(type_idx).iter(), try_match)?;
         Ok(found)
     })
 }
@@ -750,13 +750,8 @@ impl DexKit {
             let ids = class_declared(cx.scope(item), item, m, type_idx)?;
             found.rows.extend(ids.into_iter().map(|idx| (dex, idx)));
         } else {
-            let skip = || cx.early.should_exit();
-            let exec = guard.executor_with_skip(&skip);
             let mut tasks = Vec::new();
             for (dex, item) in items.iter().enumerate() {
-                if cx.early.enabled && exec.should_skip() {
-                    break;
-                }
                 if !declares_all(item, &ret.declare_class) {
                     continue;
                 }
@@ -772,12 +767,12 @@ impl DexKit {
                 for i in 0..splits {
                     let (start, end) = (i * slice, ((i + 1) * slice).min(count));
                     let item = &**item;
-                    tasks.push((dex, move || {
-                        Batch(class_batch(s, item, m, start, end, plan))
+                    tasks.push((dex, move |task| {
+                        Batch(class_batch(s, item, m, task, start..end, plan))
                     }));
                 }
             }
-            gather(&cx, &exec, tasks, &mut found)?;
+            gather(&cx, guard.executor(), tasks, &mut found)?;
         }
 
         let mut b = FlatBufferBuilder::new();
@@ -826,13 +821,8 @@ impl DexKit {
             let ids = method_declared(cx.scope(item), item, m, type_idx)?;
             found.rows.extend(ids.into_iter().map(|idx| (dex, idx)));
         } else {
-            let skip = || cx.early.should_exit();
-            let exec = guard.executor_with_skip(&skip);
             let mut tasks = Vec::new();
             for (dex, item) in items.iter().enumerate() {
-                if cx.early.enabled && exec.should_skip() {
-                    break;
-                }
                 if !declares_all(item, &ret.declare_class) {
                     continue;
                 }
@@ -848,12 +838,12 @@ impl DexKit {
                 for i in 0..splits {
                     let (start, end) = (i * slice, ((i + 1) * slice).min(count));
                     let item = &**item;
-                    tasks.push((dex, move || {
-                        Batch(method_batch(s, item, m, start, end, plan))
+                    tasks.push((dex, move |task| {
+                        Batch(method_batch(s, item, m, task, start..end, plan))
                     }));
                 }
             }
-            gather(&cx, &exec, tasks, &mut found)?;
+            gather(&cx, guard.executor(), tasks, &mut found)?;
         }
 
         let mut b = FlatBufferBuilder::new();
@@ -902,13 +892,8 @@ impl DexKit {
             let ids = field_declared(cx.scope(item), item, m, type_idx)?;
             found.rows.extend(ids.into_iter().map(|idx| (dex, idx)));
         } else {
-            let skip = || cx.early.should_exit();
-            let exec = guard.executor_with_skip(&skip);
             let mut tasks = Vec::new();
             for (dex, item) in items.iter().enumerate() {
-                if cx.early.enabled && exec.should_skip() {
-                    break;
-                }
                 if !declares_all(item, &ret.declare_class) {
                     continue;
                 }
@@ -918,10 +903,12 @@ impl DexKit {
                 for i in 0..splits {
                     let (start, end) = (i * slice, ((i + 1) * slice).min(count));
                     let item = &**item;
-                    tasks.push((dex, move || Batch(field_batch(s, item, m, start, end))));
+                    tasks.push((dex, move |task| {
+                        Batch(field_batch(s, item, m, task, start..end))
+                    }));
                 }
             }
-            gather(&cx, &exec, tasks, &mut found)?;
+            gather(&cx, guard.executor(), tasks, &mut found)?;
         }
 
         let mut b = FlatBufferBuilder::new();
@@ -948,38 +935,110 @@ impl DexKit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec::{ScopedExecutor, SerialExecutor};
+    use crate::exec::{Job, ScopedExecutor, SerialExecutor};
 
-    fn gathered(
-        find_first: bool,
+    /// Runs every job on one thread, the last one first.
+    struct Reversed;
+
+    impl Executor for Reversed {
+        fn should_skip(&self) -> bool {
+            false
+        }
+        fn execute<'scope>(&self, jobs: Vec<Job<'scope>>) {
+            for job in jobs.into_iter().rev() {
+                job();
+            }
+        }
+    }
+
+    type TryMatch<'t> = Box<dyn FnMut(u32) -> bool + Send + 't>;
+
+    /// A find_first query over `tasks`: each scans the ids `0..10` of its dex (its position),
+    /// then runs its `after`. The rows found.
+    fn find_first_rows<'t>(
         exec: &dyn Executor,
-        batches: Vec<Vec<u32>>,
+        tasks: Vec<(TryMatch<'t>, Box<dyn FnOnce() + Send + 't>)>,
     ) -> Vec<(usize, u32)> {
         let kit = DexKit::new();
-        let cx = kit.find_cx(&[], None, None, false, None, None, find_first);
-        let tasks: Vec<_> = batches
+        let cx = kit.find_cx(&[], None, None, false, None, None, true);
+        let cx = &cx;
+        let tasks: Vec<_> = tasks
             .into_iter()
             .enumerate()
-            .map(|(dex, ids)| (dex, move || Batch(Ok(ids))))
+            .map(|(dex, (mut try_match, after))| {
+                let run = move |task| {
+                    let mut ids = Vec::new();
+                    let scanned = cx.scan(task, 0..10, |id| {
+                        let hit = try_match(id);
+                        if hit {
+                            ids.push(id);
+                        }
+                        Ok(hit)
+                    });
+                    after();
+                    Batch(scanned.map(|()| ids))
+                };
+                (dex, run)
+            })
             .collect();
         let mut found = Found { rows: Vec::new() };
-        gather(&cx, exec, tasks, &mut found).expect("no task fails");
+        gather(cx, exec, tasks, &mut found).expect("no task fails");
         found.rows
     }
 
-    /// Several tasks may have matched before they saw the early exit (a parallel executor):
-    /// only the first non-empty batch in submission order is the result.
+    /// Two tasks run in parallel; the later one matches while the earlier one is in the middle
+    /// of its scan. The earlier one must go on to its own match, which is the result.
     #[test]
-    fn find_first_keeps_only_the_first_non_empty_batch() {
-        let batches = || vec![vec![], vec![7], vec![3], vec![], vec![9]];
-        let serial = SerialExecutor::new();
-        let scoped = ScopedExecutor::new(4);
-        for exec in [&serial as &dyn Executor, &scoped] {
-            assert_eq!(gathered(true, exec, batches()), vec![(1, 7)]);
-            assert_eq!(
-                gathered(false, exec, batches()),
-                vec![(1, 7), (2, 3), (4, 9)]
-            );
+    fn a_later_match_does_not_stop_an_earlier_scan() {
+        use std::sync::mpsc::channel;
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+        let (scanning, earlier_scans) = channel();
+        let (matched, later_matched) = channel();
+        let earlier: TryMatch = Box::new(move |id| {
+            if id == 0 {
+                scanning.send(()).expect("the later task waits");
+                later_matched
+                    .recv_timeout(LIMIT)
+                    .expect("the later task runs");
+            }
+            id == 4
+        });
+        let later: TryMatch = Box::new(move |_| {
+            earlier_scans
+                .recv_timeout(LIMIT)
+                .expect("the earlier task runs");
+            true
+        });
+        let rows = find_first_rows(
+            &ScopedExecutor::new(2),
+            vec![
+                (earlier, Box::new(|| ())),
+                (later, Box::new(move || matched.send(()).expect("it waits"))),
+            ],
+        );
+        assert_eq!(rows, vec![(0, 4)]);
+    }
+
+    /// A later task (of a later dex) matched before the earlier ones even started.
+    #[test]
+    fn a_later_match_does_not_skip_an_earlier_task() {
+        let at = |hit: Option<u32>| -> (TryMatch, Box<dyn FnOnce() + Send>) {
+            (Box::new(move |id| Some(id) == hit), Box::new(|| ()))
+        };
+        for (hits, want) in [
+            (vec![Some(3), Some(1), Some(0)], vec![(0, 3)]),
+            (vec![None, Some(7), Some(0)], vec![(1, 7)]),
+            (vec![None, None, Some(9)], vec![(2, 9)]),
+            (vec![None, None, None], vec![]),
+        ] {
+            let tasks = || hits.iter().map(|h| at(*h)).collect();
+            for exec in [
+                &SerialExecutor::new() as &dyn Executor,
+                &ScopedExecutor::new(3),
+                &Reversed,
+            ] {
+                assert_eq!(find_first_rows(exec, tasks()), want, "{hits:?}");
+            }
         }
     }
 
@@ -989,9 +1048,15 @@ mod tests {
         let kit = DexKit::new();
         for (find_first, ok) in [(false, false), (true, true)] {
             let cx = kit.find_cx(&[], None, None, false, None, None, find_first);
-            let tasks: Vec<(usize, Box<dyn FnOnce() -> Batch + Send>)> = vec![
-                (0, Box::new(|| Batch(Ok(vec![1])))),
-                (0, Box::new(|| Batch(Err(MatchError::TooDeep)))),
+            let tasks: Vec<(usize, Box<dyn FnOnce(usize) -> Batch + Send>)> = vec![
+                (
+                    0,
+                    Box::new(|task| {
+                        cx.early.request(task);
+                        Batch(Ok(vec![1]))
+                    }),
+                ),
+                (0, Box::new(|_| Batch(Err(MatchError::TooDeep)))),
             ];
             let mut found = Found { rows: Vec::new() };
             let result = gather(&cx, &SerialExecutor::new(), tasks, &mut found);
@@ -999,20 +1064,76 @@ mod tests {
         }
     }
 
-    /// The search of a task stops at its first match, and at once when another one matched.
+    /// A failed task before the first match fails the query, whatever runs first.
+    #[test]
+    fn a_failed_batch_before_the_match_fails_find_first() {
+        let kit = DexKit::new();
+        for exec in [
+            &SerialExecutor::new() as &dyn Executor,
+            &ScopedExecutor::new(2),
+            &Reversed,
+        ] {
+            let cx = kit.find_cx(&[], None, None, false, None, None, true);
+            let tasks: Vec<_> = [false, true]
+                .into_iter()
+                .map(|hit| {
+                    let cx = &cx;
+                    let run = move |task| {
+                        let scanned = cx.scan(task, 0..1, |_| match hit {
+                            true => Ok(true),
+                            false => Err(MatchError::TooDeep),
+                        });
+                        Batch(scanned.map(|()| vec![0]))
+                    };
+                    (0, run)
+                })
+                .collect();
+            let mut found = Found { rows: Vec::new() };
+            assert!(gather(&cx, exec, tasks, &mut found).is_err());
+        }
+    }
+
+    /// Early exit is still effective: no task after a match starts, and a task scanning stops
+    /// as soon as an earlier one matched (and only an earlier one).
     #[test]
     fn scan_stops_at_the_first_match() {
         let kit = DexKit::new();
         let cx = kit.find_cx(&[], None, None, false, None, None, true);
         let mut seen = Vec::new();
-        cx.scan(true, 0..10, |id| {
+        cx.scan(5, 0..10, |id| {
             seen.push(id);
             Ok(id >= 3)
         })
         .expect("no matcher fails");
         assert_eq!(seen, vec![0, 1, 2, 3]);
-        assert!(cx.early.should_exit());
-        cx.scan(true, 0..10, |_| panic!("another task already matched"))
+        assert!(!cx.early.should_exit(4) && !cx.early.should_exit(5));
+        assert!(cx.early.should_exit(6));
+        cx.scan(6, 0..10, |_| panic!("an earlier task matched"))
             .expect("no matcher fails");
+        let tasks: Vec<_> = (0..4)
+            .map(|dex| {
+                let cx = &cx;
+                let run = move |task| {
+                    assert!(task <= 1, "task {task} starts after task 1 matched");
+                    cx.early.request(1);
+                    Batch(Ok(Vec::new()))
+                };
+                (dex, run)
+            })
+            .collect();
+        let mut found = Found { rows: Vec::new() };
+        gather(&cx, &SerialExecutor::new(), tasks, &mut found).expect("no task fails");
+
+        // Without find_first nothing stops.
+        let cx = kit.find_cx(&[], None, None, false, None, None, false);
+        let mut n = 0;
+        for task in [0, 1] {
+            cx.scan(task, 0..10, |_| {
+                n += 1;
+                Ok(true)
+            })
+            .expect("no matcher fails");
+        }
+        assert_eq!(n, 20);
     }
 }

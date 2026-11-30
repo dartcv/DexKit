@@ -20,8 +20,8 @@
 //! Corpus B: generated queries ([`dexkit_diff::gen`]) and getter inputs, answered by both cores.
 //!
 //! `DEXKIT_DIFF_SEED` (default 20261128) and `DEXKIT_DIFF_N` (default 5000) choose the corpus. It
-//! has `n` queries on each of `demo.apk`, the annotation fixture, the multi-dex fixture and, when
-//! that is set, `$DEXKIT_BENCH_APK`. An entry the cores answer differently is saved to
+//! has `n` queries on `demo.apk`, `4 * n` on each of the annotation and the multi-dex fixture and
+//! `n` on `$DEXKIT_BENCH_APK`, when that is set. An entry the cores answer differently is saved to
 //! `corpus/b-fail/<seed>-<i>-<op>.bin` (git-ignored), next to what went wrong in a `.txt`. Once
 //! fixed, it becomes a permanent case in `corpus/b` (see `regressions_match_cpp`).
 //!
@@ -907,7 +907,7 @@ fn corpus_b_matches_cpp() {
     let (seed, n) = (seed(), n());
     let strict = n >= DEFAULT_N;
     let mut total = Total::default();
-    for (name, apk) in apks() {
+    for (name, apk, n) in apks(n) {
         check_apk(name, &apk, seed, n, strict && name == "demo", &mut total);
     }
     if let Some(apk) = bench_apk() {
@@ -958,8 +958,8 @@ fn regressions_match_cpp() {
         .collect();
     assert_eq!(names, listed.keys().cloned().collect::<Vec<_>>());
     println!("{} regressions", files.len());
-    let apks = apks();
-    for (apk, path) in &apks {
+    let apks = apks(0);
+    for (apk, path, _) in &apks {
         let files: Vec<_> = files.iter().zip(&names).collect();
         let mut files = files
             .into_iter()
@@ -984,18 +984,19 @@ fn regressions_match_cpp() {
     }
     for (name, apk) in listed {
         assert!(
-            apks.iter().any(|(a, _)| *a == apk),
+            apks.iter().any(|(a, ..)| *a == apk),
             "{name}: unknown APK {apk}"
         );
     }
 }
 
-/// The APKs every corpus runs on.
-fn apks() -> [(&'static str, PathBuf); 3] {
+/// The APKs every corpus of `n` runs on, with how many queries each has. The fixtures are small:
+/// their queries take no time, and more of them find what is rare.
+fn apks(n: usize) -> [(&'static str, PathBuf, usize); 3] {
     [
-        ("demo", demo_apk()),
-        ("annotations", annotations_dex()),
-        ("multidex", multidex_apk()),
+        ("demo", demo_apk(), n),
+        ("annotations", annotations_dex(), 4 * n),
+        ("multidex", multidex_apk(), 4 * n),
     ]
 }
 
@@ -1102,8 +1103,8 @@ fn generator_covers_every_matcher_and_enum() {
         ]
     );
     let mut emitted = Coverage::new();
-    for (_, apk) in apks() {
-        let corpus = Corpus::open(&apk, seed(), n().max(DEFAULT_N));
+    for (_, apk, n) in apks(n().max(DEFAULT_N)) {
+        let corpus = Corpus::open(&apk, seed(), n);
         for i in 0..corpus.queries() {
             emitted.extend(corpus.query(i).coverage);
         }

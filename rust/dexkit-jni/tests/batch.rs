@@ -171,6 +171,9 @@ fn batch_entry_points_map_results_and_errors() {
     let kit = DexKit::open(Path::new(apk), 0).expect("the multi-dex fixture");
     assert_eq!(kit.dex_num(), 3);
     let token = register(kit);
+    // Another live engine, without a dex, registered after the first.
+    let empty = register(DexKit::new());
+    assert_ne!(token, empty);
     let (argument, state) = (
         Err("java.lang.IllegalArgumentException".to_owned()),
         Err("java.lang.IllegalStateException".to_owned()),
@@ -207,10 +210,18 @@ fn batch_entry_points_map_results_and_errors() {
         // No engine, and a released one.
         assert_eq!(call(&mut env, f, 0, Some(&good)), Ok(None));
         assert_eq!(call(&mut env, f, i64::MAX, Some(&good)), state);
-        let result = call(&mut env, f, token, Some(&good))
-            .expect("no exception")
-            .expect("a result");
-        assert_eq!(rows(class, &result), want, "class={class}");
+        // Every engine answers for its own dex files, in any order and more than once.
+        let none: Vec<(String, Vec<String>)> = want
+            .iter()
+            .map(|(key, _)| (key.clone(), Vec::new()))
+            .collect();
+        for (engine, want) in [(token, &want[..]), (empty, &none[..]), (token, &want[..])] {
+            let result = call(&mut env, f, engine, Some(&good))
+                .expect("no exception")
+                .expect("a result");
+            assert_eq!(rows(class, &result), want, "class={class}");
+        }
     }
     release(token);
+    release(empty);
 }

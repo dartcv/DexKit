@@ -20,6 +20,8 @@
 //! The batch entry points in a real JVM, called by their exported symbol names. Needs a JDK
 //! (`JAVA_HOME`, or `java` on the `PATH`).
 
+use std::path::Path;
+
 use dexkit::bridge::{register, release};
 use dexkit_core::schema::*;
 use dexkit_core::DexKit;
@@ -82,27 +84,33 @@ fn call(
     Ok(Some(env.convert_byte_array(&array).expect("bytes")))
 }
 
-/// A query of one group `key` with one text; both tables have the same layout up to here.
-fn query(class: bool, key: Option<&str>) -> Vec<u8> {
+/// The groups of every query: key and the literal it wants.
+const GROUPS: [(&str, &str); 3] = [("k", "helper"), ("l", "zz-none"), ("m", "u")];
+
+/// The query of `GROUPS`, with or without their keys.
+fn query(class: bool, keyed: bool) -> Vec<u8> {
     let mut b = FlatBufferBuilder::new();
-    let value = Some(b.create_string("x"));
-    let text = StringMatcher::create(
-        &mut b,
-        &StringMatcherArgs {
-            value,
-            ..Default::default()
-        },
-    );
-    let using_strings = Some(b.create_vector(&[text]));
-    let union_key = key.map(|k| b.create_string(k));
-    let group = BatchUsingStringsMatcher::create(
-        &mut b,
-        &BatchUsingStringsMatcherArgs {
-            union_key,
-            using_strings,
-        },
-    );
-    let matchers = Some(b.create_vector(&[group]));
+    let groups = GROUPS.map(|(key, text)| {
+        let value = Some(b.create_string(text));
+        let text = StringMatcher::create(
+            &mut b,
+            &StringMatcherArgs {
+                value,
+                match_type: StringMatchType::Equal,
+                ..Default::default()
+            },
+        );
+        let using_strings = Some(b.create_vector(&[text]));
+        let union_key = keyed.then(|| b.create_string(key));
+        BatchUsingStringsMatcher::create(
+            &mut b,
+            &BatchUsingStringsMatcherArgs {
+                union_key,
+                using_strings,
+            },
+        )
+    });
+    let matchers = Some(b.create_vector(&groups));
     if class {
         let args = BatchFindClassUsingStringsArgs {
             matchers,
@@ -121,6 +129,32 @@ fn query(class: bool, key: Option<&str>) -> Vec<u8> {
     b.finished_data().to_vec()
 }
 
+/// The key and the row descriptors of every group of a result.
+fn rows(class: bool, result: &[u8]) -> Vec<(String, Vec<String>)> {
+    let text = |s: Option<&str>| s.expect("a string").to_owned();
+    if class {
+        let root = flatbuffers::root::<BatchClassMetaArrayHolder>(result).expect("verifies");
+        let items = root.items().expect("items").into_iter();
+        items
+            .map(|i| {
+                let rows = i.classes().expect("rows").into_iter();
+                let rows = rows.map(|r| text(r.dex_descriptor())).collect();
+                (text(i.union_key()), rows)
+            })
+            .collect()
+    } else {
+        let root = flatbuffers::root::<BatchMethodMetaArrayHolder>(result).expect("verifies");
+        let items = root.items().expect("items").into_iter();
+        items
+            .map(|i| {
+                let rows = i.methods().expect("rows").into_iter();
+                let rows = rows.map(|r| text(r.dex_descriptor())).collect();
+                (text(i.union_key()), rows)
+            })
+            .collect()
+    }
+}
+
 #[test]
 fn batch_entry_points_map_results_and_errors() {
     let args = InitArgsBuilder::new()
@@ -130,7 +164,13 @@ fn batch_entry_points_map_results_and_errors() {
         .expect("JVM arguments");
     let vm = JavaVM::new(args).expect("a JVM: set JAVA_HOME or put `java` on the PATH");
     let mut env = vm.attach_current_thread().expect("attaches");
-    let token = register(DexKit::new());
+    let apk = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../dexkit-diff/fixtures/multidex/multidex.apk"
+    );
+    let kit = DexKit::open(Path::new(apk), 0).expect("the multi-dex fixture");
+    assert_eq!(kit.dex_num(), 3);
+    let token = register(kit);
     let (argument, state) = (
         Err("java.lang.IllegalArgumentException".to_owned()),
         Err("java.lang.IllegalStateException".to_owned()),
@@ -145,38 +185,32 @@ fn batch_entry_points_map_results_and_errors() {
             Java_org_luckypray_dexkit_DexKitBridge_nativeBatchFindMethodUsingStrings,
         ),
     ];
-    for (class, f) in entry_points {
-        let good = query(class, Some("k"));
+    let wants: [[(&str, &[&str]); 3]; 2] = [
+        [("k", &["Lp2/Helper;"]), ("l", &[]), ("m", &["Lp1/User;"])],
+        [
+            ("k", &["Lp2/Helper;-><clinit>()V"]),
+            ("l", &[]),
+            ("m", &["Lp1/User;->foo()V"]),
+        ],
+    ];
+    for ((class, f), want) in entry_points.into_iter().zip(wants) {
+        let want =
+            want.map(|(k, rows)| (k.to_owned(), rows.iter().map(|r| r.to_string()).collect()));
+        let good = query(class, true);
         // Bytes that do not verify, a null array, a query C++ would dereference a null of.
         for bad in [&[][..], &[0xff; 7], &good[..good.len() / 2]] {
             assert_eq!(call(&mut env, f, token, Some(bad)), argument);
         }
         assert_eq!(call(&mut env, f, token, None), argument);
-        let no_key = query(class, None);
+        let no_key = query(class, false);
         assert_eq!(call(&mut env, f, token, Some(&no_key)), argument);
         // No engine, and a released one.
         assert_eq!(call(&mut env, f, 0, Some(&good)), Ok(None));
         assert_eq!(call(&mut env, f, i64::MAX, Some(&good)), state);
-        // One empty group: the engine has no dex.
         let result = call(&mut env, f, token, Some(&good))
             .expect("no exception")
             .expect("a result");
-        let groups: Vec<_> = if class {
-            let root = flatbuffers::root::<BatchClassMetaArrayHolder>(&result).expect("verifies");
-            let items = root.items().expect("items");
-            items
-                .iter()
-                .map(|i| (i.union_key().map(str::to_owned), i.classes().unwrap().len()))
-                .collect()
-        } else {
-            let root = flatbuffers::root::<BatchMethodMetaArrayHolder>(&result).expect("verifies");
-            let items = root.items().expect("items");
-            items
-                .iter()
-                .map(|i| (i.union_key().map(str::to_owned), i.methods().unwrap().len()))
-                .collect()
-        };
-        assert_eq!(groups, [(Some("k".to_owned()), 0)]);
+        assert_eq!(rows(class, &result), want, "class={class}");
     }
     release(token);
 }

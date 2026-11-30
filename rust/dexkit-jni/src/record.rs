@@ -28,7 +28,13 @@
 //! holds what `rust/dexkit-diff` takes as the input of the operation: the query buffer, the
 //! descriptor bytes, or the little-endian ids. No path and no result is recorded.
 //!
-//! Recording never changes or fails a call: every I/O error is dropped.
+//! Recording never changes or fails a call: every I/O error is dropped, and an engine whose
+//! directory could not be created is not recorded. It does cost time: the first call of an engine
+//! copies and hashes its images, and calls of the same engine wait for that; every call writes one
+//! file. No lock is held during other file I/O.
+//!
+//! Tokens and sequence numbers count per process, so two JVMs must not record into the same
+//! directory: their files overwrite each other.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -36,7 +42,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 use dexkit_core::DexKit;
 use jni::sys::jlong;
@@ -58,8 +64,11 @@ static DIR: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Per engine token, the directory its queries are written to (created once).
-static ENGINES: LazyLock<Mutex<HashMap<jlong, Arc<Path>>>> = LazyLock::new(Mutex::default);
+/// Per engine token, the directory its queries are written to: set once, to `None` when it could
+/// not be created, so that a failure is not tried again for every call. The map lock is only held
+/// to find an engine's cell.
+type Engine = Arc<OnceLock<Option<Arc<Path>>>>;
+static ENGINES: LazyLock<Mutex<HashMap<jlong, Engine>>> = LazyLock::new(Mutex::default);
 
 /// Called by every entry point before its body.
 pub(crate) fn enter(symbol: &'static str) {
@@ -89,10 +98,16 @@ fn write(dir: &Path, token: jlong, kit: &DexKit, op: &str, bytes: &[u8]) -> io::
 
 /// The directory of the engine `token`, created with its stored images on first use.
 fn engine_dir(root: &Path, token: jlong, kit: &DexKit) -> io::Result<Arc<Path>> {
-    let mut engines = ENGINES.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(dir) = engines.get(&token) {
-        return Ok(dir.clone());
-    }
+    let cell = {
+        let mut engines = ENGINES.lock().unwrap_or_else(PoisonError::into_inner);
+        engines.entry(token).or_default().clone()
+    };
+    let dir = cell.get_or_init(|| create_dir(root, token, kit).ok());
+    dir.clone()
+        .ok_or_else(|| io::Error::other("this engine cannot be recorded"))
+}
+
+fn create_dir(root: &Path, token: jlong, kit: &DexKit) -> io::Result<Arc<Path>> {
     let images = images(kit);
     let dir = root.join(format!("{token:04}-{:016x}", identity(&images)));
     fs::create_dir_all(&dir)?;
@@ -101,9 +116,7 @@ fn engine_dir(root: &Path, token: jlong, kit: &DexKit) -> io::Result<Arc<Path>> 
             fs::write(dir.join(format!("image-{i}.dex")), image)?;
         }
     }
-    let dir: Arc<Path> = dir.into();
-    engines.insert(token, dir.clone());
-    Ok(dir)
+    Ok(dir.into())
 }
 
 /// The images of `kit` in load order; a container holding several dex files counts once.
@@ -171,12 +184,52 @@ mod tests {
         );
     }
 
+    /// Calls of one engine may come from several threads at once; each gets its own number.
+    #[test]
+    fn calls_of_the_same_op_do_not_overwrite_each_other() {
+        let root = std::env::temp_dir().join(format!("dexkit-record-seq-{}", std::process::id()));
+        let kit = DexKit::new();
+        write(&root, -104, &kit, "FindClass", b"first").unwrap();
+        write(&root, -104, &kit, "FindClass", b"second").unwrap();
+        std::thread::scope(|scope| {
+            for t in 0..8 {
+                let (root, kit) = (&root, &kit);
+                scope.spawn(move || {
+                    write(
+                        root,
+                        -105,
+                        kit,
+                        "FindMethod",
+                        format!("thread {t}").as_bytes(),
+                    )
+                    .unwrap()
+                });
+            }
+        });
+        let mut found = Vec::new();
+        for engine in fs::read_dir(&root).unwrap() {
+            let engine = engine.unwrap().path();
+            for file in fs::read_dir(&engine).unwrap() {
+                found.push(fs::read(file.unwrap().path()).unwrap());
+            }
+        }
+        fs::remove_dir_all(&root).unwrap();
+        found.sort();
+        let mut want = vec![b"first".to_vec(), b"second".to_vec()];
+        want.extend((0..8).map(|t| format!("thread {t}").into_bytes()));
+        want.sort();
+        assert_eq!(found, want);
+    }
+
     #[test]
     fn an_unwritable_directory_is_an_error_not_a_panic() {
         let root = Path::new("/dev/null/not-a-directory");
-        assert!(write(root, -103, &DexKit::new(), "FindClass", b"x").is_err());
-        // Nothing was remembered for the engine.
-        assert!(write(root, -103, &DexKit::new(), "FindClass", b"x").is_err());
+        let kit = DexKit::new();
+        assert!(write(root, -103, &kit, "FindClass", b"x").is_err());
+        // The failure is remembered: a directory that would work now is not even tried.
+        let good = std::env::temp_dir().join(format!("dexkit-record-bad-{}", std::process::id()));
+        assert!(write(&good, -103, &kit, "FindClass", b"x").is_err());
+        assert!(!good.exists(), "a failed engine creates nothing");
     }
 
     #[test]

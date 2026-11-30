@@ -27,6 +27,7 @@ pub mod cpp;
 pub mod cpp_matcher;
 pub mod cpp_strings;
 pub mod determinism;
+pub mod gen;
 pub mod normalize;
 pub mod rust;
 
@@ -47,6 +48,12 @@ pub fn demo_apk() -> PathBuf {
 /// call methods, use fields and extend classes of the other dex files.
 pub fn multidex_apk() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/multidex/multidex.apk")
+}
+
+/// The dex of `fixtures/annotations` (rebuilt by its `build.sh`): annotations with every type of
+/// value and every `@Target`, of which the demo APK has few.
+pub fn annotations_dex() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/annotations/annotations.dex")
 }
 
 /// A larger APK for benchmarks, taken from `$DEXKIT_BENCH_APK`. A path that is set but wrong is

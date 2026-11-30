@@ -1,0 +1,6 @@
+# Permanent regressions of corpus B: entries the cores once answered differently (see
+# tests/corpus_b.rs). One line per `<name>-<op>.bin` here:
+#
+#   <file> <apk: demo, annotations or multidex> <why it is here>
+#
+# A `.reference` file next to it is what C++ is asked instead (ruling R35).

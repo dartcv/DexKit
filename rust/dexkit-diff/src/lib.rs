@@ -25,6 +25,7 @@ pub mod compare;
 pub mod cpp;
 pub mod cpp_matcher;
 pub mod cpp_strings;
+pub mod determinism;
 pub mod normalize;
 pub mod rust;
 

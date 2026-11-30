@@ -9,7 +9,7 @@ Replace DexKit's native layer with Rust:
 
 - `Core/` (C++ engine, ~12.5k lines first-party, plus vendored slicer, parallel_hashmap,
   Aho-Corasick trie, flatbuffers, linux_syscall_support, thread_helper)
-- `dexkit/src/main/cpp/` (JNI bridge, ~1.1k lines, 36 `Java_org_luckypray_dexkit_DexKitBridge_*` entry points)
+- `dexkit/src/main/cpp/` (JNI bridge, ~1.1k lines, 35 entry points: 33 `DexKitBridge`, 2 `util.NativeReflect`)
 
 Out of scope:
 

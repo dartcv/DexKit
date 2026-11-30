@@ -29,11 +29,16 @@
 //! `any_of`, `none_of` anywhere) declares nothing.
 //!
 //! The walk mirrors the C++ one branch by branch, including what it skips: annotation array
-//! and element values that are strings or methods add no flags (`HasComposite` still looks
-//! into method values), class `using_strings` matchers are never descended into, and the
-//! classes of `method_callers`, `get_methods` and `put_methods` are not declared.
+//! and element values that are strings add no flags, class `using_strings` matchers are never
+//! descended into, and the classes of `method_callers`, `get_methods`, `put_methods` and of
+//! method values are not declared.
 //!
-//! Deliberate differences from C++, all on hostile input only:
+//! Deliberate difference from C++ (ruling R40): the flags of a `MethodMatcher` that is an
+//! annotation value are collected ([`method_value`]). C++ looks into method values for
+//! `HasComposite` only, so the tables they read may be missing and it reads past them; the
+//! answer here is the one C++ gives once an earlier query has built every table.
+//!
+//! Deliberate differences from C++ on hostile input only:
 //! - nesting deeper than [`MAX_MATCHER_DEPTH`] matchers is rejected with
 //!   [`AnalyzeError::TooDeep`] instead of recursing without bound;
 //! - the union vector `AnnotationEncodeArrayMatcher.values` is read through its checked
@@ -291,6 +296,7 @@ fn element(m: AnnotationElementMatcher<'_>, dex_depth: i32, level: Level) -> Res
     let level = level.next()?;
     match m.checked_value()? {
         Some(MatcherValue::Class(c)) => class(Some(c), dex_depth + 1, level),
+        Some(MatcherValue::Method(m)) => method_value(m, dex_depth, level),
         Some(MatcherValue::Field(f)) => field(Some(f), dex_depth + 1, level),
         Some(MatcherValue::Array(a)) => array(a, dex_depth, level),
         Some(MatcherValue::Annotation(a)) => annotation(a, dex_depth, level),
@@ -305,6 +311,7 @@ fn array(m: AnnotationEncodeArrayMatcher<'_>, dex_depth: i32, level: Level) -> R
     for value in m.checked_values()? {
         match value {
             MatcherValue::Class(c) => ret.merge(class(Some(c), dex_depth + 1, level)?),
+            MatcherValue::Method(m) => ret.merge(method_value(m, dex_depth, level)?),
             MatcherValue::Field(f) => ret.merge(field(Some(f), dex_depth + 1, level)?),
             MatcherValue::Array(a) => ret.merge(array(a, dex_depth, level)?),
             MatcherValue::Annotation(a) => ret.merge(annotation(a, dex_depth, level)?),
@@ -312,6 +319,37 @@ fn array(m: AnnotationEncodeArrayMatcher<'_>, dex_depth: i32, level: Level) -> R
         }
     }
     Ok(ret)
+}
+
+/// The flags of a method matcher that is an annotation value (ruling R40; C++ collects none). Like
+/// in C++ it declares no classes.
+///
+/// The annotation may name a method of another dex, whose own row only `K_CALLER_METHOD` (with
+/// `K_METHOD_INVOKING`) leads to. Only the name, the declaring class and the shorty are the same
+/// on the referring row.
+fn method_value(m: MethodMatcher<'_>, dex_depth: i32, level: Level) -> Result<AnalyzeRet> {
+    let mut need_flags = method(Some(m), dex_depth + 1, level)?.need_flags;
+    let reads_row = m.modifiers().is_some()
+        || m.access_flags().is_some()
+        || m.return_type().is_some()
+        || m.parameters().is_some()
+        || m.annotations().is_some()
+        || m.op_codes().is_some()
+        || m.using_strings().is_some()
+        || m.using_fields().is_some()
+        || m.using_numbers_type().is_some()
+        || m.invoking_methods().is_some()
+        || m.method_callers().is_some()
+        || [m.all_of(), m.any_of(), m.none_of()]
+            .into_iter()
+            .any(has_entries);
+    if reads_row {
+        need_flags |= K_CALLER_METHOD | K_METHOD_INVOKING;
+    }
+    Ok(AnalyzeRet {
+        need_flags,
+        ..Default::default()
+    })
 }
 
 /// Merges `f` over every matcher of an optional vector, in order.

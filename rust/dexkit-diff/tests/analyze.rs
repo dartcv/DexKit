@@ -255,6 +255,30 @@ fn using_numbers<'a>(
     (types, values)
 }
 
+/// A value matcher, as the two fields of a union.
+type Value = (AnnotationEncodeValueMatcher, WIPOffset<UnionWIPOffset>);
+
+/// `FindClass` for the classes annotated with the method value, or with what `wrap` makes of it.
+fn class_with_method_value<'a>(
+    b: &mut B<'a>,
+    value: MethodMatcherArgs<'a>,
+    wrap: &dyn Fn(&mut B<'a>, Value) -> Value,
+) -> (Op, Vec<u8>) {
+    let value = method(b, value).as_union_value();
+    let (ty, value) = wrap(b, (AnnotationEncodeValueMatcher::MethodMatcher, value));
+    let el = element(b, "m", ty, value);
+    let a = annotation(b, "a.WithMethod", RetentionPolicyType::Any, &[el]);
+    let anns = Some(annotations(b, &[a]));
+    let c = class(
+        b,
+        ClassMatcherArgs {
+            annotations: anns,
+            ..class_args()
+        },
+    );
+    find_class(b, Some(c))
+}
+
 /// Every query of the corpus, as `(label, op, buffer)`.
 fn corpus() -> Vec<(&'static str, Op, Vec<u8>)> {
     let mut out = Vec::new();
@@ -819,6 +843,87 @@ fn corpus() -> Vec<(&'static str, Op, Vec<u8>)> {
         );
         find_method(b, Some(m))
     });
+    add("method value of an element", &|b| {
+        let us = Some(strings(b, &["x"]));
+        let decl = Some(named(b, "a.NotDeclared"));
+        let op_codes = Some(OpCodesMatcher::create(b, &Default::default()));
+        let mv = MethodMatcherArgs {
+            declaring_class: decl,
+            using_strings: us,
+            op_codes,
+            ..Default::default()
+        };
+        class_with_method_value(b, mv, &|_, v| v)
+    });
+    add("method value of an array", &|b| {
+        let decl = Some(named(b, "a.NotDeclared"));
+        let f = field(
+            b,
+            FieldMatcherArgs {
+                declaring_class: decl,
+                ..Default::default()
+            },
+        );
+        let uf = UsingFieldMatcher::create(
+            b,
+            &UsingFieldMatcherArgs {
+                field: Some(f),
+                ..Default::default()
+            },
+        );
+        let using_fields = Some(b.create_vector(&[uf]));
+        let mv = MethodMatcherArgs {
+            using_fields,
+            ..Default::default()
+        };
+        class_with_method_value(b, mv, &|b, (ty, v)| {
+            let a = array(b, &[(ty, v)]);
+            (
+                AnnotationEncodeValueMatcher::AnnotationEncodeArrayMatcher,
+                a.as_union_value(),
+            )
+        })
+    });
+    add("method value of a nested annotation", &|b| {
+        let anns = Some(annotations(b, &[]));
+        let p = ParameterMatcher::create(
+            b,
+            &ParameterMatcherArgs {
+                annotations: anns,
+                ..Default::default()
+            },
+        );
+        let parameters = Some(b.create_vector(&[p]));
+        let parameters = Some(ParametersMatcher::create(
+            b,
+            &ParametersMatcherArgs {
+                parameters,
+                ..Default::default()
+            },
+        ));
+        let mv = MethodMatcherArgs {
+            parameters,
+            ..Default::default()
+        };
+        class_with_method_value(b, mv, &|b, (ty, v)| {
+            let el = element(b, "m", ty, v);
+            let a = annotation(b, "a.Inner", RetentionPolicyType::Any, &[el]);
+            (
+                AnnotationEncodeValueMatcher::AnnotationMatcher,
+                a.as_union_value(),
+            )
+        })
+    });
+    add("method value by name", &|b| {
+        let method_name = Some(eq(b, "m"));
+        let decl = Some(named(b, "a.NotDeclared"));
+        let mv = MethodMatcherArgs {
+            method_name,
+            declaring_class: decl,
+            ..Default::default()
+        };
+        class_with_method_value(b, mv, &|_, v| v)
+    });
     add("method none of is composite", &|b| {
         let us = Some(strings(b, &["x"]));
         let inner = method(
@@ -980,12 +1085,33 @@ fn rust_analyze(op: Op, bytes: &[u8]) -> AnalyzeRet {
     ret.unwrap_or_else(|e| panic!("{}: {e}", op.name()))
 }
 
+/// The queries with a method matcher as an annotation value, and the flags Rust needs for it.
+/// C++ needs none there (ruling R40). Their declared classes are those of C++, like all others.
+const METHOD_VALUES: &[(&str, u32)] = &[
+    (
+        "method value of an element",
+        K_CALLER_METHOD | K_METHOD_INVOKING | K_OP_SEQUENCE | K_USING_STRING,
+    ),
+    (
+        "method value of an array",
+        K_CALLER_METHOD | K_METHOD_INVOKING | K_METHOD_USING_FIELD | K_FIELD_IDENTITY,
+    ),
+    (
+        "method value of a nested annotation",
+        K_CALLER_METHOD | K_METHOD_INVOKING | K_PARAM_ANNOTATION,
+    ),
+    // Of these, the referring row says all they need.
+    ("method value by name", 0),
+    ("method element method value is composite only", 0),
+];
+
 #[test]
 fn analyze_flags_match_cpp() {
     let corpus = corpus();
     assert!(corpus.len() >= 20, "only {} queries", corpus.len());
     let mut all_flags = 0;
     let mut declaring = 0;
+    let mut method_values = 0;
     for (label, op, bytes) in &corpus {
         let (cpp_flags, cpp_declared) =
             cpp_analyze(*op, bytes).unwrap_or_else(|| panic!("{label}: C++ rejected the query"));
@@ -999,11 +1125,20 @@ fn analyze_flags_match_cpp() {
             "analyze[{label}]: need_flags={:#06x} declared={:?}",
             rust.need_flags, rust.declare_class
         );
-        assert_eq!(rust.need_flags, cpp_flags, "{label}: need_flags");
+        // Ruling R40: only a query with a method value may need more than C++ says, and exactly
+        // what is listed.
+        let more = METHOD_VALUES.iter().find(|(l, _)| l == label);
+        let more = more.map_or(0, |(_, flags)| {
+            method_values += 1;
+            *flags
+        });
+        assert_eq!(cpp_flags & more, 0, "{label}: C++ needs them too");
+        assert_eq!(rust.need_flags, cpp_flags | more, "{label}: need_flags");
         assert_eq!(rust_declared, cpp_declared, "{label}: declare_class");
         all_flags |= cpp_flags;
         declaring += usize::from(!cpp_declared.is_empty());
     }
+    assert_eq!(method_values, METHOD_VALUES.len(), "every listed query ran");
     // Not vacuous: every analysis flag is produced by some query, and some declare classes.
     let expected = K_CLASS_ANNOTATION
         | K_FIELD_ANNOTATION

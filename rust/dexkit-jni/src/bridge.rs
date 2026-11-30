@@ -22,8 +22,8 @@
 //!
 //! Every symbol and Java signature mirrors `dexkit/src/main/cpp/native-bridge.cpp`
 //! and the `external fun` declarations in `DexKitBridge.kt`. The loading,
-//! lifecycle, class-loader, configuration, find, data getter and cross-reference getter entry
-//! points are implemented; the rest still throw `IllegalStateException("not implemented")`.
+//! lifecycle, class-loader, configuration, find, batch find, data getter and cross-reference getter
+//! entry points are implemented; the rest still throw `IllegalStateException("not implemented")`.
 
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -34,7 +34,9 @@ use std::sync::{Arc, LazyLock, PoisonError, RwLock, RwLockReadGuard, RwLockWrite
 
 use dexkit_core::find::FindError;
 use dexkit_core::mmap::Image;
-use dexkit_core::schema::{FindClass, FindField, FindMethod};
+use dexkit_core::schema::{
+    BatchFindClassUsingStrings, BatchFindMethodUsingStrings, FindClass, FindField, FindMethod,
+};
 use dexkit_core::DexKit;
 use jni::objects::{JByteArray, JClass, JLongArray, JObject, JObjectArray, JString};
 use jni::strings::JNIStr;
@@ -317,7 +319,8 @@ fn method_op_codes(env: &mut JNIEnv, token: jlong, id: jlong) -> Result<jintArra
     Ok(array.into_raw())
 }
 
-/// `nativeFindClass` / `nativeFindMethod` / `nativeFindField`: `find` runs on the copied
+/// `nativeFindClass` / `nativeFindMethod` / `nativeFindField` and
+/// `nativeBatchFindClassUsingStrings` / `nativeBatchFindMethodUsingStrings`: `find` runs on the copied
 /// query buffer. The zero token returns null, like C++.
 fn find_query(
     env: &mut JNIEnv,
@@ -408,8 +411,16 @@ jni_exports! {
         };
     val fn Java_org_luckypray_dexkit_DexKitBridge_nativeExportDexFile(ptr: jlong, out_dir: JString) -> ()
         => |env| export_dex_file(env, ptr, &out_dir);
-    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeBatchFindClassUsingStrings(_ptr: jlong, _bytes: JByteArray) -> jbyteArray;
-    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeBatchFindMethodUsingStrings(_ptr: jlong, _bytes: JByteArray) -> jbyteArray;
+    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeBatchFindClassUsingStrings(ptr: jlong, bytes: JByteArray) -> jbyteArray
+        => |env| find_query(env, ptr, &bytes, |kit, buf| {
+            kit.batch_find_class_using_strings(verify_root::<BatchFindClassUsingStrings>(buf)?)
+                .map_err(malformed)
+        });
+    obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeBatchFindMethodUsingStrings(ptr: jlong, bytes: JByteArray) -> jbyteArray
+        => |env| find_query(env, ptr, &bytes, |kit, buf| {
+            kit.batch_find_method_using_strings(verify_root::<BatchFindMethodUsingStrings>(buf)?)
+                .map_err(malformed)
+        });
     obj fn Java_org_luckypray_dexkit_DexKitBridge_nativeFindClass(ptr: jlong, bytes: JByteArray) -> jbyteArray
         => |env| find_query(env, ptr, &bytes, |kit, buf| {
             kit.find_class(verify_root::<FindClass>(buf)?).map_err(malformed)

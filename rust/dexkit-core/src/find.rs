@@ -74,24 +74,34 @@ use crate::string_match::string_matches;
 /// `BATCH_SIZE`: method and field ids per task; classes take half as many class_defs.
 pub const BATCH_SIZE: usize = 1000;
 
-/// Why a find query was rejected: a malformed query (thrown as `IllegalArgumentException`).
+/// Why a find or batch query was rejected: a malformed query (thrown as
+/// `IllegalArgumentException`).
 #[derive(Debug, Error)]
 pub enum FindError {
     #[error(transparent)]
     Analyze(#[from] AnalyzeError),
     #[error(transparent)]
     Match(#[from] MatchError),
+    /// A batch query without a field C++ dereferences unchecked (R27).
+    #[error("{0} must be specified")]
+    Missing(&'static str),
+    /// More keywords than any automaton can hold.
+    #[error("too many keywords")]
+    TooManyKeywords,
 }
 
-type Ids<'a> = Option<Vector<'a, i64>>;
-type Packages<'a> = Option<Vector<'a, ForwardsUOffset<&'a str>>>;
+pub(crate) type Ids<'a> = Option<Vector<'a, i64>>;
+pub(crate) type Packages<'a> = Option<Vector<'a, ForwardsUOffset<&'a str>>>;
+
+/// Ids by dex id.
+pub(crate) type IdSets = HashMap<u32, HashSet<u32>>;
 
 /// `dex_class_map` / `dex_method_map` / `dex_field_map`: the encoded ids of `in_classes`,
 /// `in_methods` or `in_fields` by dex id (`encode_idx >> 32`, `encode_idx & UINT32_MAX`).
 /// `None` when the query has no such list.
-fn id_sets(ids: Ids<'_>) -> Option<HashMap<u32, HashSet<u32>>> {
+pub(crate) fn id_sets(ids: Ids<'_>) -> Option<IdSets> {
     let ids = ids?;
-    let mut sets: HashMap<u32, HashSet<u32>> = HashMap::new();
+    let mut sets = IdSets::new();
     for id in ids {
         sets.entry((id >> 32) as u32).or_default().insert(id as u32);
     }
@@ -117,6 +127,39 @@ fn package_trie(search: Packages<'_>, exclude: Packages<'_>, ignore_case: bool) 
         }
     }
     trie
+}
+
+/// The search and exclude packages of a query.
+pub(crate) struct PackageFilter {
+    trie: PackageTrie,
+    search: bool,
+    exclude: bool,
+    ignore_case: bool,
+}
+
+impl PackageFilter {
+    pub(crate) fn new(search: Packages<'_>, exclude: Packages<'_>, ignore_case: bool) -> Self {
+        PackageFilter {
+            trie: package_trie(search, exclude, ignore_case),
+            search: search.is_some(),
+            exclude: exclude.is_some(),
+            ignore_case,
+        }
+    }
+
+    /// Whether the query has a package list, even an empty one.
+    pub(crate) fn any(&self) -> bool {
+        self.search || self.exclude
+    }
+
+    /// Whether a class `desc` passes: in no excluded package, and in a searched one if asked.
+    pub(crate) fn accepts(&self, desc: &[u8]) -> bool {
+        if !self.any() {
+            return true;
+        }
+        let hit = self.trie.matches(desc, self.ignore_case);
+        !(self.exclude && hit.excluded) && !(self.search && !hit.included)
+    }
 }
 
 /// `NormalizeDeclaredClassLookupName`: a descriptor, a primitive descriptor or the empty
@@ -164,12 +207,9 @@ struct Cx<'q> {
     buf: &'q [u8],
     query_id: u64,
     early: EarlyExit,
-    trie: PackageTrie,
-    search_packages: bool,
-    exclude_packages: bool,
-    ignore_packages_case: bool,
-    in_classes: Option<HashMap<u32, HashSet<u32>>>,
-    in_members: Option<HashMap<u32, HashSet<u32>>>,
+    packages: PackageFilter,
+    in_classes: Option<IdSets>,
+    in_members: Option<IdSets>,
     empty: HashSet<u32>,
     /// `Get{Class,Method}UsingStringsPrefilterPlan` of the root matcher.
     prefilter: Option<StringsPrefilter>,
@@ -186,9 +226,8 @@ struct Scope<'q> {
 impl<'q> Cx<'q> {
     fn scope(&'q self, item: &DexItem) -> Scope<'q> {
         let dex = u32::from(item.id());
-        let slice = |sets: &'q Option<HashMap<u32, HashSet<u32>>>| {
-            sets.as_ref().map(|s| s.get(&dex).unwrap_or(&self.empty))
-        };
+        let slice =
+            |sets: &'q Option<IdSets>| sets.as_ref().map(|s| s.get(&dex).unwrap_or(&self.empty));
         Scope {
             cx: self,
             in_classes: slice(&self.in_classes),
@@ -202,7 +241,7 @@ impl<'q> Cx<'q> {
     }
 
     fn has_packages(&self) -> bool {
-        self.search_packages || self.exclude_packages
+        self.packages.any()
     }
 
     /// `ScanFindRange` / `ScanFindItems`: `try_match` on every id. With early exit, `task`
@@ -229,12 +268,7 @@ impl<'q> Cx<'q> {
 impl Scope<'_> {
     /// The package filter on the declaring type `desc`.
     fn packages_ok(&self, desc: &[u8]) -> bool {
-        let cx = self.cx;
-        if !cx.has_packages() {
-            return true;
-        }
-        let hit = cx.trie.matches(desc, cx.ignore_packages_case);
-        !(cx.exclude_packages && hit.excluded) && !(cx.search_packages && !hit.included)
+        self.cx.packages.accepts(desc)
     }
 
     fn class_ok(&self, type_idx: u32) -> bool {
@@ -687,7 +721,7 @@ fn declared_class(
     (position < items.len()).then_some((position, type_idx))
 }
 
-fn finish<T>(mut b: FlatBufferBuilder<'_>, root: flatbuffers::WIPOffset<T>) -> Vec<u8> {
+pub(crate) fn finish<T>(mut b: FlatBufferBuilder<'_>, root: flatbuffers::WIPOffset<T>) -> Vec<u8> {
     b.finish(root, None);
     b.finished_data().to_vec()
 }
@@ -710,10 +744,7 @@ impl DexKit {
             buf,
             query_id: next_query_id(),
             early: EarlyExit::new(find_first),
-            trie: package_trie(search, exclude, ignore_case),
-            search_packages: search.is_some(),
-            exclude_packages: exclude.is_some(),
-            ignore_packages_case: ignore_case,
+            packages: PackageFilter::new(search, exclude, ignore_case),
             in_classes: id_sets(in_classes),
             in_members: id_sets(in_members),
             empty: HashSet::new(),

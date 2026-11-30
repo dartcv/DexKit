@@ -26,7 +26,9 @@ use dexkit_core::error::{Error, Result};
 use dexkit_core::exec::{Executor, ScopedExecutor};
 use dexkit_core::find::FindError;
 use dexkit_core::mmap::Image;
-use dexkit_core::schema::{FindClass, FindField, FindMethod};
+use dexkit_core::schema::{
+    BatchFindClassUsingStrings, BatchFindMethodUsingStrings, FindClass, FindField, FindMethod,
+};
 use dexkit_core::DexKit;
 
 use crate::backend::{fnv1a64, Backend, DexItemInfo, Op};
@@ -109,10 +111,17 @@ impl Backend for RustBackend {
 
     /// Runs `op` like the JNI bridge does and encodes the result like the C++ shim: a
     /// FlatBuffers buffer, the length-prefixed records of `cpp/shim.h`, or empty for null.
-    /// Operations that are not implemented yet panic.
     fn query(&self, op: Op, input: &[u8]) -> Vec<u8> {
         let kit = &self.kit;
         match op {
+            Op::BatchFindClassUsingStrings => find(
+                op,
+                kit.batch_find_class_using_strings(root::<BatchFindClassUsingStrings>(op, input)),
+            ),
+            Op::BatchFindMethodUsingStrings => find(
+                op,
+                kit.batch_find_method_using_strings(root::<BatchFindMethodUsingStrings>(op, input)),
+            ),
             Op::FindClass => find(op, kit.find_class(root::<FindClass>(op, input))),
             Op::FindMethod => find(op, kit.find_method(root::<FindMethod>(op, input))),
             Op::FindField => find(op, kit.find_field(root::<FindField>(op, input))),
@@ -164,10 +173,6 @@ impl Backend for RustBackend {
                 }
                 out
             }
-            _ => panic!(
-                "RustBackend: unsupported op {} (not implemented yet)",
-                op.name()
-            ),
         }
     }
 }

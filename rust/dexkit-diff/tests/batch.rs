@@ -1,0 +1,1615 @@
+// DexKit - An high-performance runtime parsing library for dex
+// implemented in Rust.
+// Copyright (C) 2022-2023 LuckyPray
+// https://github.com/LuckyPray/DexKit
+//
+// This program is free software: you can redistribute it and/or
+// modify it under the terms of the GNU Lesser General Public
+// License as published by the Free Software Foundation, either
+// version 3 of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see
+// <https://www.gnu.org/licenses/>.
+
+//! Batch parity: `BatchFindClassUsingStrings` and `BatchFindMethodUsingStrings` of the Rust core
+//! must return what the full C++ `DexKit::Batch*` returns: the groups in C++ order, and the rows
+//! of every group in C++ order, for
+//!
+//! - the batch examples of the README and KDoc, with exact row counts, and one 300-group query;
+//! - hand-written groups for every merge rule of the keyword map (duplicate keys, texts, types
+//!   and case flags, empty and missing texts, anchors), each under every kind of scope;
+//! - random batches;
+//! - keywords that normalize to the empty text, whose C++ automaton hits are observable.
+//!
+//! Every query runs as both operations and twice per engine (before and after the inverted
+//! index exists), with C++ and Rust on 1 thread and then on N, Rust genuinely in parallel. A
+//! scope with an empty exclude list filters nothing but takes the scanning path, so the
+//! inverted index path and the scan are both diffed.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use dexkit_core::exec::{Executor, Job, ScopedExecutor};
+use dexkit_core::index::encode_id;
+use dexkit_core::schema::*;
+use dexkit_diff::{assert_same, demo_apk, multidex_apk, Backend, CppBackend, Op, RustBackend};
+use flatbuffers::{FlatBufferBuilder, ForwardsUOffset, Vector, WIPOffset};
+use StringMatchType as T;
+
+type B<'a> = FlatBufferBuilder<'a>;
+
+const OPS: [Op; 2] = [
+    Op::BatchFindClassUsingStrings,
+    Op::BatchFindMethodUsingStrings,
+];
+
+// ---- building ------------------------------------------------------------------------------
+
+/// A text of a group: its value, match type and case flag.
+type Text = (String, T, bool);
+
+/// A `BatchUsingStringsMatcher`. `None` leaves the field out of the table.
+#[derive(Clone, Debug)]
+struct Group {
+    key: Option<String>,
+    texts: Option<Vec<(Option<String>, T, bool)>>,
+}
+
+fn group(key: &str, texts: &[(&str, T, bool)]) -> Group {
+    Group {
+        key: Some(key.to_owned()),
+        texts: Some(
+            texts
+                .iter()
+                .map(|&(v, t, ic)| (Some(v.to_owned()), t, ic))
+                .collect(),
+        ),
+    }
+}
+
+/// `groups(mapOf(key to texts), matchType, ignoreCase)`.
+fn keywords(key: &str, texts: &[&str], ty: T, ignore_case: bool) -> Group {
+    let texts: Vec<_> = texts.iter().map(|&v| (v, ty, ignore_case)).collect();
+    group(key, &texts)
+}
+
+#[derive(Default, Clone, Debug)]
+struct Scope {
+    search: Option<Vec<String>>,
+    exclude: Option<Vec<String>>,
+    ignore_case: bool,
+    in_classes: Option<Vec<i64>>,
+    in_methods: Option<Vec<i64>>,
+}
+
+fn owned(xs: &[&str]) -> Option<Vec<String>> {
+    Some(xs.iter().map(|x| (*x).to_owned()).collect())
+}
+
+type Groups<'a> = WIPOffset<Vector<'a, ForwardsUOffset<BatchUsingStringsMatcher<'a>>>>;
+
+fn matchers<'a>(b: &mut B<'a>, groups: &[Group]) -> Groups<'a> {
+    let groups: Vec<_> = groups
+        .iter()
+        .map(|g| {
+            let using_strings = g.texts.as_ref().map(|texts| {
+                let texts: Vec<_> = texts
+                    .iter()
+                    .map(|(value, match_type, ignore_case)| {
+                        let value = value.as_ref().map(|v| b.create_string(v));
+                        StringMatcher::create(
+                            b,
+                            &StringMatcherArgs {
+                                value,
+                                match_type: *match_type,
+                                ignore_case: *ignore_case,
+                            },
+                        )
+                    })
+                    .collect();
+                b.create_vector(&texts)
+            });
+            let union_key = g.key.as_ref().map(|k| b.create_string(k));
+            BatchUsingStringsMatcher::create(
+                b,
+                &BatchUsingStringsMatcherArgs {
+                    union_key,
+                    using_strings,
+                },
+            )
+        })
+        .collect();
+    b.create_vector(&groups)
+}
+
+type Packages<'a> = WIPOffset<Vector<'a, ForwardsUOffset<&'a str>>>;
+
+fn packages<'a>(b: &mut B<'a>, ps: &Option<Vec<String>>) -> Option<Packages<'a>> {
+    let ps: Vec<_> = ps.as_ref()?.iter().map(|p| b.create_string(p)).collect();
+    Some(b.create_vector(&ps))
+}
+
+/// The query of `op`; `groups == None` leaves the matchers out.
+fn batch(op: Op, s: &Scope, groups: Option<&[Group]>) -> Vec<u8> {
+    let mut b = FlatBufferBuilder::new();
+    let search_packages = packages(&mut b, &s.search);
+    let exclude_packages = packages(&mut b, &s.exclude);
+    let in_classes = s.in_classes.as_ref().map(|v| b.create_vector(v));
+    let in_methods = s.in_methods.as_ref().map(|v| b.create_vector(v));
+    let matchers = groups.map(|g| matchers(&mut b, g));
+    let ignore_packages_case = s.ignore_case;
+    match op {
+        Op::BatchFindClassUsingStrings => {
+            let root = BatchFindClassUsingStrings::create(
+                &mut b,
+                &BatchFindClassUsingStringsArgs {
+                    search_packages,
+                    exclude_packages,
+                    ignore_packages_case,
+                    in_classes,
+                    matchers,
+                },
+            );
+            b.finish(root, None);
+        }
+        _ => {
+            let root = BatchFindMethodUsingStrings::create(
+                &mut b,
+                &BatchFindMethodUsingStringsArgs {
+                    search_packages,
+                    exclude_packages,
+                    ignore_packages_case,
+                    in_classes,
+                    in_methods,
+                    matchers,
+                },
+            );
+            b.finish(root, None);
+        }
+    }
+    b.finished_data().to_vec()
+}
+
+// ---- reading -------------------------------------------------------------------------------
+
+/// The `(union key, row count)` pairs of a batch result, in order.
+fn counts(op: Op, bytes: &[u8]) -> Counts {
+    let row = |key: Option<&str>, n: usize| (key.unwrap_or("<none>").to_owned(), n);
+    match op {
+        Op::BatchFindClassUsingStrings => flatbuffers::root::<BatchClassMetaArrayHolder>(bytes)
+            .unwrap()
+            .items()
+            .into_iter()
+            .flatten()
+            .map(|i| row(i.union_key(), i.classes().map_or(0, |v| v.len())))
+            .collect(),
+        _ => flatbuffers::root::<BatchMethodMetaArrayHolder>(bytes)
+            .unwrap()
+            .items()
+            .into_iter()
+            .flatten()
+            .map(|i| row(i.union_key(), i.methods().map_or(0, |v| v.len())))
+            .collect(),
+    }
+}
+
+fn threads() -> u32 {
+    std::thread::available_parallelism()
+        .map_or(4, |n| n.get() as u32)
+        .max(2)
+}
+
+/// A query of a corpus: its groups under one scope, run as both operations.
+struct Case {
+    label: String,
+    scope: Scope,
+    groups: Vec<Group>,
+}
+
+fn case(label: impl Into<String>, scope: &Scope, groups: Vec<Group>) -> Case {
+    Case {
+        label: label.into(),
+        scope: scope.clone(),
+        groups,
+    }
+}
+
+/// The `(union key, row count)` pairs of a result, in order.
+type Counts = Vec<(String, usize)>;
+
+/// What was diffed: per `(apk, setting)`, `(queries, groups, non-empty groups, rows)`, and per
+/// `(apk, op, label)` the C++ `(key, rows)` list, which no setting may change.
+#[derive(Default)]
+struct Tally {
+    settings: BTreeMap<String, [usize; 4]>,
+    results: BTreeMap<(String, &'static str, String), Counts>,
+}
+
+impl Tally {
+    fn add(&mut self, apk: &str, setting: &str, op: Op, label: &str, got: Counts) {
+        let e = self
+            .settings
+            .entry(format!("{apk} {setting} {}", op.name()))
+            .or_default();
+        e[0] += 1;
+        e[1] += got.len();
+        e[2] += got.iter().filter(|g| g.1 > 0).count();
+        e[3] += got.iter().map(|g| g.1).sum::<usize>();
+        let key = (apk.to_owned(), op.name(), label.to_owned());
+        let first = self.results.entry(key).or_insert_with(|| got.clone());
+        assert_eq!(*first, got, "{apk} {label}: C++ varies between runs");
+    }
+
+    fn report(&self, test: &str) {
+        for (key, [queries, groups, non_empty, rows]) in &self.settings {
+            println!(
+                "{test}[{key}]: {queries} queries, {groups} groups ({non_empty} non-empty), \
+                 {rows} rows"
+            );
+        }
+    }
+
+    /// Every one of the `settings` settings diffed at least these `(apk, [class batches, method
+    /// batches])` numbers of `(non-empty groups, rows)`.
+    fn floor(&self, settings: usize, floors: &[(&str, [(usize, usize); 2])]) {
+        assert_eq!(self.settings.len(), settings * 2 * floors.len());
+        for (key, got) in &self.settings {
+            let apk = key.split(' ').next();
+            let floor = floors.iter().find(|f| Some(f.0) == apk).expect("a floor");
+            let (non_empty, rows) = floor.1[usize::from(key.ends_with(OPS[1].name()))];
+            assert!(
+                got[2] >= non_empty && got[3] >= rows,
+                "{key}: {got:?} (queries, groups, non-empty, rows), want at least {non_empty} \
+                 non-empty groups and {rows} rows"
+            );
+        }
+    }
+
+    fn rows(&self, apk: &str, op: Op, label: &str) -> &[(String, usize)] {
+        &self.results[&(apk.to_owned(), op.name(), label.to_owned())]
+    }
+}
+
+/// Diffs every case on `path` as both operations: fresh engines per thread setting, two passes.
+fn diff(apk: &str, path: &Path, cases: impl Fn(&RustBackend) -> Vec<Case>, tally: &mut Tally) {
+    for n in [1, threads()] {
+        let cpp = CppBackend::open(path);
+        let rust = RustBackend::open(path);
+        cpp.set_thread_num(n);
+        rust.run_on_threads(n);
+        let cases = cases(&rust);
+        for pass in ["cold", "warm"] {
+            for c in &cases {
+                for op in OPS {
+                    diff_one(
+                        apk,
+                        &cpp,
+                        &rust,
+                        op,
+                        c,
+                        &format!("threads={n}/{pass}"),
+                        tally,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn diff_one(
+    apk: &str,
+    cpp: &CppBackend,
+    rust: &RustBackend,
+    op: Op,
+    c: &Case,
+    setting: &str,
+    tally: &mut Tally,
+) {
+    let bytes = batch(op, &c.scope, Some(&c.groups));
+    let want = cpp
+        .try_query(op, &bytes)
+        .unwrap_or_else(|e| panic!("{apk} {}: C++ failed: {e}", c.label));
+    let got = rust.query(op, &bytes);
+    let rows = counts(op, &want);
+    assert_eq!(
+        counts(op, &got),
+        rows,
+        "{apk} {} {} {setting}: (key, rows), Rust on the left",
+        op.name(),
+        c.label
+    );
+    assert_same(op, &bytes, &want, &got);
+    tally.add(apk, setting, op, &c.label, rows);
+}
+
+/// `(apk label, path, names)` of both fixtures.
+fn apks() -> [(&'static str, std::path::PathBuf, &'static Names); 2] {
+    [
+        ("demo", demo_apk(), &DEMO),
+        ("multidex", multidex_apk(), &MULTIDEX),
+    ]
+}
+
+/// The literals the hand-written cases use.
+struct Names {
+    pkg: &'static str,
+    case_pkg: &'static str,
+    other_pkg: &'static str,
+    /// A literal, and the same with the case of its letters swapped.
+    equal: &'static str,
+    equal_swapped: &'static str,
+    /// Another literal, used by some method together with `equal` (`and`), or not (`other`).
+    and: &'static str,
+    other: &'static str,
+    part: &'static str,
+    prefix: &'static str,
+    suffix: &'static str,
+}
+
+const DEMO: Names = Names {
+    pkg: "org.luckypray.dexkit.demo",
+    case_pkg: "ORG.LuckyPray.DexKit.Demo",
+    other_pkg: "androidx",
+    equal: "PlayActivity",
+    equal_swapped: "pLAYaCTIVITY",
+    and: "onCreate",
+    other: "getRandomDice: ",
+    part: "Activity",
+    prefix: "on",
+    suffix: ": ",
+};
+
+const MULTIDEX: Names = Names {
+    pkg: "p2",
+    case_pkg: "P2",
+    other_pkg: "p3",
+    equal: "helper",
+    equal_swapped: "HELPER",
+    and: "u",
+    other: "hello",
+    part: "el",
+    prefix: "he",
+    suffix: "r",
+};
+
+/// Every distinct UTF-8 literal, and the literals of every method that uses some.
+fn literals(rust: &RustBackend) -> (Vec<String>, Vec<Vec<String>>) {
+    let mut all = BTreeSet::new();
+    let mut methods = Vec::new();
+    for item in rust.kit().dex_items() {
+        for m in 0..item.dex().method_count() as u32 {
+            let strings: BTreeSet<String> = item
+                .method_using_string_ids(m)
+                .into_iter()
+                .filter_map(|id| String::from_utf8(item.string(id).to_vec()).ok())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !strings.is_empty() {
+                all.extend(strings.iter().cloned());
+                methods.push(strings.into_iter().collect());
+            }
+        }
+    }
+    (all.into_iter().collect(), methods)
+}
+
+// ---- random ----------------------------------------------------------------------------------
+
+/// A small deterministic generator (xorshift64*).
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % n
+    }
+    fn chance(&mut self, percent: usize) -> bool {
+        self.next(100) < percent
+    }
+    fn pick<'x, X>(&mut self, xs: &'x [X]) -> &'x X {
+        &xs[self.next(xs.len())]
+    }
+}
+
+/// A piece of `s` (a head, a tail, a middle or all of it), cut at character boundaries, under a
+/// match type; it matches `s` most of the time.
+fn piece(r: &mut Rng, s: &str) -> Text {
+    let chars: Vec<char> = s.chars().take(60).collect();
+    let cut = 1 + r.next(chars.len());
+    let (text, ty): (String, T) = match r.next(8) {
+        0 | 1 => (s.to_owned(), T::Equal),
+        2 => (chars[..cut].iter().collect(), T::StartWith),
+        3 => (s.chars().skip(cut - 1).collect(), T::EndWith),
+        4 => (format!("^{s}$"), T::SimilarRegex),
+        5 => (
+            format!("^{}", chars[..cut].iter().collect::<String>()),
+            T::SimilarRegex,
+        ),
+        6 => (
+            format!("{}$", s.chars().skip(cut - 1).collect::<String>()),
+            T::SimilarRegex,
+        ),
+        _ => (chars[r.next(cut)..cut].iter().collect(), T::Contains),
+    };
+    match r.next(6) {
+        0 => (text.to_ascii_uppercase(), ty, true),
+        1 => (text, ty, true),
+        2 => (
+            text,
+            *r.pick(&[T::Contains, T::StartWith, T::EndWith, T::Equal]),
+            false,
+        ),
+        _ => (text, ty, false),
+    }
+}
+
+fn text_group(key: String, texts: Vec<Text>) -> Group {
+    Group {
+        key: Some(key),
+        texts: Some(texts.into_iter().map(|(v, t, i)| (Some(v), t, i)).collect()),
+    }
+}
+
+/// `count` groups of 1 to 3 pieces of the literals of one method each.
+fn sampled_groups(r: &mut Rng, methods: &[Vec<String>], count: usize) -> Vec<Group> {
+    (0..count)
+        .map(|i| {
+            let strings = r.pick(methods);
+            let texts = (0..1 + r.next(3))
+                .map(|_| {
+                    let s = r.pick(strings);
+                    piece(r, s)
+                })
+                .collect();
+            text_group(format!("group {:03}", (i * 7) % count), texts)
+        })
+        .collect()
+}
+
+// ---- the README batch ------------------------------------------------------------------------
+
+/// The batch queries of the KDoc of `BatchFind*UsingStrings` and of `UnitTest.kt`, the only
+/// batch examples there are (the README describes the feature without one).
+fn example_cases(rust: &RustBackend) -> Vec<Case> {
+    let class = |name: &str| -> Vec<i64> {
+        let (dex, t) = rust
+            .kit()
+            .class_decl(format!("L{};", name.replace('.', "/")).as_bytes())
+            .expect("a demo class");
+        vec![encode_id(dex, t)]
+    };
+    let pkg = Scope {
+        search: owned(&["org.luckypray.dexkit.demo"]),
+        ..Default::default()
+    };
+    let no_hook = Scope {
+        exclude: owned(&["org.luckypray.dexkit.demo.hook"]),
+        ..Default::default()
+    };
+    let within = |name: &str| Scope {
+        in_classes: Some(class(&format!("org.luckypray.dexkit.demo.{name}"))),
+        ..Default::default()
+    };
+    let play = || {
+        vec![keywords(
+            "SearchGroup",
+            &["PlayActivity"],
+            T::Contains,
+            true,
+        )]
+    };
+    let dice = || {
+        vec![keywords(
+            "SearchGroup",
+            &["getRandomDice: "],
+            T::Contains,
+            false,
+        )]
+    };
+    let mut cases = vec![
+        case(
+            "kdoc",
+            &Scope::default(),
+            vec![
+                keywords("Class1", &["TAG", "TAG1", "TAG2"], T::Equal, false),
+                keywords(
+                    "Class2",
+                    &["Handler", "Handler1", "Handler2"],
+                    T::Equal,
+                    false,
+                ),
+            ],
+        ),
+        case("play", &Scope::default(), play()),
+        case("play in PlayActivity", &within("PlayActivity"), play()),
+        case("play in MainActivity", &within("MainActivity"), play()),
+        case("dice outside hook", &no_hook, dice()),
+        case("dice in RandomUtil", &within("RandomUtil"), dice()),
+        case("dice in MainActivity", &within("MainActivity"), dice()),
+        case(
+            "activities",
+            &pkg,
+            vec![
+                keywords(
+                    "main_activity",
+                    &["onClick: playButton"],
+                    T::Contains,
+                    false,
+                ),
+                keywords(
+                    "play_activity",
+                    &["onClick: rollButton"],
+                    T::Contains,
+                    false,
+                ),
+            ],
+        ),
+    ];
+    for ty in [
+        T::Contains,
+        T::StartWith,
+        T::EndWith,
+        T::SimilarRegex,
+        T::Equal,
+    ] {
+        for ic in [false, true] {
+            let modes = [
+                ("missing", &["dexkit-no-such-literal-9187"][..]),
+                ("hit", &["PlayActivity"]),
+                ("empty", &[""]),
+                ("case", &["playactivity"]),
+                ("and", &["PlayActivity", "onCreate"]),
+            ];
+            let groups = modes
+                .iter()
+                .map(|&(key, words)| {
+                    // `StringMatcher.innerBuild`: an empty value is always `Equals`.
+                    let ty = if words == [""] { T::Equal } else { ty };
+                    keywords(key, words, ty, ic)
+                })
+                .collect();
+            cases.push(case(
+                format!("modes {ty:?} {ic}"),
+                &Scope::default(),
+                groups,
+            ));
+        }
+    }
+    cases
+}
+
+/// The key of a group, its class rows and its method rows.
+type ExampleRow = (&'static str, usize, usize);
+
+/// The rows of the examples on the demo APK, by group in key order.
+const EXAMPLE_ROWS: &[(&str, &[ExampleRow])] = &[
+    ("kdoc", &[("Class1", 0, 0), ("Class2", 0, 0)]),
+    ("play", &[("SearchGroup", 1, 3)]),
+    ("play in PlayActivity", &[("SearchGroup", 1, 3)]),
+    ("play in MainActivity", &[("SearchGroup", 0, 0)]),
+    ("dice outside hook", &[("SearchGroup", 1, 1)]),
+    ("dice in RandomUtil", &[("SearchGroup", 1, 1)]),
+    ("dice in MainActivity", &[("SearchGroup", 0, 0)]),
+    (
+        "activities",
+        &[("main_activity", 1, 1), ("play_activity", 1, 1)],
+    ),
+];
+
+/// The same for the "modes" examples, which differ only in the case flag.
+fn mode_rows(ignore_case: bool) -> Vec<ExampleRow> {
+    let case = if ignore_case { (1, 3) } else { (0, 0) };
+    vec![
+        ("and", 1, 1),
+        ("case", case.0, case.1),
+        ("empty", 87, 150),
+        ("hit", 1, 3),
+        ("missing", 0, 0),
+    ]
+}
+
+/// The README batch examples with their exact row counts, and one 300-group query sampled from
+/// the demo strings.
+#[test]
+fn batch_queries_match_cpp() {
+    let mut tally = Tally::default();
+    diff("demo", &demo_apk(), example_cases, &mut tally);
+    let mut expected: Vec<(String, Vec<_>)> = EXAMPLE_ROWS
+        .iter()
+        .map(|(label, groups)| ((*label).to_owned(), groups.to_vec()))
+        .collect();
+    for ty in [
+        T::Contains,
+        T::StartWith,
+        T::EndWith,
+        T::SimilarRegex,
+        T::Equal,
+    ] {
+        for ic in [false, true] {
+            expected.push((format!("modes {ty:?} {ic}"), mode_rows(ic)));
+        }
+    }
+    assert_eq!(expected.len() * 2, tally.results.len());
+    for (label, groups) in &expected {
+        for (op, column) in OPS.into_iter().zip([0, 1]) {
+            let want: Vec<_> = groups
+                .iter()
+                .map(|&(key, classes, methods)| (key.to_owned(), [classes, methods][column]))
+                .collect();
+            assert_eq!(tally.rows("demo", op, label), want, "{label} {}", op.name());
+        }
+    }
+    tally.report("examples");
+
+    let mut tally = Tally::default();
+    let sampled = |rust: &RustBackend| {
+        let (_, methods) = literals(rust);
+        let groups = sampled_groups(&mut Rng(0xDE7C), &methods, 300);
+        let scan = Scope {
+            exclude: owned(&[]),
+            ..Default::default()
+        };
+        vec![
+            case("300 groups", &Scope::default(), groups.clone()),
+            case("300 groups, scanning", &scan, groups),
+        ]
+    };
+    diff("demo", &demo_apk(), sampled, &mut tally);
+    tally.report("300 groups");
+    for op in OPS {
+        let rows = tally.rows("demo", op, "300 groups");
+        assert_eq!(rows.len(), 300);
+        assert_eq!(rows, tally.rows("demo", op, "300 groups, scanning"));
+    }
+    tally.floor(4, &[("demo", [(490, 37782), (488, 375008)])]);
+}
+
+// ---- hand-written cases ----------------------------------------------------------------------
+
+/// The scopes every hand-written case runs under.
+fn scopes(rust: &RustBackend, n: &Names) -> Vec<(&'static str, Scope)> {
+    let none = Scope::default();
+    let mut classes = Vec::new();
+    let mut other_classes = Vec::new();
+    let mut methods = Vec::new();
+    for item in rust.kit().dex_items() {
+        let id = item.id();
+        let (chosen, rest): (Vec<_>, Vec<_>) = item.class_def_types().partition(|t| t % 2 == 0);
+        classes.extend(chosen.into_iter().map(|t| encode_id(id, t)));
+        other_classes.extend(rest.into_iter().map(|t| encode_id(id, t)));
+        let all = 0..item.dex().method_count() as u32;
+        methods.extend(all.step_by(2).map(|m| encode_id(id, m)));
+    }
+    // Ids of no dex, of no class, and one whose high bits are not a dex id: they select nothing.
+    classes.extend([encode_id(999, 0), encode_id(0, u32::MAX), -1, i64::MIN]);
+    methods.extend([encode_id(999, 0), encode_id(0, u32::MAX), -1, i64::MIN]);
+    let descriptor = format!("L{}/", n.pkg.replace('.', "/"));
+    vec![
+        ("none", none.clone()),
+        (
+            "scan",
+            Scope {
+                exclude: owned(&[]),
+                ..none.clone()
+            },
+        ),
+        (
+            "search",
+            Scope {
+                search: owned(&[n.pkg]),
+                ..none.clone()
+            },
+        ),
+        (
+            "search descriptor and other",
+            Scope {
+                search: owned(&[&descriptor, n.other_pkg]),
+                ..none.clone()
+            },
+        ),
+        (
+            "search, wrong case",
+            Scope {
+                search: owned(&[n.case_pkg]),
+                ..none.clone()
+            },
+        ),
+        (
+            "search, ignoring case",
+            Scope {
+                search: owned(&[n.case_pkg]),
+                ignore_case: true,
+                ..none.clone()
+            },
+        ),
+        (
+            "exclude",
+            Scope {
+                exclude: owned(&[n.pkg]),
+                ..none.clone()
+            },
+        ),
+        (
+            "exclude, ignoring case",
+            Scope {
+                exclude: owned(&[n.case_pkg]),
+                ignore_case: true,
+                ..none.clone()
+            },
+        ),
+        (
+            "search and exclude",
+            Scope {
+                search: owned(&[n.pkg, n.other_pkg]),
+                exclude: owned(&[n.other_pkg]),
+                ..none.clone()
+            },
+        ),
+        (
+            "search nothing",
+            Scope {
+                search: owned(&[]),
+                ..none.clone()
+            },
+        ),
+        (
+            "odd packages",
+            Scope {
+                search: owned(&["", "L", "/", n.pkg]),
+                ..none.clone()
+            },
+        ),
+        (
+            "in_classes",
+            Scope {
+                in_classes: Some(classes.clone()),
+                ..none.clone()
+            },
+        ),
+        (
+            "in_classes, the others",
+            Scope {
+                in_classes: Some(other_classes),
+                ..none.clone()
+            },
+        ),
+        (
+            "in_classes, none",
+            Scope {
+                in_classes: Some(Vec::new()),
+                ..none.clone()
+            },
+        ),
+        (
+            "in_methods",
+            Scope {
+                in_methods: Some(methods.clone()),
+                ..none.clone()
+            },
+        ),
+        (
+            "in_methods, none",
+            Scope {
+                in_methods: Some(Vec::new()),
+                ..none.clone()
+            },
+        ),
+        (
+            "everything",
+            Scope {
+                search: owned(&[n.pkg]),
+                exclude: owned(&["no.such.package"]),
+                ignore_case: true,
+                in_classes: Some(classes),
+                in_methods: Some(methods),
+            },
+        ),
+    ]
+}
+
+/// Groups for every rule of the keyword map. Texts that normalize to the empty one, other than
+/// an `Equal` empty one, have their own test.
+fn groups(n: &Names) -> Vec<(&'static str, Vec<Group>)> {
+    let (c, s, e, q, x) = (
+        T::Contains,
+        T::StartWith,
+        T::EndWith,
+        T::Equal,
+        T::SimilarRegex,
+    );
+    let none: &[(&str, T, bool)] = &[];
+    let (head, tail) = (format!("^{}", n.prefix), format!("{}$", n.suffix));
+    let whole = format!("^{}$", n.equal);
+    let inner = format!("a^{}$b", n.equal);
+    vec![
+        ("no groups", vec![]),
+        (
+            "every type",
+            vec![
+                group("contains", &[(n.part, c, false)]),
+                group("start", &[(n.prefix, s, false)]),
+                group("end", &[(n.suffix, e, false)]),
+                group("equal", &[(n.equal, q, false)]),
+                group("missing", &[("zz-none", c, false)]),
+                group("part of no string", &[(&n.part[1..], q, false)]),
+            ],
+        ),
+        (
+            "every type, ignoring case",
+            vec![
+                group("contains", &[(&n.part.to_uppercase(), c, true)]),
+                group("start", &[(&n.prefix.to_uppercase(), s, true)]),
+                group("end", &[(&n.suffix.to_uppercase(), e, true)]),
+                group("equal", &[(n.equal_swapped, q, true)]),
+                group("equal, with case", &[(n.equal_swapped, q, false)]),
+            ],
+        ),
+        (
+            "SimilarRegex",
+            vec![
+                group("contains", &[(n.equal, x, false)]),
+                group("start", &[(&head, x, false)]),
+                group("end", &[(&tail, x, false)]),
+                group("equal", &[(&whole, x, false)]),
+                group("literal", &[(&inner, x, false)]),
+            ],
+        ),
+        (
+            "and",
+            vec![
+                group("both", &[(n.equal, q, false), (n.and, q, false)]),
+                group(
+                    "with a missing one",
+                    &[(n.equal, q, false), ("zz", c, false)],
+                ),
+                group(
+                    "same text twice",
+                    &[(n.equal, q, false), (n.equal, q, false)],
+                ),
+            ],
+        ),
+        // Byte order, not query order, and not a code point or locale order.
+        (
+            "key order",
+            vec![
+                group("\u{10000}", &[(n.equal, c, false)]),
+                group("\u{ffee}", &[(n.equal, c, false)]),
+                group("é", &[(n.part, c, false)]),
+                group("z", &[(n.part, c, false)]),
+                group("Z", &[(n.prefix, s, false)]),
+                group("", &[(n.equal, c, false)]),
+                group("a\0b", &[(n.equal, c, false)]),
+                group("a", &[(n.equal, c, false)]),
+            ],
+        ),
+        (
+            "same key, other texts",
+            vec![
+                group("k", &[(n.equal, q, false)]),
+                group("l", &[(n.equal, q, false)]),
+                group("k", &[(n.and, q, false)]),
+            ],
+        ),
+        (
+            "same key, same text",
+            vec![
+                group("k", &[(n.equal, q, false)]),
+                group("k", &[(n.equal, q, false)]),
+            ],
+        ),
+        (
+            "same key, no text in one",
+            vec![group("k", none), group("k", &[(n.equal, q, false)])],
+        ),
+        (
+            "same text, the last type wins",
+            vec![
+                group("1", &[(n.prefix, q, false), (n.prefix, s, false)]),
+                group("2", &[(n.suffix, e, false), (n.suffix, q, false)]),
+            ],
+        ),
+        (
+            "same text in two groups, loosened by the second",
+            vec![
+                group("1", &[(n.part, q, false)]),
+                group("2", &[(n.part, c, false)]),
+            ],
+        ),
+        (
+            "same text in two groups, tightened by the second",
+            vec![
+                group("1", &[(n.part, c, false)]),
+                group("2", &[(n.part, q, false)]),
+            ],
+        ),
+        (
+            "a regex sets the type of its stripped text",
+            vec![
+                group("1", &[(n.prefix, c, false)]),
+                group("2", &[(&head, x, false)]),
+                group("3", &[(&whole, x, false)]),
+                group("4", &[(n.equal, c, false)]),
+                group("5", &[(n.suffix, q, false)]),
+                group("6", &[(&tail, x, false)]),
+            ],
+        ),
+        (
+            "same text, both case flags",
+            vec![
+                group("1", &[(n.equal_swapped, q, false)]),
+                group("2", &[(n.equal_swapped, q, true)]),
+            ],
+        ),
+        (
+            "same text, both case flags and types",
+            vec![
+                group("1", &[(n.part, q, true)]),
+                group("2", &[(n.part, c, false)]),
+                group("3", &[(&n.part.to_uppercase(), c, true)]),
+                group("4", &[(&n.part.to_uppercase(), q, false)]),
+            ],
+        ),
+        (
+            "texts differing in case",
+            vec![
+                group("1", &[(n.equal, q, false)]),
+                group("2", &[(n.equal_swapped, q, false)]),
+                group("3", &[(n.equal_swapped, c, true)]),
+                group("4", &[(n.equal, q, false), (n.equal_swapped, c, true)]),
+            ],
+        ),
+        (
+            "overlapping texts",
+            vec![
+                group("1", &[(n.equal, q, false)]),
+                group("2", &[(&n.equal[..1], s, false)]),
+                group("3", &[(&n.equal[1..], e, false)]),
+                group("4", &[(&n.equal[1..2], c, false)]),
+                group("5", &[(n.part, c, false), (n.other, q, false)]),
+            ],
+        ),
+        (
+            "empty text",
+            vec![
+                group("empty", &[("", q, false)]),
+                group("ignoring case", &[("", q, true)]),
+                group("and", &[("", q, false), (n.part, c, false)]),
+                group("other", &[(n.part, c, false)]),
+            ],
+        ),
+        (
+            "only the empty text",
+            vec![group("empty", &[("", q, false)])],
+        ),
+        (
+            "only a missing text",
+            vec![group("m", &[("zz-none", c, false)])],
+        ),
+        (
+            "a group without texts",
+            vec![group("none", none), group("some", &[(n.part, c, false)])],
+        ),
+        (
+            "texts with characters the dex encodes as more than ASCII",
+            vec![
+                group("1", &[("é", c, false)]),
+                group("2", &[("É", c, true)]),
+                group("3", &[("…", e, false)]),
+                group("4", &[("\u{1f600}", c, false)]),
+                group("5", &[("\0", c, false)]),
+            ],
+        ),
+    ]
+}
+
+/// Queries where every class or method is a row: only under the scopes that keep them small.
+fn unbounded_groups() -> Vec<(&'static str, Vec<Group>)> {
+    vec![
+        ("every group empty", vec![group("b", &[]), group("a", &[])]),
+        (
+            "every group empty, same key",
+            vec![group("k", &[]), group("a", &[]), group("k", &[])],
+        ),
+    ]
+}
+
+/// Every merge rule of the keyword map under every scope.
+#[test]
+fn handwritten_batches_match_cpp() {
+    let mut tally = Tally::default();
+    for (apk, path, n) in apks() {
+        let cases = |rust: &RustBackend| {
+            let mut cases = Vec::new();
+            for (scope_label, scope) in scopes(rust, n) {
+                for (label, groups) in groups(n) {
+                    cases.push(case(format!("{label} / {scope_label}"), &scope, groups));
+                }
+                if apk == "multidex" || ["search", "in_classes, none"].contains(&scope_label) {
+                    for (label, groups) in unbounded_groups() {
+                        cases.push(case(format!("{label} / {scope_label}"), &scope, groups));
+                    }
+                }
+            }
+            cases
+        };
+        diff(apk, &path, cases, &mut tally);
+    }
+    tally.report("handwritten");
+    tally.floor(
+        4,
+        &[
+            ("demo", [(697, 25726), (632, 49684)]),
+            ("multidex", [(584, 1078), (436, 1509)]),
+        ],
+    );
+
+    // Cases that must not pass vacuously, on both APKs and for both operations.
+    for (apk, _, _) in apks() {
+        for op in OPS {
+            let name = op.name();
+            let rows = |label: &str| -> Vec<usize> {
+                tally.rows(apk, op, label).iter().map(|r| r.1).collect()
+            };
+            for label in ["none", "scan", "search"] {
+                let got = rows(&format!("every type / {label}"));
+                // Sorted: contains, end, equal, missing, part of no string, start.
+                assert!(
+                    got[0] > 0 && got[1] > 0 && got[2] > 0 && got[5] > 0,
+                    "{name} {got:?}"
+                );
+                assert_eq!((got[3], got[4]), (0, 0), "{apk} {name}");
+            }
+            // Same text, other type: the last one decides for both groups.
+            let loose = rows("same text in two groups, loosened by the second / none");
+            assert!(
+                loose[0] > 0 && loose[0] == loose[1],
+                "{apk} {name} {loose:?}"
+            );
+            let tight = rows("same text in two groups, tightened by the second / none");
+            assert_eq!(tight, [0, 0], "{apk} {name}");
+            // Same text, other case flag: either is enough for both groups.
+            let icase = rows("same text, both case flags / none");
+            assert!(
+                icase[0] > 0 && icase[0] == icase[1],
+                "{apk} {name} {icase:?}"
+            );
+            // Same key: one item that needs the texts of both groups.
+            let merged = rows("same key, other texts / none");
+            assert!(
+                merged.len() == 2 && merged[0] <= merged[1],
+                "{name} {merged:?}"
+            );
+            if (apk, op) == ("demo", OPS[1]) {
+                assert!(0 < merged[0] && merged[0] < merged[1], "{merged:?}");
+            }
+            assert_eq!(rows("same key, same text / none").len(), 1);
+            // A group without texts has rows only when no group has any, once per group of its
+            // key.
+            let some = rows("a group without texts / none");
+            assert!(some[0] == 0 && some[1] > 0, "{apk} {name} {some:?}");
+            let all = rows("every group empty / search");
+            assert!(all[0] > 0 && all[0] == all[1], "{apk} {name} {all:?}");
+            let twice = rows("every group empty, same key / search");
+            assert_eq!(twice, [all[0], 2 * all[0]], "{apk} {name}");
+            assert_eq!(rows("every type / search nothing").iter().sum::<usize>(), 0);
+        }
+        // The class sets split the rows; the method set drops some.
+        for op in OPS {
+            let sum = |scope: &str| -> usize {
+                let rows = tally.rows(apk, op, &format!("every type / {scope}"));
+                rows.iter().map(|r| r.1).sum()
+            };
+            let all = sum("none");
+            let (some, others) = (sum("in_classes"), sum("in_classes, the others"));
+            assert_eq!(some + others, all, "{apk} {}", op.name());
+            assert!(some > 0 && sum("in_classes, none") == 0, "{apk}");
+            // A method set is no filter for classes: their table has no such field.
+            let methods = sum("in_methods");
+            assert_eq!(methods < all, op == OPS[1], "{apk} {methods} of {all}");
+            assert!(apk == "multidex" || (others > 0 && methods > 0), "{apk}");
+        }
+    }
+    let empty = |op| {
+        tally
+            .rows("demo", op, "empty text / none")
+            .iter()
+            .map(|r| r.1)
+            .min()
+    };
+    assert!(OPS.into_iter().all(|op| empty(op) > Some(0)));
+}
+
+// ---- keywords that normalize to the empty text -----------------------------------------------
+
+/// What each group of an empty-text query is: the matchers whose text normalizes to `""`.
+fn empty_texts() -> Vec<(&'static str, &'static str, T)> {
+    vec![
+        // Reachable from Kotlin, which only rewrites an empty *value* to `Equals`.
+        ("$", "$", T::SimilarRegex),
+        ("^", "^", T::SimilarRegex),
+        ("^$", "^$", T::SimilarRegex),
+        // Only reachable with a hand-built buffer.
+        ("contains", "", T::Contains),
+        ("start", "", T::StartWith),
+        ("end", "", T::EndWith),
+        ("equal", "", T::Equal),
+        ("regex", "", T::SimilarRegex),
+    ]
+}
+
+type Texts<'t> = Vec<(&'t str, T, bool)>;
+
+/// The C++ automaton reports an empty keyword in every state of depth 2 and more whose failure
+/// chain does not end in a state of depth 1, and an `EndWith` (or `Contains`) accepts such a
+/// hit: `usingStrings("$", SimilarRegex)` finds more than the users of the empty string, and
+/// what it finds depends on the other keywords of the query. A `^` finds them only.
+#[test]
+fn empty_keyword_hits_match_cpp() {
+    let mut tally = Tally::default();
+    for (apk, path, n) in apks() {
+        let cases = |_: &RustBackend| {
+            let c = T::Contains;
+            let one: &[(&str, T, bool)] = &[(&n.equal[..1], c, false)];
+            let last = &n.equal[n.equal.len() - 1..];
+            let others: Vec<(&str, Texts)> = vec![
+                ("alone", vec![]),
+                ("with a literal", vec![(n.equal, c, false)]),
+                (
+                    "with a literal ignoring case",
+                    vec![(n.equal_swapped, c, true)],
+                ),
+                ("with a prefix of depth 1", one.to_vec()),
+                (
+                    "with a literal and its first letter",
+                    vec![(n.equal, c, false), one[0]],
+                ),
+                (
+                    "with a literal and its last letter",
+                    vec![(n.equal, c, false), (last, c, false)],
+                ),
+                ("with a part", vec![(n.part, T::Equal, false)]),
+                (
+                    "with several",
+                    vec![(n.part, c, false), (n.suffix, c, true), (n.and, c, false)],
+                ),
+                ("with a literal no string has", vec![("onzzzz", c, false)]),
+            ];
+            let mut cases = Vec::new();
+            for (scope_label, scope) in scopes(&RustBackend::open(&path), n) {
+                if !["none", "scan"].contains(&scope_label) {
+                    continue;
+                }
+                for (other_label, other) in &others {
+                    for (empty_label, text, ty) in empty_texts() {
+                        for ic in [false, true] {
+                            let mut groups = vec![group("empty", &[(text, ty, ic)])];
+                            if !other.is_empty() {
+                                groups.push(group("other", other));
+                                let mut both = other.clone();
+                                both.push((text, ty, ic));
+                                groups.push(group("and", &both));
+                            }
+                            let label = format!("{empty_label} {other_label} {ic} / {scope_label}");
+                            cases.push(case(label, &scope, groups));
+                        }
+                    }
+                    // Two empty texts: one keyword twice, under the type of the last.
+                    for texts in [["$", "^$"], ["^$", "$"], ["^", "$"], ["$", "$"]] {
+                        let mut groups: Vec<_> = texts
+                            .iter()
+                            .zip(["1", "2"])
+                            .map(|(t, key)| group(key, &[(t, T::SimilarRegex, false)]))
+                            .collect();
+                        if !other.is_empty() {
+                            groups.insert(1, group("other", other));
+                        }
+                        let label = format!("{texts:?} {other_label} / {scope_label}");
+                        cases.push(case(label, &scope, groups));
+                    }
+                }
+            }
+            cases
+        };
+        diff(apk, &path, cases, &mut tally);
+        for op in OPS {
+            let row = |label: &str| -> usize {
+                let rows = tally.rows(apk, op, &format!("{label} false / none"));
+                rows.iter().find(|r| r.0 == "empty").expect("the group").1
+            };
+            let name = op.name();
+            // The users of the empty string, whatever else the query asks.
+            let empty = row("^$ alone");
+            assert_eq!(row("^ with several"), empty, "{apk} {name}");
+            assert_eq!(row("^$ with several"), empty, "{apk} {name}");
+            assert_eq!(row("$ alone"), empty, "{apk} {name}");
+            assert_eq!(row("$ with a prefix of depth 1"), empty, "{apk} {name}");
+            // The users of any string ending inside a keyword.
+            let more = row("$ with a literal");
+            assert!(more > empty, "{apk} {name}: {more} > {empty}");
+            assert!(row("contains with a literal") >= more, "{apk} {name}");
+        }
+    }
+    tally.report("empty keywords");
+    tally.floor(
+        4,
+        &[
+            ("demo", [(776, 93092), (720, 210256)]),
+            ("multidex", [(364, 364), (364, 364)]),
+        ],
+    );
+}
+
+// ---- random batches --------------------------------------------------------------------------
+
+/// `count` random queries: groups of pieces of real literals, of literals shared by the groups
+/// (so texts repeat under other types and case flags), and of the odd texts; keys that repeat;
+/// and a random scope.
+fn random_cases(
+    rust: &RustBackend,
+    n: &Names,
+    count: usize,
+    seed: u64,
+    odd_texts: &[&str],
+) -> Vec<Case> {
+    let (all, methods) = literals(rust);
+    let scopes = scopes(rust, n);
+    let mut r = Rng(seed);
+    let types = [
+        T::Contains,
+        T::StartWith,
+        T::EndWith,
+        T::Equal,
+        T::SimilarRegex,
+    ];
+    (0..count)
+        .map(|i| {
+            let shared: Vec<String> = (0..3)
+                .map(|_| {
+                    let s = r.pick(&all).clone();
+                    piece(&mut r, &s).0
+                })
+                .collect();
+            let groups = (0..1 + r.next(8))
+                .map(|_| {
+                    let strings = r.pick(&methods);
+                    let texts = (0..r.next(4))
+                        .map(|_| match r.next(10) {
+                            0..=4 => {
+                                let s = r.pick(strings);
+                                piece(&mut r, s)
+                            }
+                            5..=7 => (r.pick(&shared).clone(), *r.pick(&types), r.chance(40)),
+                            8 => {
+                                let text = r.pick(odd_texts).to_string();
+                                let ty = match text.as_str() {
+                                    "" => T::Equal, // `StringMatcher.innerBuild`
+                                    _ => *r.pick(&types),
+                                };
+                                (text, ty, r.chance(40))
+                            }
+                            _ => {
+                                let known = [n.equal, n.equal_swapped, n.part, n.prefix];
+                                let t = r.pick(&known);
+                                (t.to_string(), *r.pick(&types), r.chance(40))
+                            }
+                        })
+                        .collect();
+                    text_group(format!("k{}", r.next(12)), texts)
+                })
+                .collect::<Vec<_>>();
+            // Half the queries are unfiltered (the inverted index).
+            let (label, mut scope) = match r.chance(50) {
+                true => ("none", Scope::default()),
+                false => r.pick(&scopes).clone(),
+            };
+            if groups
+                .iter()
+                .all(|g| g.texts.as_ref().is_none_or(Vec::is_empty))
+                && n.pkg != "p2"
+            {
+                // Every class or method is a row: keep it small on the demo APK.
+                scope.search = owned(&[n.pkg]);
+            }
+            case(format!("random {i} / {label}"), &scope, groups)
+        })
+        .collect()
+}
+
+#[test]
+fn random_batches_match_cpp() {
+    let mut tally = Tally::default();
+    let odd = [
+        "", "$", "^", "^$", "$$", "^^", "^$^$", "ab", "er", "zz-none",
+    ];
+    for (apk, path, n) in apks() {
+        let cases = |rust: &RustBackend| random_cases(rust, n, 300, 0x17B_A7C4, &odd);
+        diff(apk, &path, cases, &mut tally);
+    }
+    tally.report("random");
+    tally.floor(
+        4,
+        &[
+            ("demo", [(243, 19001), (222, 128865)]),
+            ("multidex", [(256, 337), (222, 418)]),
+        ],
+    );
+}
+
+// ---- large batches ---------------------------------------------------------------------------
+
+/// Enough keywords to leave the DFA of the Rust automaton and to exceed the bitmap budget of
+/// the inverted index, so an unfiltered query scans.
+#[test]
+fn a_batch_past_the_bitmap_budget_matches_cpp() {
+    let mut tally = Tally::default();
+    let cases = |rust: &RustBackend| {
+        let (all, _) = literals(rust);
+        let groups = all
+            .iter()
+            .step_by(all.len() / 2500)
+            .enumerate()
+            .map(|(i, s)| text_group(format!("{i:04}"), vec![(s.clone(), T::Equal, false)]))
+            .collect::<Vec<_>>();
+        assert!(groups.len() >= 2500);
+        vec![case("2500 groups", &Scope::default(), groups)]
+    };
+    diff("demo", &demo_apk(), cases, &mut tally);
+    let item = RustBackend::open(demo_apk()).kit().dex_items()[0].clone();
+    let methods = item.dex().method_count();
+    let bytes = dexkit_core::index::inverted_string::bitmap_plan_bytes(
+        methods,
+        item.type_count(),
+        2500,
+        2500,
+    );
+    assert_eq!(bytes, None, "2500 groups do not fit the budget");
+    tally.report("large");
+    tally.floor(4, &[("demo", [(3260, 4920), (3260, 8891)])]);
+}
+
+// ---- duplicate classes -----------------------------------------------------------------------
+
+/// The bytes of every dex file of an APK, in `classes.dex`, `classes2.dex`, ... order.
+fn dex_files(apk: &Path) -> Vec<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(apk).expect("the APK");
+    let mut zip = zip::ZipArchive::new(file).expect("a zip");
+    (1..)
+        .map_while(|i| {
+            let name = match i {
+                1 => "classes.dex".to_owned(),
+                _ => format!("classes{i}.dex"),
+            };
+            let mut bytes = Vec::new();
+            zip.by_name(&name).ok()?.read_to_end(&mut bytes).ok()?;
+            Some(bytes)
+        })
+        .collect()
+}
+
+/// Every class defined in two dex files: batches have the rows of both, the lower dex id first.
+#[test]
+fn duplicate_classes_match_cpp() {
+    let dexes = dex_files(&multidex_apk());
+    let images: Vec<&[u8]> = dexes.iter().chain(&dexes).map(Vec::as_slice).collect();
+    let mut tally = Tally::default();
+    for t in [1, threads()] {
+        let cpp = CppBackend::open_images(&images).expect("C++ loads");
+        let rust = RustBackend::open_images(&images).expect("Rust loads");
+        cpp.set_thread_num(t);
+        rust.run_on_threads(t);
+        let mut cases = Vec::new();
+        for (scope_label, scope) in scopes(&rust, &MULTIDEX) {
+            for (label, groups) in groups(&MULTIDEX) {
+                cases.push(case(format!("{label} / {scope_label}"), &scope, groups));
+            }
+            for (label, groups) in unbounded_groups() {
+                cases.push(case(format!("{label} / {scope_label}"), &scope, groups));
+            }
+        }
+        for c in &cases {
+            for op in OPS {
+                diff_one(
+                    "twice",
+                    &cpp,
+                    &rust,
+                    op,
+                    c,
+                    &format!("threads={t}"),
+                    &mut tally,
+                );
+            }
+        }
+    }
+    tally.report("duplicate classes");
+    tally.floor(2, &[("twice", [(584, 2156), (436, 3018)])]);
+
+    let once = RustBackend::open(multidex_apk());
+    for op in OPS {
+        let bytes = batch(op, &Scope::default(), Some(&groups(&MULTIDEX)[1].1));
+        let single = counts(op, &once.query(op, &bytes));
+        let twice = tally.rows("twice", op, "every type / none");
+        let doubled: Vec<_> = single.into_iter().map(|(k, n)| (k, 2 * n)).collect();
+        assert_eq!(twice, doubled, "{}", op.name());
+    }
+}
+
+// ---- executors -------------------------------------------------------------------------------
+
+/// Runs every job on one thread, the last one first.
+struct Reversed;
+
+impl Executor for Reversed {
+    fn should_skip(&self) -> bool {
+        false
+    }
+    fn execute<'scope>(&self, jobs: Vec<Job<'scope>>) {
+        for job in jobs.into_iter().rev() {
+            job();
+        }
+    }
+}
+
+/// The bytes of a result do not depend on what runs the tasks, nor on a cold index.
+#[test]
+fn results_do_not_depend_on_the_executor() {
+    type Exec = Arc<dyn Executor + Send + Sync>;
+    let mut rows = 0;
+    for (apk, path, n) in apks() {
+        let serial = RustBackend::open(&path);
+        let cases = random_cases(&serial, n, 60, 0xE8EC, &["", "$", "e"]);
+        let execs: [(Exec, usize); 3] = [
+            (Arc::new(Reversed), 1),
+            (Arc::new(ScopedExecutor::new(2)), 4),
+            (Arc::new(ScopedExecutor::new(threads() as usize)), 4),
+        ];
+        for (exec, times) in execs {
+            for _ in 0..times {
+                let other = RustBackend::open(&path);
+                other.kit().set_test_executor(Some(exec.clone()));
+                for c in &cases {
+                    for op in OPS {
+                        let bytes = batch(op, &c.scope, Some(&c.groups));
+                        let want = serial.query(op, &bytes);
+                        assert!(other.query(op, &bytes) == want, "{apk} {}", c.label);
+                        rows += counts(op, &want).iter().map(|r| r.1).sum::<usize>();
+                    }
+                }
+            }
+        }
+    }
+    assert!(rows > 10_000, "{rows}");
+}
+
+// ---- malformed queries -----------------------------------------------------------------------
+
+/// Runs `bytes` as a batch; `None` when the verifier rejects them, else whether it succeeded.
+fn run_malformed(kit: &dexkit_core::DexKit, op: Op, bytes: &[u8]) -> Option<bool> {
+    match op {
+        Op::BatchFindClassUsingStrings => flatbuffers::root::<BatchFindClassUsingStrings>(bytes)
+            .ok()
+            .map(|q| kit.batch_find_class_using_strings(q).is_ok()),
+        _ => flatbuffers::root::<BatchFindMethodUsingStrings>(bytes)
+            .ok()
+            .map(|q| kit.batch_find_method_using_strings(q).is_ok()),
+    }
+}
+
+/// Every truncation and byte flip of a batch is rejected by the verifier, is an error, or runs.
+#[test]
+fn malformed_batches_are_errors_not_panics() {
+    let rust = RustBackend::open(multidex_apk());
+    let kit = rust.kit();
+    let ids = vec![encode_id(0, 1), encode_id(1, 2)];
+    let full = Scope {
+        search: owned(&["p2", "p1"]),
+        exclude: owned(&["p3"]),
+        ignore_case: true,
+        in_classes: Some(ids.clone()),
+        in_methods: Some(ids),
+    };
+    let mut groups = groups(&MULTIDEX)[2].1.clone();
+    groups.extend([
+        group("$", &[("$", T::SimilarRegex, false)]),
+        group("e", &[]),
+    ]);
+    for op in OPS {
+        let (mut rejected, mut errors, mut ran) = (0, 0, 0);
+        for scope in [&Scope::default(), &full] {
+            let bytes = batch(op, scope, Some(&groups));
+            assert_eq!(run_malformed(kit, op, &bytes), Some(true), "{}", op.name());
+            let mut count = |outcome| match outcome {
+                None => rejected += 1,
+                Some(false) => errors += 1,
+                Some(true) => ran += 1,
+            };
+            for len in 0..bytes.len() {
+                count(run_malformed(kit, op, &bytes[..len]));
+            }
+            for i in 0..bytes.len() {
+                for flip in [1u8, 2, 4, 8, 0x80, 0xff] {
+                    let mut bad = bytes.clone();
+                    bad[i] ^= flip;
+                    count(run_malformed(kit, op, &bad));
+                }
+            }
+        }
+        println!(
+            "{}: {rejected} rejected, {errors} errors, {ran} ran",
+            op.name()
+        );
+        assert!(
+            rejected > 1000 && errors > 10 && ran > 1000,
+            "{}",
+            op.name()
+        );
+    }
+}
+
+/// What C++ dereferences unchecked (a null field, R27) and an unknown match type (an
+/// uninitialized `bool`).
+#[test]
+fn missing_fields_are_errors_and_unknown_types_match_nothing() {
+    let rust = RustBackend::open(multidex_apk());
+    let kit = rust.kit();
+    let n = &MULTIDEX;
+    let some = || group("some", &[(n.equal, T::Equal, false)]);
+    let no_key = Group {
+        key: None,
+        ..some()
+    };
+    let no_value = Group {
+        key: Some("g".to_owned()),
+        texts: Some(vec![(None, T::Equal, false)]),
+    };
+    let no_texts = |key: &str| Group {
+        key: Some(key.to_owned()),
+        texts: None,
+    };
+    let pkg = Scope {
+        search: owned(&[n.pkg]),
+        ..Default::default()
+    };
+    for op in OPS {
+        for scope in [&Scope::default(), &pkg] {
+            let run = |groups: Option<&[Group]>| {
+                let bytes = batch(op, scope, groups);
+                assert_eq!(dexkit_diff::cpp_verify(op, &bytes), Some(true));
+                run_malformed(kit, op, &bytes)
+            };
+            assert_eq!(run(None), Some(false), "no matchers");
+            assert_eq!(run(Some(&[some(), no_key.clone()])), Some(false), "no key");
+            assert_eq!(
+                run(Some(&[some(), no_value.clone()])),
+                Some(false),
+                "no value"
+            );
+
+            // An absent list of texts is an empty one.
+            let rows =
+                |groups: &[Group]| counts(op, &rust.query(op, &batch(op, scope, Some(groups))));
+            let mixed = [no_texts("absent"), some()];
+            assert_eq!(rows(&mixed), rows(&[group("absent", &[]), some()]));
+            assert!(rows(&mixed)[0].1 == 0 && rows(&mixed)[1].1 > 0);
+            let absent = [no_texts("a"), no_texts("b")];
+            assert_eq!(rows(&absent), rows(&[group("a", &[]), group("b", &[])]));
+            assert!(rows(&absent)[0].1 > 0);
+
+            let odd = group(
+                "odd",
+                &[(n.other, T(9), false), (n.part, T::Contains, false)],
+            );
+            let odd = rows(&[odd, some(), group("part", &[(n.part, T::Contains, false)])]);
+            assert_eq!((odd[0].1, odd[1].1 > 0, odd[2].1 > 0), (0, true, true));
+        }
+    }
+}

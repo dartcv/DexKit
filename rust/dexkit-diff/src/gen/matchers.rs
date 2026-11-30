@@ -22,19 +22,24 @@
 //! Every matcher is about a real class, method, field or annotation, its *subject*, and most of
 //! what it says is true of it. A few percent of the leaves are perturbed on purpose.
 //!
-//! Not generated, because C++ is undefined on it (it would read freed or foreign memory, or crash):
+//! Not generated, because C++ is undefined on it (it reads freed or foreign memory, or crashes):
 //!
-//! - an empty `annotations` list: C++ dereferences the null set of an item without annotations;
-//! - a `class_name` without a value that is `Equal` and case-sensitive: `Analyze` dereferences it;
+//! - an empty `annotations` list: C++ dereferences the null set of an item without annotations
+//!   (it dies of it on `demo.apk`);
+//! - a `class_name` without a value that is `Equal` and case-sensitive: `Analyze` dereferences it
+//!   (it dies of it);
+//! - a `MethodMatcher` as an annotation value that needs a table: `Analyze` does not look into it,
+//!   so the tables may be missing (it dies of `op_codes` and of `invoking_methods` there). Half of
+//!   them only name the method and its class; the others are marked [`Spec::warm`] and only
+//!   asked once every table is built;
 //! - a batch group without a key, or with a text without a value (ruling R27), a batch without
 //!   groups, an unknown union member or enum value (ruling R33);
 //! - `target_element_types` without `types`;
-//! - a `policy` or `target_element_types` matcher whose type name is not the exact name of an
-//!   annotation class with `@Retention` / `@Target`: C++ dereferences a null annotation. The target
-//!   matchers are in addition never asked of C++, see ruling R35 in [`super::Query::reference`];
-//! - a `MethodMatcher` as an annotation value that needs a table: `Analyze` does not look into it,
-//!   so the tables may be missing. It only names the method, its class and its flags;
-//! - an access flags matcher without flags (`DEXKIT_CHECK`).
+//! - a `policy` matcher that meets an annotation class with annotations but without `@Retention`,
+//!   a null annotation: it is only set together with the exact name of a class that has it,
+//!   unless all annotation classes of the APK do;
+//! - a `target_element_types` matcher, for which the same holds with `@Target`. It is in addition
+//!   never asked of C++, see ruling R35 in [`super::Query::reference`].
 
 use dexkit_core::dex::{AnnotationSet, EncodedAnnotation, EncodedValue};
 use dexkit_core::index::{EncodeNumber, NumberLiteral};
@@ -57,6 +62,8 @@ pub struct Gen<'s> {
     r: Rng,
     /// The percentage of leaves that are perturbed.
     wrong: usize,
+    /// Set by a matcher that needs tables C++ does not build for it.
+    warm: bool,
 }
 
 impl<'s> Gen<'s> {
@@ -65,7 +72,12 @@ impl<'s> Gen<'s> {
             true => 15,
             false => 2,
         };
-        Gen { s, r, wrong }
+        Gen {
+            s,
+            r,
+            wrong,
+            warm: false,
+        }
     }
 
     fn wrong(&mut self) -> bool {
@@ -268,7 +280,10 @@ impl<'s> Gen<'s> {
         if self.wrong() {
             flags ^= 1 << self.r.below(13);
         }
-        (flags != 0).then_some((flags, match_type))
+        match flags {
+            0 if self.r.chance(80) => None,
+            flags => Some((flags, match_type)),
+        }
     }
 
     /// A list matcher of some of `all`, each turned into a matcher by `build`.
@@ -806,6 +821,12 @@ impl<'s> Gen<'s> {
                 m.ty = Some(exactly);
                 m.targets = Some(self.targets(bits));
             }
+        } else if s.all_retained && self.r.chance(12) {
+            m.policy = Some(self.r.pick(&[
+                RetentionPolicyType::Source,
+                RetentionPolicyType::Class,
+                RetentionPolicyType::Runtime,
+            ]));
         }
         if self.r.chance(50) {
             let elements: Vec<_> = a.elements().collect();
@@ -884,6 +905,10 @@ impl<'s> Gen<'s> {
                 Val::Field(self.field((dex, *f), depth + 1))
             }
             EncodedValue::Enum(f) => Val::Field(self.field_ref((dex, *f))?),
+            EncodedValue::Method(m) if depth < MAX_DEPTH && self.r.chance(50) => {
+                self.warm = true;
+                Val::Method(self.method((dex, *m), depth + 1))
+            }
             // Only what needs no table, see the module docs.
             EncodedValue::Method(m) => Val::Method(Method {
                 name: Some(self.text(&s.method_name((dex, *m))?)),
@@ -1098,6 +1123,7 @@ impl<'s> Gen<'s> {
             scope,
             root,
             force_defaults: self.r.chance(10),
+            warm: self.warm,
         }
     }
 }

@@ -41,6 +41,8 @@ const FLAGS: u32 = K_CLASS_ANNOTATION
     | K_RW_FIELD_METHOD
     | K_CROSS_REF_IDENTITY_FLAGS;
 
+const ACC_ANNOTATION: u32 = 0x2000;
+
 /// A type, method or field: the index of its dex file and its index there.
 pub type Ref = (usize, u32);
 
@@ -94,6 +96,8 @@ pub struct Sampler {
     pub written_fields: Vec<Ref>,
     /// The annotation classes with `@Retention` or `@Target`, by Java name.
     pub meta: BTreeMap<String, Meta>,
+    /// Whether every annotation class that has annotations itself has `@Retention`.
+    pub all_retained: bool,
     /// Descriptors defined by more than one dex (ruling R30).
     pub duplicates: usize,
     /// Classes without a superclass, for which C++ reads past its tables.
@@ -152,6 +156,7 @@ impl Sampler {
             read_fields: vec![],
             written_fields: vec![],
             meta: BTreeMap::new(),
+            all_retained: true,
             duplicates: 0,
             rootless: 0,
         };
@@ -182,7 +187,13 @@ impl Sampler {
                 if self.class_annotations(class).is_some() {
                     self.annotated_classes.push(class);
                 }
-                if let Some(meta) = self.read_meta(class) {
+                let meta = self.read_meta(class);
+                if self.class_annotations(class).is_some()
+                    && item.class_access_flags(t) & ACC_ANNOTATION != 0
+                {
+                    self.all_retained &= meta.as_ref().is_some_and(|m| m.policy.is_some());
+                }
+                if let Some(meta) = meta {
                     if let Some(name) = java_name(name) {
                         self.meta.insert(name, meta);
                     }

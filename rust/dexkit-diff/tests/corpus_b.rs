@@ -40,7 +40,11 @@
 //!   is checked. **R25** (dex files added after a cross-ref build) and **R27** (inputs C++ is
 //!   undefined on) do not come up: nothing is added, and the generator does not produce the
 //!   latter (see `gen::matchers`). **R37** and **R39** are equal to C++ and so not excluded.
-//!
+//! - **method values**: `Analyze` of C++ does not look into a `MethodMatcher` that is an annotation
+//!   value, so it may read tables that were not built: on a fresh engine it crashes. Rust finds
+//!   too little there (the missing tables read as empty). Queries with such a matcher that needs
+//!   a table run after every table was built ([`dexkit_diff::gen::warming_queries`]), where both
+//!   are defined, and are compared like any other.
 //! - **char values**: the annotation getters of C++ throw `std::bad_variant_access` on an
 //!   annotation with a `char` value (`beans.cpp` reads an `int16_t` where `dex_item.cpp` stored
 //!   the `uint16_t`, which the variant keeps as an `int32_t`), so there is no result to compare.
@@ -60,7 +64,7 @@ use std::time::{Duration, Instant};
 use dexkit_diff::backend::{fnv1a64, Backend};
 use dexkit_diff::determinism::{corpus_files, parallelism, row_count};
 use dexkit_diff::gen::spec::Coverage;
-use dexkit_diff::gen::{generate, getter_ops, getters_per_op, Corpus};
+use dexkit_diff::gen::{generate, getter_ops, getters_per_op, warming_queries, Corpus};
 use dexkit_diff::normalize::decode;
 use dexkit_diff::{
     annotations_dex, assert_same, bench_apk, demo_apk, find_mismatch, multidex_apk, CppBackend,
@@ -114,6 +118,8 @@ fn schema(file: &str) -> String {
 struct Engines {
     cpp: [CppBackend; 2],
     rust: [RustBackend; 2],
+    /// Whether every table is built.
+    warm: bool,
     /// The fault of the entry that runs.
     fault: Option<Fault>,
 }
@@ -166,7 +172,24 @@ impl Engines {
                 rust.run_on_threads(n);
                 rust
             }),
+            warm: false,
             fault: None,
+        }
+    }
+
+    /// Builds every table, once.
+    fn warm_up(&mut self) {
+        if std::mem::replace(&mut self.warm, true) {
+            return;
+        }
+        for spec in warming_queries() {
+            let (query, _) = spec.encode();
+            self.cpp
+                .iter()
+                .for_each(|cpp| drop(cpp.query(spec.op(), &query)));
+            self.rust
+                .iter()
+                .for_each(|rust| drop(rust.query(spec.op(), &query)));
         }
     }
 
@@ -332,6 +355,7 @@ struct Entry {
     reference: Option<Vec<u8>>,
     full: Option<Vec<u8>>,
     chars: Vec<u16>,
+    warm: bool,
 }
 
 fn entry(corpus: &Corpus, i: usize) -> Entry {
@@ -343,6 +367,7 @@ fn entry(corpus: &Corpus, i: usize) -> Entry {
             input,
             reference: None,
             full: None,
+            warm: false,
         };
     }
     let q = corpus.query(i);
@@ -352,6 +377,7 @@ fn entry(corpus: &Corpus, i: usize) -> Entry {
         input: q.bytes,
         reference: q.reference,
         chars: vec![],
+        warm: q.spec.warm,
     }
 }
 
@@ -404,6 +430,10 @@ fn worker() {
             Some(Fault::Death) => std::process::exit(3),
             Some(Fault::Hang) => std::thread::sleep(Duration::from_secs(3600)),
             _ => {}
+        }
+        if entry.warm {
+            say("phase warming up".to_owned());
+            engines.warm_up();
         }
         let started = Instant::now();
         let (reference, full) = (entry.reference.as_deref(), entry.full.as_deref());
@@ -758,6 +788,7 @@ fn check_apk(name: &str, apk: &Path, seed: u64, n: usize, strict: bool, total: &
     let mut counts: BTreeMap<Op, Count> = BTreeMap::new();
     let mut matched: BTreeMap<(&'static str, &'static str), Count> = BTreeMap::new();
     let (mut r35, mut r35_hits, mut r38) = (0, 0, 0);
+    let (mut warm, mut warm_hits) = (0, 0);
     for (&i, &rows) in &run.rows {
         let hit = usize::from(rows > 0);
         let add = |c: &mut Count| *c = (c.0 + 1, c.1 + hit, c.2 + rows);
@@ -772,6 +803,8 @@ fn check_apk(name: &str, apk: &Path, seed: u64, n: usize, strict: bool, total: &
         }
         r35 += usize::from(q.reference.is_some());
         r35_hits += usize::from(q.reference.is_some() && rows > 0);
+        warm += usize::from(q.spec.warm);
+        warm_hits += usize::from(q.spec.warm && rows > 0);
         r38 += usize::from(q.spec.scope.find_first);
     }
     let mut out = format!(
@@ -796,7 +829,8 @@ fn check_apk(name: &str, apk: &Path, seed: u64, n: usize, strict: bool, total: &
         out,
         "  R35: {r35} queries with target element types ({r35_hits} non-empty); C++ answered the \
          equivalent query instead\n  R38: {r38} queries with find_first, of which parallel C++ \
-         found another row in {}\n  char values: {} annotation getters on which C++ throws",
+         found another row in {}\n  char values: {} annotation getters on which C++ throws\n  \
+         method values: {warm} queries ({warm_hits} non-empty) asked of engines with every table",
         run.raced, run.threw
     )
     .unwrap();
@@ -1155,7 +1189,7 @@ fn the_generator_is_deterministic() {
     assert_ne!(hash(1, 300), hash(2, 300));
     assert_eq!(
         format!("{:016x}", hash(DEFAULT_SEED, 300)),
-        "351ac18a509a8461"
+        "006eeda8cc1a23f8"
     );
     // A longer corpus starts with the shorter one.
     let (short, long) = (

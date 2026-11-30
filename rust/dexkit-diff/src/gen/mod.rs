@@ -35,9 +35,10 @@ pub mod spec;
 use std::path::Path;
 
 use dexkit_core::dex::{AnnotationSet, EncodedValue};
+use dexkit_core::schema::{MatchType, OpCodeMatchType, StringMatchType};
 use matchers::Gen;
 use sample::{java_name, Ref, Sampler};
-use spec::{Coverage, Spec};
+use spec::{Coverage, Root, Scope, Spec, Str};
 
 use crate::backend::{encode_id, encode_ids, InputKind, Op};
 
@@ -86,6 +87,64 @@ pub struct Query {
     /// What C++ is asked instead, when it is undefined on `bytes` (ruling R35).
     pub reference: Option<Vec<u8>>,
     pub coverage: Coverage,
+}
+
+/// Queries that together build every table of every dex file.
+pub fn warming_queries() -> Vec<Spec> {
+    fn any<T>() -> Option<spec::List<T>> {
+        Some(spec::List {
+            items: None,
+            match_type: MatchType::Contains,
+            count: Some((0, i32::MAX)),
+        })
+    }
+    // None of them finds anything.
+    let name = || Some(Str::new("dexkit warms up", StringMatchType::StartWith));
+    let class = spec::Class {
+        source: name(),
+        annotations: any(),
+        ..Default::default()
+    };
+    let method = spec::Method {
+        name: name(),
+        annotations: any(),
+        params: Some(spec::Params {
+            items: Some(vec![spec::Param {
+                ty: None,
+                annotations: any(),
+            }]),
+            count: None,
+        }),
+        ops: Some(spec::Ops {
+            ops: None,
+            ty: OpCodeMatchType::Contains,
+            count: Some((0, i32::MAX)),
+        }),
+        strings: Some(vec![Str::new("dexkit warms up", StringMatchType::Contains)]),
+        uses: Some(vec![]),
+        invokes: any(),
+        callers: any(),
+        ..Default::default()
+    };
+    let field = spec::Field {
+        name: name(),
+        annotations: any(),
+        gets: any(),
+        puts: any(),
+        ..Default::default()
+    };
+    let roots = [
+        Root::Class(Some(class)),
+        Root::Method(Some(method)),
+        Root::Field(Some(field)),
+    ];
+    let spec = |root| Spec {
+        scope: Scope::default(),
+        root,
+        force_defaults: false,
+        warm: false,
+    };
+    roots.into_iter().map(spec).collect()
 }
 
 /// The getters, which take descriptors or ids: every op that is not a query.

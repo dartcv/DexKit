@@ -229,6 +229,9 @@ pub struct Spec {
     pub root: Root,
     /// Whether scalar fields that hold their default are written too.
     pub force_defaults: bool,
+    /// Whether C++ is defined on it only once the tables of the dex files are built
+    /// (see [`super::warming_queries`]).
+    pub warm: bool,
 }
 
 impl Spec {

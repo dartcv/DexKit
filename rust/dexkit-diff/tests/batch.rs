@@ -27,14 +27,14 @@
 //! - random batches;
 //! - keywords that normalize to the empty text, whose C++ automaton hits are observable.
 //!
-//! Every query runs as both operations, with C++ and Rust on 1 thread and then on N, in two
-//! passes over one pair of engines. Only the first query is cold (both cores build the string
-//! table and the inverted index of every dex for it). Two tests differ: `cold_engines_match_cpp`
-//! runs every query once, on engines that have run nothing before, and
-//! `parallel_tasks_match_cpp` makes one pass over five dex files whose tasks are made to overlap
-//! (a batch has one task per dex, so only APKs with several run in parallel). A scope with an
-//! empty exclude list filters nothing but takes the scanning path, so the inverted index path
-//! and the scan are both diffed.
+//! Every query runs as both operations, with C++ and Rust on 1 thread and then on N. `diff` makes
+//! two passes over one pair of engines per thread setting, and only its first query is cold (both
+//! cores build the string table and the inverted index of every dex for it). Tests that open
+//! their own engines make one pass; `cold_engines_match_cpp` opens them for every query, and
+//! `parallel_tasks_match_cpp` loads five dex files whose tasks are made to overlap (a batch has
+//! one task per dex, so only APKs with several run in parallel). A scope with an empty exclude
+//! list filters nothing but takes the scanning path, so the inverted index path and the scan are
+//! both diffed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -826,8 +826,9 @@ fn scopes(rust: &RustBackend, n: &Names) -> Vec<(&'static str, Scope)> {
     ]
 }
 
-/// One scope per dex and list, holding the ids of that dex only: rows of the other dex files,
-/// whose type and method ids are the same numbers, must not come back.
+/// One scope per dex and list, holding the ids of that dex only: rows of the other dex files
+/// must not come back, also where their ids are the same numbers. Method ids of the multi-dex
+/// fixture are; its type ids of classes are not, those of `parallel_tasks_match_cpp` are.
 fn one_dex_scopes(rust: &RustBackend) -> Vec<(String, Scope)> {
     let mut scopes = Vec::new();
     for item in rust.kit().dex_items() {
@@ -1210,7 +1211,8 @@ fn high_dex_ids_match_cpp() {
 }
 
 /// The rows of the ids of one dex are the rows of that dex: the per-dex results add up to the
-/// unfiltered one, and no dex answers for the ids of another.
+/// unfiltered one. A dex that answers for the ids of another shows here for method ids (see
+/// `one_dex_scopes`).
 #[test]
 fn ids_of_one_dex_match_cpp() {
     let mut tally = Tally::default();

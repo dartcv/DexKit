@@ -224,4 +224,10 @@ fn batch_entry_points_map_results_and_errors() {
     }
     release(token);
     release(empty);
+    for (class, f) in entry_points {
+        let good = query(class, true);
+        for released in [token, empty] {
+            assert_eq!(call(&mut env, f, released, Some(&good)), state);
+        }
+    }
 }

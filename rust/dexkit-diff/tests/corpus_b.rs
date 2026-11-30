@@ -40,11 +40,12 @@
 //!   is checked. **R25** (dex files added after a cross-ref build) and **R27** (inputs C++ is
 //!   undefined on) do not come up: nothing is added, and the generator does not produce the
 //!   latter (see `gen::matchers`). **R37** and **R39** are equal to C++ and so not excluded.
-//! - **method values**: `Analyze` of C++ does not look into a `MethodMatcher` that is an annotation
-//!   value, so it may read tables that were not built: on a fresh engine it crashes. Rust finds
-//!   too little there (the missing tables read as empty). Queries with such a matcher that needs
-//!   a table run after every table was built ([`dexkit_diff::gen::warming_queries`]), where both
-//!   are defined, and are compared like any other.
+//! - **method values** (ruling R40): `Analyze` of C++ does not look into a `MethodMatcher` that is
+//!   an annotation value, so it may read tables that were not built, and crashes on a fresh engine.
+//!   Rust asks for them. Queries with such a matcher that needs a table are answered by C++ engines
+//!   on which every table was built ([`dexkit_diff::gen::warming_queries`]) and by Rust engines
+//!   that are fresh for each query. The engines of the other entries are not used for them, so
+//!   that both cores have answered the same queries before every other entry.
 //! - **char values**: the annotation getters of C++ throw `std::bad_variant_access` on an
 //!   annotation with a `char` value (`beans.cpp` reads an `int16_t` where `dex_item.cpp` stored
 //!   the `uint16_t`, which the variant keeps as an `int32_t`), so there is no result to compare.
@@ -118,8 +119,6 @@ fn schema(file: &str) -> String {
 struct Engines {
     cpp: [CppBackend; 2],
     rust: [RustBackend; 2],
-    /// Whether every table is built.
-    warm: bool,
     /// The fault of the entry that runs.
     fault: Option<Fault>,
 }
@@ -160,37 +159,35 @@ struct Outcome {
 
 impl Engines {
     fn open(apk: &Path) -> Engines {
-        let threads = [1, parallelism()];
         Engines {
-            cpp: threads.map(|n| {
+            cpp: [1, parallelism()].map(|n| {
                 let cpp = CppBackend::open(apk);
                 cpp.set_thread_num(n);
                 cpp
             }),
-            rust: threads.map(|n| {
-                let rust = RustBackend::open(apk);
-                rust.run_on_threads(n);
-                rust
-            }),
-            warm: false,
+            rust: Engines::open_rust(apk),
             fault: None,
         }
     }
 
-    /// Builds every table, once.
-    fn warm_up(&mut self) {
-        if std::mem::replace(&mut self.warm, true) {
-            return;
-        }
+    fn open_rust(apk: &Path) -> [RustBackend; 2] {
+        [1, parallelism()].map(|n| {
+            let rust = RustBackend::open(apk);
+            rust.run_on_threads(n);
+            rust
+        })
+    }
+
+    /// Engines for method values: every table of the C++ ones is built.
+    fn open_warmed(apk: &Path) -> Engines {
+        let engines = Engines::open(apk);
         for spec in warming_queries() {
             let (query, _) = spec.encode();
-            self.cpp
-                .iter()
-                .for_each(|cpp| drop(cpp.query(spec.op(), &query)));
-            self.rust
-                .iter()
-                .for_each(|rust| drop(rust.query(spec.op(), &query)));
+            for cpp in &engines.cpp {
+                cpp.query(spec.op(), &query);
+            }
         }
+        engines
     }
 
     /// The result, or nothing when the entry has this fault.
@@ -420,6 +417,7 @@ fn worker() {
     let mut engines = Engines::open(Path::new(apk));
     let (fault_at, fault) = fault.split_once(':').unwrap_or_default();
     let fault = FAULTS.into_iter().find(|f| format!("{f:?}") == fault);
+    let mut warmed: Option<Engines> = None;
     let mut seen = BTreeSet::new();
     for i in (number(first)..corpus.entries()).step_by(number(step)) {
         let entry = entry(&corpus, i);
@@ -431,10 +429,14 @@ fn worker() {
             Some(Fault::Hang) => std::thread::sleep(Duration::from_secs(3600)),
             _ => {}
         }
-        if entry.warm {
-            say("phase warming up".to_owned());
-            engines.warm_up();
-        }
+        let engines = if entry.warm {
+            say("phase opening engines".to_owned());
+            let warmed = warmed.get_or_insert_with(|| Engines::open_warmed(Path::new(apk)));
+            warmed.rust = Engines::open_rust(Path::new(apk));
+            warmed
+        } else {
+            &engines
+        };
         let started = Instant::now();
         let (reference, full) = (entry.reference.as_deref(), entry.full.as_deref());
         let result = engines.check(entry.op, &entry.input, reference, full, &entry.chars, |p| {
@@ -830,7 +832,8 @@ fn check_apk(name: &str, apk: &Path, seed: u64, n: usize, strict: bool, total: &
         "  R35: {r35} queries with target element types ({r35_hits} non-empty); C++ answered the \
          equivalent query instead\n  R38: {r38} queries with find_first, of which parallel C++ \
          found another row in {}\n  char values: {} annotation getters on which C++ throws\n  \
-         method values: {warm} queries ({warm_hits} non-empty) asked of engines with every table",
+         method values: {warm} queries ({warm_hits} non-empty) asked of C++ with every table \
+         and of fresh Rust engines",
         run.raced, run.threw
     )
     .unwrap();

@@ -30,8 +30,8 @@
 //!   (it dies of it);
 //! - a `MethodMatcher` as an annotation value that needs a table: `Analyze` does not look into it,
 //!   so the tables may be missing (it dies of `op_codes` and of `invoking_methods` there). Half of
-//!   them only name the method and its class; the others are marked [`Spec::warm`] and only
-//!   asked once every table is built;
+//!   them only name the method and its class; the others are marked [`Spec::warm`], and
+//!   C++ is only asked them once every table is built;
 //! - a batch group without a key, or with a text without a value (ruling R27), a batch without
 //!   groups, an unknown union member or enum value (ruling R33);
 //! - `target_element_types` without `types`;

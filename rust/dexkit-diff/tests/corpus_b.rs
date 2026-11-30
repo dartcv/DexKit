@@ -22,7 +22,7 @@
 //! `DEXKIT_DIFF_SEED` (default 20261128) and `DEXKIT_DIFF_N` (default 5000) choose the corpus. It
 //! has `n` queries on `demo.apk`, `4 * n` on each of the annotation and the multi-dex fixture and
 //! `n` on `$DEXKIT_BENCH_APK`, when that is set. An entry the cores answer differently is saved to
-//! `corpus/b-fail/<seed>-<i>-<op>.bin` (git-ignored), next to what went wrong in a `.txt`. Once
+//! `corpus/b-fail/<apk>/<seed>-<i>-<op>.bin` (git-ignored), next to what went wrong in a `.txt`. Once
 //! fixed, it becomes a permanent case in `corpus/b` (see `regressions_match_cpp`).
 //!
 //! Every entry runs on C++ and on Rust, at one thread and in parallel. The oracle is C++ at one
@@ -779,7 +779,7 @@ fn check_apk(name: &str, apk: &Path, seed: u64, n: usize, strict: bool, total: &
         n,
         step: workers(),
         dir: &dir,
-        fail_dir: &fail_dir(),
+        fail_dir: &fail_dir().join(name),
         patience: HANG,
         fault: "",
     };

@@ -944,3 +944,75 @@ impl DexKit {
         Ok(finish(b, root))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::{ScopedExecutor, SerialExecutor};
+
+    fn gathered(
+        find_first: bool,
+        exec: &dyn Executor,
+        batches: Vec<Vec<u32>>,
+    ) -> Vec<(usize, u32)> {
+        let kit = DexKit::new();
+        let cx = kit.find_cx(&[], None, None, false, None, None, find_first);
+        let tasks: Vec<_> = batches
+            .into_iter()
+            .enumerate()
+            .map(|(dex, ids)| (dex, move || Batch(Ok(ids))))
+            .collect();
+        let mut found = Found { rows: Vec::new() };
+        gather(&cx, exec, tasks, &mut found).expect("no task fails");
+        found.rows
+    }
+
+    /// Several tasks may have matched before they saw the early exit (a parallel executor):
+    /// only the first non-empty batch in submission order is the result.
+    #[test]
+    fn find_first_keeps_only_the_first_non_empty_batch() {
+        let batches = || vec![vec![], vec![7], vec![3], vec![], vec![9]];
+        let serial = SerialExecutor::new();
+        let scoped = ScopedExecutor::new(4);
+        for exec in [&serial as &dyn Executor, &scoped] {
+            assert_eq!(gathered(true, exec, batches()), vec![(1, 7)]);
+            assert_eq!(
+                gathered(false, exec, batches()),
+                vec![(1, 7), (2, 3), (4, 9)]
+            );
+        }
+    }
+
+    /// A failed task fails the query, unless find_first already has its result.
+    #[test]
+    fn a_failed_batch_fails_the_query() {
+        let kit = DexKit::new();
+        for (find_first, ok) in [(false, false), (true, true)] {
+            let cx = kit.find_cx(&[], None, None, false, None, None, find_first);
+            let tasks: Vec<(usize, Box<dyn FnOnce() -> Batch + Send>)> = vec![
+                (0, Box::new(|| Batch(Ok(vec![1])))),
+                (0, Box::new(|| Batch(Err(MatchError::TooDeep)))),
+            ];
+            let mut found = Found { rows: Vec::new() };
+            let result = gather(&cx, &SerialExecutor::new(), tasks, &mut found);
+            assert_eq!(result.is_ok(), ok, "find_first={find_first}");
+        }
+    }
+
+    /// The search of a task stops at its first match, and at once when another one matched.
+    #[test]
+    fn scan_stops_at_the_first_match() {
+        let kit = DexKit::new();
+        let cx = kit.find_cx(&[], None, None, false, None, None, true);
+        let mut seen = Vec::new();
+        cx.scan(true, 0..10, |id| {
+            seen.push(id);
+            Ok(id >= 3)
+        })
+        .expect("no matcher fails");
+        assert_eq!(seen, vec![0, 1, 2, 3]);
+        assert!(cx.early.should_exit());
+        cx.scan(true, 0..10, |_| panic!("another task already matched"))
+            .expect("no matcher fails");
+    }
+}

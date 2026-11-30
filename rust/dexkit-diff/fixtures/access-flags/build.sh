@@ -24,6 +24,10 @@
 # `:dexkit:accessFlagsFixtureDex` compiles: dexkit/src/test/java/org/luckypray/dexkit/testflags.
 # Needs only a JDK (javac) and the Android build tools (d8); no Gradle.
 #
+# The committed bytes come from javac 21 or later, not from the JDK 17 the Gradle build uses:
+# javac 21+ emits MethodParameters attributes for mandated parameters, which d8 turns into
+# annotations. So the script refuses an older javac instead of writing other bytes.
+#
 # Usage: ./build.sh   (override BUILD_TOOLS / ANDROID_JAR if your SDK lives elsewhere)
 set -eu
 
@@ -32,6 +36,12 @@ src=$here/../../../../dexkit/src/test/java/org/luckypray/dexkit/testflags
 sdk=${ANDROID_HOME:-$HOME/Android/Sdk}
 build_tools=${BUILD_TOOLS:-$sdk/build-tools/37.0.0}
 android_jar=${ANDROID_JAR:-$sdk/platforms/android-35/android.jar}
+
+javac_major=$(javac -version 2>&1 | sed 's/^javac \([0-9]*\).*/\1/')
+if [ "$javac_major" -lt 21 ]; then
+    echo "build.sh: javac $javac_major found, 21 or later needed (see the comment above)" >&2
+    exit 1
+fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

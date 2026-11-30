@@ -2023,6 +2023,28 @@ fn duplicate_classes_match_cpp() {
         }
     }
     assert!(dup_rows > 0);
+
+    // The declared fast path picks the highest dex id (R30). Not diffed: C++ may pick either.
+    let rust = RustBackend::open_images(&images).expect("Rust loads");
+    let mut b = FlatBufferBuilder::new();
+    let m = named(&mut b, n.class);
+    let (op, bytes) = find_class(&mut b, &Scope::default(), Some(m));
+    let ids = row_ids(op, &rust.query(op, &bytes));
+    let defining: Vec<u32> = rust
+        .kit()
+        .dex_items()
+        .iter()
+        .filter(|item| {
+            item.class_def_types()
+                .any(|t| item.type_name(t) == b"Lp2/Derived;")
+        })
+        .map(|item| u32::from(item.id()))
+        .collect();
+    assert_eq!(defining.len(), 2, "the class is defined twice");
+    assert_eq!(
+        ids.iter().map(|id| id.0).collect::<Vec<_>>(),
+        vec![defining[1]]
+    );
 }
 
 // ---- malformed queries -----------------------------------------------------------------------

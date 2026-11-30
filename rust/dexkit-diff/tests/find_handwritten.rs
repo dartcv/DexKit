@@ -32,7 +32,9 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use dexkit_core::exec::{Executor, Job, ScopedExecutor};
 use dexkit_core::index::encode_id;
 use dexkit_core::schema::*;
 use dexkit_diff::{
@@ -1207,6 +1209,10 @@ struct Tally {
     counts: BTreeMap<String, (usize, usize, usize)>,
     /// `find_first` queries where multi-threaded C++ picked another match than the first.
     find_first_diverged: Vec<String>,
+    /// Row counts of the C++ result per `(apk, label)`, over every setting and pass.
+    rows: BTreeMap<(String, String), std::collections::BTreeSet<usize>>,
+    /// `(queries, non-empty, rows)` per `(apk, kind)`, over every setting and pass.
+    kinds: BTreeMap<(String, &'static str), (usize, usize, usize)>,
 }
 
 impl Tally {
@@ -1216,7 +1222,29 @@ impl Tally {
         e.1 += rows;
         e.2 += usize::from(rows > 0);
     }
+    fn note(&mut self, apk: &str, q: &Query, rows: usize) {
+        let label = (apk.to_owned(), q.label.clone());
+        self.rows.entry(label).or_default().insert(rows);
+        let e = self.kinds.entry((apk.to_owned(), q.op.name())).or_default();
+        e.0 += 1;
+        e.1 += usize::from(rows > 0);
+        e.2 += rows;
+    }
+
+    /// The corpus diffed something: at least `non_empty` results and `rows` rows per kind.
+    fn floor(&self, apk: &str, op: Op, non_empty: usize, rows: usize) {
+        let key = (apk.to_owned(), op.name());
+        let got = self.kinds.get(&key).copied().unwrap_or_default();
+        assert!(
+            got.1 >= non_empty && got.2 >= rows,
+            "{apk} {}: {got:?} (queries, non-empty, rows), want at least {non_empty} non-empty, \
+             {rows} rows",
+            op.name()
+        );
+    }
+
     fn report(&self) {
+        println!("find kinds: {:?}", self.kinds);
         for (key, (queries, rows, non_empty)) in &self.counts {
             println!("find[{key}]: {queries} queries diffed, {rows} rows, {non_empty} non-empty");
         }
@@ -1228,6 +1256,14 @@ impl Tally {
     }
 }
 
+/// Makes the queries of `rust` run on `n` threads (default: inline, whatever `thread_num`).
+fn run_on_threads(rust: &RustBackend, n: u32) {
+    rust.set_thread_num(n);
+    let scoped = ScopedExecutor::new(n as usize);
+    rust.kit()
+        .set_test_executor((n > 1).then(|| Arc::new(scoped) as Arc<dyn Executor + Send + Sync>));
+}
+
 /// Diffs every query of `corpus` on `path`: fresh engines per thread setting, two passes each.
 fn diff_corpus(apk: &str, path: &Path, corpus: impl Fn(&RustBackend) -> Corpus, tally: &mut Tally) {
     let n = threads();
@@ -1235,7 +1271,7 @@ fn diff_corpus(apk: &str, path: &Path, corpus: impl Fn(&RustBackend) -> Corpus, 
         let cpp = CppBackend::open(path);
         let rust = RustBackend::open(path);
         cpp.set_thread_num(cpp_threads);
-        rust.set_thread_num(rust_threads);
+        run_on_threads(&rust, rust_threads);
         let corpus = corpus(&rust);
         let key = format!("{apk} cpp={cpp_threads} rust={rust_threads}");
         for pass in ["cold", "warm"] {
@@ -1246,11 +1282,12 @@ fn diff_corpus(apk: &str, path: &Path, corpus: impl Fn(&RustBackend) -> Corpus, 
                 let r = rust.query(q.op, &q.bytes);
                 println!("{apk}/{pass}/{key} {}: {} rows", q.label, rows(q.op, &c));
                 if q.find_first {
-                    check_find_first(&cpp, cpp_threads, q, &c, &r, tally);
+                    check_find_first(apk, &cpp, cpp_threads, q, &c, &r, tally);
                 } else {
                     assert_same(q.op, &q.bytes, &c, &r);
                 }
                 tally.add(&key, rows(q.op, &c));
+                tally.note(apk, q, rows(q.op, &c));
             }
         }
     }
@@ -1310,10 +1347,12 @@ fn without_find_first(op: Op, bytes: &[u8]) -> Vec<u8> {
 /// and whichever task matches first stops the others. Every other `find_first` query is
 /// compared strictly at every thread count. (`UNORDERED_OPS` cannot express this: it reorders
 /// the rows of a list, while here the one row is another row.)
-const FIND_FIRST_RACES: &[&str] = &[
-    "class: find_first all",
-    "method: find_first void",
-    "field: find_first name",
+const FIND_FIRST_RACES: &[(&str, &str)] = &[
+    ("demo", "class: find_first all"),
+    ("demo", "method: find_first void"),
+    ("demo", "field: find_first name"),
+    ("multidex", "class: find_first all"),
+    ("multidex", "method: find_first void"),
 ];
 
 /// The rows of a decoded find result.
@@ -1331,6 +1370,7 @@ fn decoded_rows(op: Op, bytes: &[u8]) -> Vec<Value> {
 /// Multi-threaded C++ must return that too, except for [`FIND_FIRST_RACES`], where it must
 /// return one of the rows of its own full result.
 fn check_find_first(
+    apk: &str,
     cpp: &CppBackend,
     cpp_threads: u32,
     q: &Query,
@@ -1351,7 +1391,7 @@ fn check_find_first(
     let serial = cpp.try_query(q.op, &q.bytes).expect("C++ query");
     cpp.set_thread_num(cpp_threads);
     assert_same(q.op, &q.bytes, &serial, r);
-    if !FIND_FIRST_RACES.contains(&q.label.as_str()) {
+    if !FIND_FIRST_RACES.contains(&(apk, q.label.as_str())) {
         assert_same(q.op, &q.bytes, c, r);
         return;
     }
@@ -1390,7 +1430,7 @@ fn cpp_find_first_race_evidence() {
                     *seen.entry(row_ids(q.op, &c)).or_default() += 1;
                 }
                 println!("find_first {apk} threads={n} {}: {seen:?}", q.label);
-                if n == 1 || !FIND_FIRST_RACES.contains(&q.label.as_str()) {
+                if n == 1 || !FIND_FIRST_RACES.contains(&(apk, q.label.as_str())) {
                     assert_eq!(seen.len(), 1, "{apk} threads={n} {}", q.label);
                 }
             }
@@ -1421,6 +1461,25 @@ fn readme_queries_match_cpp() {
         &mut tally,
     );
     tally.report();
+    // Exactly the rows the README examples find.
+    let want = [
+        (
+            "access-flags",
+            "{Kt,Java}ReadMeTest.modifiersAndRawFlagsExample",
+            2,
+        ),
+        ("demo", "JavaReadMeTest.readme{En,Zh}Test", 1),
+        ("demo", "KtReadMeTest.ormReadmeExample", 1),
+        ("demo", "KtReadMeTest.readme{En,Zh}Test", 1),
+    ];
+    let got: Vec<_> = tally
+        .rows
+        .iter()
+        .map(|((apk, label), n)| (apk.as_str(), label.as_str(), n.iter().copied().collect()))
+        .collect();
+    let want: Vec<(&str, &str, Vec<usize>)> =
+        want.iter().map(|&(a, l, n)| (a, l, vec![n])).collect();
+    assert_eq!(got, want);
 }
 
 #[test]
@@ -1438,6 +1497,16 @@ fn generated_queries_match_cpp() {
         );
     }
     tally.report();
+    for (apk, op, non_empty, rows) in [
+        ("demo", Op::FindClass, 64, 43766),
+        ("demo", Op::FindMethod, 44, 245113),
+        ("demo", Op::FindField, 28, 171705),
+        ("multidex", Op::FindClass, 70, 224),
+        ("multidex", Op::FindMethod, 51, 300),
+        ("multidex", Op::FindField, 28, 163),
+    ] {
+        tally.floor(apk, op, non_empty, rows);
+    }
 }
 
 /// The dex of `fixtures/access-flags` (rebuilt by its `build.sh`).
@@ -1458,7 +1527,7 @@ fn root_string_prefilter_changes_no_result() {
         let mut corpus = generated_corpus(names, &ids);
         if names.pkg == MULTIDEX.pkg {
             // Cheap to reload per query: also the composite shapes and random scopes.
-            corpus.0.extend(composite_corpus(names).0);
+            corpus.0.extend(composite_corpus(names, false).0);
             corpus.0.extend(random_corpus(names, &ids, 400, 0xD1B5).0);
         }
         for q in &corpus.0 {
@@ -1661,7 +1730,7 @@ fn composite_method<'a>(b: &mut B<'a>, shape: &str, xs: &[Text]) -> WIPOffset<Me
 /// Every shape over `using_strings` lists whose texts repeat under another match type or case
 /// flag. The composite prefilter (`using_strings_prefilter.cpp`) wants every distinct
 /// `(text, type, ignore_case)` hit, the matcher one hit per text: they disagree here.
-fn composite_corpus(n: &'static Names) -> Corpus {
+fn composite_corpus(n: &'static Names, find_first: bool) -> Corpus {
     use StringMatchType as T;
     let lists: Vec<(&str, Vec<Text>)> = vec![
         ("one", vec![(n.contains, T::Contains, false)]),
@@ -1722,6 +1791,7 @@ fn composite_corpus(n: &'static Names) -> Corpus {
             let pkg = [n.pkg];
             let s = Scope {
                 search: wide.then_some(&pkg[..]),
+                find_first,
                 ..Default::default()
             };
             c.add(format!("class: composite {shape}: {label}"), |b| {
@@ -1744,9 +1814,17 @@ fn composite_using_strings_match_cpp() {
         ("demo", demo_apk(), &DEMO),
         ("multidex", multidex_apk(), &MULTIDEX),
     ] {
-        diff_corpus(apk, &path, |_| composite_corpus(names), &mut tally);
+        diff_corpus(apk, &path, |_| composite_corpus(names, false), &mut tally);
     }
     tally.report();
+    for (apk, op, non_empty, rows) in [
+        ("demo", Op::FindClass, 198, 5747),
+        ("demo", Op::FindMethod, 198, 15142),
+        ("multidex", Op::FindClass, 179, 720),
+        ("multidex", Op::FindMethod, 179, 2112),
+    ] {
+        tally.floor(apk, op, non_empty, rows);
+    }
 }
 
 // ---- random queries --------------------------------------------------------------------------
@@ -1929,6 +2007,7 @@ fn r_owner<'a>(b: &mut B<'a>, set: bool, name: &str) -> Option<WIPOffset<ClassMa
 /// C++ varies (see `FIND_FIRST_RACES`), and any of these queries may be such a query.
 #[test]
 fn random_queries_match_cpp() {
+    let mut tally = Tally::default();
     for (apk, path, names, count) in [
         ("demo", demo_apk(), &DEMO, 150),
         ("multidex", multidex_apk(), &MULTIDEX, 1500),
@@ -1938,7 +2017,7 @@ fn random_queries_match_cpp() {
             let cpp = CppBackend::open(&path);
             let rust = RustBackend::open(&path);
             cpp.set_thread_num(t);
-            rust.set_thread_num(t);
+            run_on_threads(&rust, t);
             let corpus = random_corpus(names, &samples(&rust), count, 0x9E37_79B9_7F4A_7C15);
             let (mut compared, mut non_empty) = (0, 0);
             for q in &corpus.0 {
@@ -1950,6 +2029,7 @@ fn random_queries_match_cpp() {
                 assert_same(q.op, &q.bytes, &c, &rust.query(q.op, &q.bytes));
                 compared += 1;
                 non_empty += usize::from(rows(q.op, &c) > 0);
+                tally.note(apk, q, rows(q.op, &c));
             }
             println!("find[random {apk} threads={t}]: {compared} compared, {non_empty} non-empty");
             assert!(
@@ -1957,6 +2037,17 @@ fn random_queries_match_cpp() {
                 "too few non-empty results to mean anything"
             );
         }
+    }
+    tally.report();
+    for (apk, op, non_empty, rows) in [
+        ("demo", Op::FindClass, 22, 37214),
+        ("demo", Op::FindMethod, 22, 263668),
+        ("demo", Op::FindField, 51, 496512),
+        ("multidex", Op::FindClass, 118, 548),
+        ("multidex", Op::FindMethod, 91, 990),
+        ("multidex", Op::FindField, 371, 3323),
+    ] {
+        tally.floor(apk, op, non_empty, rows);
     }
 }
 
@@ -1987,7 +2078,7 @@ fn duplicate_classes_match_cpp() {
         let cpp = CppBackend::open_images(&images).expect("C++ loads");
         let rust = RustBackend::open_images(&images).expect("Rust loads");
         cpp.set_thread_num(t);
-        rust.set_thread_num(t);
+        run_on_threads(&rust, t);
         let (none, texts) = (
             Scope::default(),
             [(n.contains, StringMatchType::Contains, false)],
@@ -2049,48 +2140,386 @@ fn duplicate_classes_match_cpp() {
 
 // ---- malformed queries -----------------------------------------------------------------------
 
-/// Query input never panics: every truncation of a verified query is rejected by the
-/// verifier or runs, and a matcher nested past the depth bound is an error.
+/// Runs `bytes` as a query of `op`; `None` when the verifier rejects it. A matcher error is
+/// fine, a panic is not.
+fn run_malformed(kit: &dexkit_core::DexKit, op: Op, bytes: &[u8]) -> Option<bool> {
+    match op {
+        Op::FindClass => flatbuffers::root::<FindClass>(bytes)
+            .ok()
+            .map(|q| kit.find_class(q).is_ok()),
+        Op::FindMethod => flatbuffers::root::<FindMethod>(bytes)
+            .ok()
+            .map(|q| kit.find_method(q).is_ok()),
+        Op::FindField => flatbuffers::root::<FindField>(bytes)
+            .ok()
+            .map(|q| kit.find_field(q).is_ok()),
+        _ => unreachable!(),
+    }
+}
+
+/// Query input never panics: every truncation and every byte flip of a verified query of each
+/// kind is rejected by the verifier, is an error, or runs. The queries carry the README class
+/// matcher (as the class, as the declaring class), a full scope and a composite.
 #[test]
 fn malformed_queries_are_errors_not_panics() {
     let rust = RustBackend::open(multidex_apk());
     let kit = rust.kit();
-    let mut b = FlatBufferBuilder::new();
-    let m = readme_class(&mut b, true);
-    let (_, bytes) = find_class(&mut b, &Scope::default(), Some(m));
-    let mut rejected = 0;
-    for len in 0..bytes.len() {
-        match flatbuffers::root::<FindClass>(&bytes[..len]) {
-            Ok(q) => drop(kit.find_class(q)),
-            Err(_) => rejected += 1,
-        }
+    let ids = [encode_id(0, 1), encode_id(1, 2)];
+    let s = Scope {
+        search: Some(&["p2", "p1"]),
+        exclude: Some(&["p3"]),
+        in_classes: Some(&ids),
+        in_members: Some(&ids),
+        ..Default::default()
+    };
+    let texts = [("hel", StringMatchType::StartWith, true)];
+    let mut queries = Vec::new();
+    for scope in [Scope::default(), s] {
+        let mut b = FlatBufferBuilder::new();
+        let m = readme_class(&mut b, true);
+        queries.push(find_class(&mut b, &scope, Some(m)));
+        let mut b = FlatBufferBuilder::new();
+        let c = readme_class(&mut b, false);
+        let child = composite_method(&mut b, "nested any_of in all_of", &texts);
+        let (nt, nv) = readme_numbers(&mut b);
+        let args = MethodMatcherArgs {
+            declaring_class: Some(c),
+            all_of: Some(b.create_vector(&[child])),
+            using_numbers_type: Some(nt),
+            using_numbers: Some(nv),
+            ..Default::default()
+        };
+        let m = method(&mut b, args);
+        queries.push(find_method(&mut b, &scope, Some(m)));
+        let mut b = FlatBufferBuilder::new();
+        let c = readme_class(&mut b, false);
+        let reader = method(&mut b, MethodMatcherArgs::default());
+        let args = FieldMatcherArgs {
+            declaring_class: Some(c),
+            get_methods: Some(methods(&mut b, &[reader], Some((0, 9)))),
+            ..Default::default()
+        };
+        let child = field(&mut b, args);
+        let args = FieldMatcherArgs {
+            any_of: Some(b.create_vector(&[child])),
+            ..Default::default()
+        };
+        let m = field(&mut b, args);
+        queries.push(find_field(&mut b, &scope, Some(m)));
     }
-    assert!(rejected > 0);
-    for i in 0..bytes.len() {
-        for flip in [1u8, 0x80, 0xff] {
-            let mut bad = bytes.clone();
-            bad[i] ^= flip;
-            if let Ok(q) = flatbuffers::root::<FindClass>(&bad) {
-                drop(kit.find_class(q));
+    let mut tally: BTreeMap<&str, (usize, usize, usize)> = BTreeMap::new();
+    for (op, bytes) in &queries {
+        assert_eq!(run_malformed(kit, *op, bytes), Some(true), "{}", op.name());
+        let e = tally.entry(op.name()).or_default();
+        let mut count = |outcome| match outcome {
+            None => e.0 += 1,
+            Some(false) => e.1 += 1,
+            Some(true) => e.2 += 1,
+        };
+        for len in 0..bytes.len() {
+            count(run_malformed(kit, *op, &bytes[..len]));
+        }
+        for i in 0..bytes.len() {
+            for flip in [1u8, 0x80, 0xff] {
+                let mut bad = bytes.clone();
+                bad[i] ^= flip;
+                count(run_malformed(kit, *op, &bad));
             }
         }
     }
-    let mut b = FlatBufferBuilder::new();
-    let mut m = named(&mut b, "p2.Derived");
-    for _ in 0..dexkit_core::matcher::MAX_MATCHER_DEPTH + 1 {
-        m = class(
-            &mut b,
-            ClassMatcherArgs {
-                super_class: Some(m),
-                ..Default::default()
-            },
-        );
+    println!("malformed (rejected, errors, ran): {tally:?}");
+    for (kind, (rejected, _, ran)) in &tally {
+        assert!(*rejected > 1000 && *ran > 1000, "{kind}: {rejected} {ran}");
     }
-    let (_, bytes) = find_class(&mut b, &Scope::default(), Some(m));
+
+    // Nested past the depth bound: an error for each kind, through a class matcher chain.
+    let deep = |b: &mut B<'static>| {
+        let mut m = named(b, "p2.Derived");
+        for _ in 0..dexkit_core::matcher::MAX_MATCHER_DEPTH + 1 {
+            m = class(
+                b,
+                ClassMatcherArgs {
+                    super_class: Some(m),
+                    ..Default::default()
+                },
+            );
+        }
+        m
+    };
     let opts = flatbuffers::VerifierOptions {
         max_depth: 1 << 16,
         ..Default::default()
     };
+    let none = Scope::default();
+    let mut b = FlatBufferBuilder::new();
+    let m = deep(&mut b);
+    let (_, bytes) = find_class(&mut b, &none, Some(m));
     let q = flatbuffers::root_with_opts::<FindClass>(&opts, &bytes).expect("verifies");
-    assert!(kit.find_class(q).is_err(), "too deep a matcher is rejected");
+    assert!(kit.find_class(q).is_err());
+    let mut b = FlatBufferBuilder::new();
+    let declaring_class = Some(deep(&mut b));
+    let m = method(
+        &mut b,
+        MethodMatcherArgs {
+            declaring_class,
+            ..Default::default()
+        },
+    );
+    let (_, bytes) = find_method(&mut b, &none, Some(m));
+    let q = flatbuffers::root_with_opts::<FindMethod>(&opts, &bytes).expect("verifies");
+    assert!(kit.find_method(q).is_err());
+    let mut b = FlatBufferBuilder::new();
+    let type_class = Some(deep(&mut b));
+    let m = field(
+        &mut b,
+        FieldMatcherArgs {
+            type_class,
+            ..Default::default()
+        },
+    );
+    let (_, bytes) = find_field(&mut b, &none, Some(m));
+    let q = flatbuffers::root_with_opts::<FindField>(&opts, &bytes).expect("verifies");
+    assert!(kit.find_field(q).is_err());
+}
+
+// ---- probe coverage: long lists and odd ids ----------------------------------------------------
+
+/// `using_strings` lists around the 64 atoms the composite prefilter holds. Every filler is a
+/// substring of one string of the demo APK, and the list ends with one text under two types,
+/// of which only the last counts for the matcher: the list matches unless the prefilter still
+/// had room for the stricter atom.
+#[test]
+fn long_using_strings_lists_match_cpp() {
+    const TEXT: &str = "getRandomDice: ";
+    let mut fillers: Vec<&'static str> = Vec::new();
+    for len in (1..TEXT.len()).rev() {
+        for start in 0..=TEXT.len() - len {
+            let filler = &TEXT[start..start + len];
+            if !fillers.contains(&filler) && filler != "getRandom" {
+                fillers.push(filler);
+            }
+        }
+    }
+    let path = demo_apk();
+    let mut found: BTreeMap<(usize, &str, bool), [usize; 2]> = BTreeMap::new();
+    for t in [1, threads()] {
+        let cpp = CppBackend::open(&path);
+        let rust = RustBackend::open(&path);
+        cpp.set_thread_num(t);
+        run_on_threads(&rust, t);
+        for n in [1, 61, 62, 63, 64, 65, 80] {
+            for shape in ["plain", "root and empty any_of"] {
+                for ambiguous in [false, true] {
+                    let mut xs: Vec<Text> = fillers[..n]
+                        .iter()
+                        .map(|f| (*f, StringMatchType::Contains, false))
+                        .collect();
+                    if ambiguous {
+                        xs.push(("getRandom", StringMatchType::Equal, false));
+                        xs.push(("getRandom", StringMatchType::StartWith, false));
+                    }
+                    let s = Scope::default();
+                    let mut b = FlatBufferBuilder::new();
+                    let m = composite_class(&mut b, shape, &xs);
+                    let c = find_class(&mut b, &s, Some(m));
+                    let mut b = FlatBufferBuilder::new();
+                    let m = composite_method(&mut b, shape, &xs);
+                    let m = find_method(&mut b, &s, Some(m));
+                    for (kind, (op, bytes)) in [c, m].into_iter().enumerate() {
+                        let want = cpp.try_query(op, &bytes).expect("C++ query");
+                        assert_same(op, &bytes, &want, &rust.query(op, &bytes));
+                        found.entry((n, shape, ambiguous)).or_default()[kind] = rows(op, &want);
+                    }
+                }
+            }
+        }
+    }
+    println!("long lists: {found:?}");
+    // The whole point: rows without the prefilter, none with it, rows again past its limit.
+    for ((n, shape, ambiguous), counts) in found {
+        let strict = ambiguous && shape != "plain" && n < 64;
+        assert!(
+            counts.iter().all(|c| (*c == 0) == strict),
+            "{n} {shape} ambiguous={ambiguous}: {counts:?}"
+        );
+    }
+}
+
+/// Id lists with duplicates, negative ids, dex files and ids that do not exist, and ids of
+/// another dex than meant, together with valid ones and alone, on every kind.
+#[test]
+fn odd_ids_match_cpp() {
+    let mut selected: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    for (apk, path) in [("demo", demo_apk()), ("multidex", multidex_apk())] {
+        for t in [1, threads()] {
+            let cpp = CppBackend::open(&path);
+            let rust = RustBackend::open(&path);
+            cpp.set_thread_num(t);
+            run_on_threads(&rust, t);
+            let ids = samples(&rust);
+            let dexes = rust.kit().dex_items().len() as u16;
+            let odd = |valid: &[i64]| -> Vec<(&'static str, Vec<i64>)> {
+                let some: Vec<i64> = valid.iter().copied().take(20).collect();
+                let wrong_dex = some
+                    .iter()
+                    .map(|id| id + ((i64::from(dexes)) << 32))
+                    .collect();
+                let negative = some.iter().map(|id| -id - 1).collect();
+                let out_of_range = some.iter().map(|id| id + 0x7fff_0000).collect();
+                let high_bits = some.iter().map(|id| id | (1 << 62)).collect();
+                let other_dex = (0..i64::from(dexes))
+                    .flat_map(|d| some.iter().map(move |id| (id & 0xffff_ffff) | (d << 32)))
+                    .collect();
+                let mut all = vec![
+                    ("duplicates", [&some[..], &some, &some[..1]].concat()),
+                    ("reversed", some.iter().rev().copied().collect()),
+                    ("wrong dex", wrong_dex),
+                    ("negative", negative),
+                    ("out of range", out_of_range),
+                    ("high bits", high_bits),
+                    ("extremes", vec![i64::MIN, i64::MAX, -1, 0]),
+                    ("other dex", other_dex),
+                    ("empty", vec![]),
+                ];
+                let mixed = all.iter().flat_map(|(_, v)| v.clone()).chain(some.clone());
+                let mixed = mixed.collect();
+                all.push(("mixed with valid", mixed));
+                all
+            };
+            for (label, classes) in odd(&ids.classes) {
+                let mut queries = vec![];
+                let of_classes = Scope {
+                    in_classes: Some(&classes),
+                    ..Default::default()
+                };
+                let mut b = FlatBufferBuilder::new();
+                queries.push(find_class(&mut b, &of_classes, None));
+                let mut b = FlatBufferBuilder::new();
+                queries.push(find_method(&mut b, &of_classes, None));
+                let mut b = FlatBufferBuilder::new();
+                queries.push(find_field(&mut b, &of_classes, None));
+                // The declared fast path filters by the list too.
+                let mut b = FlatBufferBuilder::new();
+                let m = named(&mut b, MULTIDEX.class);
+                queries.push(find_class(&mut b, &of_classes, Some(m)));
+                for (op, bytes) in &queries {
+                    let want = cpp.try_query(*op, bytes).expect("C++ query");
+                    assert_same(*op, bytes, &want, &rust.query(*op, bytes));
+                    *selected.entry((apk, label)).or_default() += rows(*op, &want);
+                }
+            }
+            for (valid, is_method) in [(&ids.methods, true), (&ids.fields, false)] {
+                for (label, members) in odd(valid) {
+                    let s = Scope {
+                        in_members: Some(&members),
+                        ..Default::default()
+                    };
+                    let mut b = FlatBufferBuilder::new();
+                    let (op, bytes) = match is_method {
+                        true => find_method(&mut b, &s, None),
+                        false => find_field(&mut b, &s, None),
+                    };
+                    let want = cpp.try_query(op, &bytes).expect("C++ query");
+                    assert_same(op, &bytes, &want, &rust.query(op, &bytes));
+                    *selected.entry((apk, label)).or_default() += rows(op, &want);
+                }
+            }
+        }
+    }
+    println!("odd ids: {selected:?}");
+    for apk in ["demo", "multidex"] {
+        for label in ["duplicates", "reversed", "other dex", "mixed with valid"] {
+            assert!(selected[&(apk, label)] > 0, "{apk} {label} selects nothing");
+        }
+        for label in [
+            "wrong dex",
+            "negative",
+            "out of range",
+            "high bits",
+            "empty",
+        ] {
+            assert_eq!(selected[&(apk, label)], 0, "{apk} {label}");
+        }
+    }
+}
+
+// ---- find_first on a parallel executor (R38) ---------------------------------------------------
+
+/// Runs every job on one thread, the last one first: whatever order a scheduler picks, the
+/// hardest one for `find_first`.
+struct Reversed;
+
+impl Executor for Reversed {
+    fn should_skip(&self) -> bool {
+        false
+    }
+    fn execute<'scope>(&self, jobs: Vec<Job<'scope>>) {
+        for job in jobs.into_iter().rev() {
+            job();
+        }
+    }
+}
+
+/// `find_first` returns the row single-threaded C++ returns however the tasks are scheduled:
+/// the generated and composite `find_first` queries, in reverse task order and in a stress loop
+/// on real threads.
+#[test]
+fn find_first_is_the_first_match_on_any_executor() {
+    let mut raced = 0;
+    for (apk, path, names) in [
+        ("demo", demo_apk(), &DEMO),
+        ("multidex", multidex_apk(), &MULTIDEX),
+    ] {
+        let cpp = CppBackend::open(&path);
+        cpp.set_thread_num(1);
+        let rust = RustBackend::open(&path);
+        // The generated queries in a long stress loop, the composite ones (find_first goes
+        // through the composite prefilter too) and random ones in a short one.
+        let ids = samples(&rust);
+        let mut random = random_corpus(names, &ids, 400, 0x0F1B_5EED).0;
+        random.retain(|q| q.find_first);
+        let queries: Vec<(Query, usize)> = generated_corpus(names, &ids)
+            .0
+            .into_iter()
+            .filter(|q| q.find_first)
+            .map(|q| (q, 500))
+            .chain(composite_corpus(names, true).0.into_iter().map(|q| (q, 10)))
+            .chain(random.into_iter().map(|q| (q, 10)))
+            .collect();
+        let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
+        for (q, stress) in &queries {
+            let stress = *stress;
+            let want = cpp.try_query(q.op, &q.bytes).expect("C++ query");
+            let run = |exec: Arc<dyn Executor + Send + Sync>, times: usize| -> usize {
+                rust.kit().set_test_executor(Some(exec));
+                (0..times)
+                    .filter(|_| row_ids(q.op, &rust.query(q.op, &q.bytes)) != row_ids(q.op, &want))
+                    .count()
+            };
+            let reversed = run(Arc::new(Reversed), 1);
+            let scoped = run(Arc::new(ScopedExecutor::new(8)), stress);
+            let found = rows(q.op, &want);
+            assert!(found <= 1, "{}: {found} rows", q.label);
+            *kinds.entry(q.op.name()).or_default() += found;
+            if stress == 500 || reversed + scoped > 0 {
+                println!(
+                    "R38 {apk} {}: reversed wrong {reversed}/1, scoped(8) wrong {scoped}/{stress}",
+                    q.label
+                );
+            }
+            raced += reversed + scoped;
+            if reversed + scoped == 0 {
+                assert_same(q.op, &q.bytes, &want, &rust.query(q.op, &q.bytes));
+            }
+        }
+        println!(
+            "R38 {apk}: {} queries, found per kind {kinds:?}",
+            queries.len()
+        );
+        for op in [Op::FindClass, Op::FindMethod, Op::FindField] {
+            let found = kinds.get(op.name()).copied().unwrap_or(0);
+            assert!(found >= 8, "{apk} {}: only {found} results", op.name());
+        }
+    }
+    assert_eq!(raced, 0, "find_first depended on the task schedule");
 }

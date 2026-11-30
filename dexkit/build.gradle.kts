@@ -17,6 +17,15 @@ if (nativeBackend !in listOf("cpp", "rust")) {
     throw GradleException("dexkit.native must be 'cpp' or 'rust', got '$nativeBackend'")
 }
 
+// Writes every query and getter input of the tests to build/dexkit-record (Rust library only).
+val recordQueries = providers.gradleProperty("dexkit.record")
+    .map { it.toBoolean() }
+    .orElse(false)
+    .get()
+if (recordQueries && nativeBackend != "rust") {
+    throw GradleException("dexkit.record needs dexkit.native=rust")
+}
+
 cmake {
     targets {
         create("main") {
@@ -72,6 +81,12 @@ tasks.withType<KotlinCompile>().configureEach {
 tasks.test {
     systemProperty("java.library.path", "${layout.buildDirectory.file("library").get().asFile.absolutePath}")
     systemProperty("apk.path", "${layout.projectDirectory.file("apk").asFile.absolutePath}")
+    if (recordQueries) {
+        val recordDir = layout.buildDirectory.dir("dexkit-record")
+        environment("DEXKIT_RECORD_DIR", recordDir.get().asFile.absolutePath)
+        outputs.upToDateWhen { false }
+        doFirst { delete(recordDir) }
+    }
 }
 
 dependencies {
@@ -93,8 +108,12 @@ afterEvaluate {
             // Prefer the rustup proxy so rust/rust-toolchain.toml is honored.
             environment("PATH", cargoBin.absolutePath + File.pathSeparator + System.getenv("PATH"))
             var cargoArgs = listOf(cargoExe?.absolutePath ?: "cargo", "build", "--release", "-p", "dexkit-jni")
-            if (enableInternalMetricsApi) {
-                cargoArgs += listOf("--features", "internal-metrics")
+            val cargoFeatures = listOfNotNull(
+                "internal-metrics".takeIf { enableInternalMetricsApi },
+                "record".takeIf { recordQueries },
+            )
+            if (cargoFeatures.isNotEmpty()) {
+                cargoArgs += listOf("--features", cargoFeatures.joinToString(","))
             }
             commandLine(cargoArgs)
         }

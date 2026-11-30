@@ -12,6 +12,8 @@ crate-type = ["cdylib", "rlib"]
 internal-metrics = ["dexkit-core/internal-metrics"]
 # Equivalent to DISABLE_DEXKIT_LOG: compiles every log macro out.
 no-log = ["log/max_level_off"]
+# Test tooling: writes every query and getter input to `$DEXKIT_RECORD_DIR`.
+record = []
 
 [dependencies]
 dexkit-core = { path = "../dexkit-core" }

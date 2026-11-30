@@ -28,6 +28,8 @@ pub mod bridge;
 mod classloader;
 pub mod exceptions;
 mod logging;
+#[cfg(feature = "record")]
+mod record;
 pub mod reflect;
 
 pub use bridge::EXPORTED_JNI;

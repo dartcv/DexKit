@@ -1554,6 +1554,59 @@ fn cold_engines_match_cpp() {
     );
 }
 
+// ---- the empty string ------------------------------------------------------------------------
+
+/// The empty string is string 0 of a dex that has it, and no string of one that has not: there
+/// string 0 is a literal like any other.
+#[test]
+fn the_empty_string_is_per_dex() {
+    let class = |descriptor: &str, literals: &[&str]| gen_dex::Class {
+        descriptor: descriptor.to_owned(),
+        methods: vec![(
+            "m".to_owned(),
+            literals.iter().map(|l| (*l).to_owned()).collect(),
+        )],
+    };
+    let first = "\u{1}first";
+    let without = gen_dex::write(&[class("La/Without;", &[first])], &[]);
+    let with = gen_dex::write(&[class("Lb/With;", &["", first])], &[]);
+    let images: [&[u8]; 2] = [&without, &with];
+    let rust = RustBackend::open_images(&images).expect("Rust loads");
+    let empties: Vec<u32> = rust
+        .kit()
+        .dex_items()
+        .iter()
+        .map(|i| i.empty_string_id())
+        .collect();
+    assert_eq!(empties[1], 0);
+    assert_ne!(empties[0], 0);
+    let scan = Scope {
+        exclude: owned(&[]),
+        ..Default::default()
+    };
+    for t in [1, threads()] {
+        let cpp = CppBackend::open_images(&images).expect("C++ loads");
+        let rust = RustBackend::open_images(&images).expect("Rust loads");
+        cpp.set_thread_num(t);
+        rust.run_on_threads(t);
+        for (label, scope) in [("index", &Scope::default()), ("scan", &scan)] {
+            for (texts, rows) in [
+                (vec![("", T::Equal, false)], 1),
+                (vec![(first, T::Equal, false)], 2),
+                (vec![("", T::Equal, false), (first, T::Equal, false)], 1),
+                (vec![("\u{1}", T::StartWith, false)], 2),
+            ] {
+                let c = case(label, scope, vec![group("k", &texts)]);
+                for op in OPS {
+                    let mut tally = Tally::default();
+                    diff_one("empty", &cpp, &rust, op, &c, &format!("t={t}"), &mut tally);
+                    assert_eq!(tally.rows("empty", op, label)[0].1, rows, "{texts:?}");
+                }
+            }
+        }
+    }
+}
+
 // ---- large batches ---------------------------------------------------------------------------
 
 /// Enough keywords to leave the DFA of the Rust automaton and to exceed the bitmap budget of

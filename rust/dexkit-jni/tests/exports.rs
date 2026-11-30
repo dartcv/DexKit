@@ -64,3 +64,28 @@ fn exports_match_kotlin() {
     assert_eq!(kotlin.len(), 33, "unexpected Kotlin external count");
     assert_eq!(exported, kotlin);
 }
+
+/// Every `external fun` of `NativeReflect.kt` is exported, under its JNI name.
+#[test]
+fn native_reflect_exports_match_kotlin() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../dexkit/src/main/java/org/luckypray/dexkit/util/NativeReflect.kt");
+    let src = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let kotlin: BTreeSet<String> = src
+        .split("external fun ")
+        .skip(1)
+        .map(|rest| {
+            let name: String = rest
+                .chars()
+                .take_while(char::is_ascii_alphanumeric)
+                .collect();
+            format!("Java_org_luckypray_dexkit_util_NativeReflect_{name}")
+        })
+        .collect();
+    let exported: BTreeSet<String> = dexkit::EXPORTED_REFLECT_JNI
+        .iter()
+        .map(|n| (*n).to_owned())
+        .collect();
+    assert_eq!(kotlin.len(), 2, "unexpected Kotlin external count");
+    assert_eq!(exported, kotlin);
+}

@@ -409,11 +409,31 @@ fn negative_memo_without_budget_or_strings_records_nothing() {
 
 // ---- keyword trie --------------------------------------------------------------------------
 
+/// Where `acdat` hits an empty keyword: after the head of a keyword, two bytes or longer, whose
+/// last byte starts no keyword.
+fn naive_empty_hits<'a>(
+    keywords: &'a [(Vec<u8>, bool)],
+    text: &'a [u8],
+) -> impl Iterator<Item = usize> + 'a {
+    let heads = |s: &[u8]| {
+        keywords
+            .iter()
+            .any(|(kw, _)| kw.len() >= s.len() && kw[..s.len()].eq_ignore_ascii_case(s))
+    };
+    (1..=text.len()).filter(move |&end| {
+        !heads(&text[end - 1..end]) && (0..end - 1).any(|begin| heads(&text[begin..end]))
+    })
+}
+
 /// Naive hits: every keyword at every position, case rules of `acdat`.
 fn naive_hits(keywords: &[(Vec<u8>, bool)], text: &[u8]) -> Vec<(usize, usize, usize)> {
     let mut v = Vec::new();
     for (k, (kw, ic)) in keywords.iter().enumerate() {
-        if kw.is_empty() || kw.len() > text.len() {
+        if kw.is_empty() {
+            v.extend(naive_empty_hits(keywords, text).map(|end| (end, end, k)));
+            continue;
+        }
+        if kw.len() > text.len() {
             continue;
         }
         for begin in 0..=text.len() - kw.len() {
@@ -488,6 +508,33 @@ fn keyword_trie_switches_to_the_nfa_past_the_dfa_limit() {
     got.sort_unstable();
     assert_eq!(got, naive_hits(&keywords, text));
     assert!(got.len() >= 5);
+}
+
+#[test]
+fn empty_keywords_hit_inside_the_other_keywords() {
+    let ends = |keywords: &[&[u8]], text: &[u8]| -> Vec<usize> {
+        let list: Vec<(&[u8], bool)> = keywords.iter().map(|&k| (k, false)).collect();
+        let trie = KeywordTrie::new(&list).expect("builds");
+        let owned: Vec<_> = list.iter().map(|(k, ic)| (k.to_vec(), *ic)).collect();
+        let naive: Vec<usize> = naive_empty_hits(&owned, text).collect();
+        let hits: Vec<usize> = trie
+            .hits(text)
+            .iter()
+            .filter(|h| trie.keyword(h.keyword).is_empty())
+            .map(|h| h.end)
+            .collect();
+        assert_eq!(hits, naive, "{keywords:?} {text:?}");
+        hits
+    };
+    // Not at the root and not after one byte of a keyword, whatever its case flag.
+    assert_eq!(ends(&[b"abc", b""], b"abc"), [2, 3]);
+    assert_eq!(ends(&[b"abc", b""], b"ABab x"), [2, 4]);
+    assert_eq!(ends(&[b"a", b""], b"aaa"), [0usize; 0]);
+    // `b` starts a keyword: the state after `ab` fails to a state of depth 1.
+    assert_eq!(ends(&[b"abc", b"b", b""], b"abc"), [3]);
+    assert_eq!(ends(&[b"abc", b"bcd", b""], b"abcd"), [3, 4]);
+    assert_eq!(ends(&[b"aab", b""], b"aaab"), [4]);
+    assert_eq!(ends(&[b"abc", b""], b""), [0usize; 0]);
 }
 
 #[test]

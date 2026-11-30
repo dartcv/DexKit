@@ -29,14 +29,17 @@
 //! [`KeywordTrie`] does the same: it builds an `ascii_case_insensitive` automaton over the
 //! distinct lowercased keywords and filters its overlapping matches per keyword.
 //!
-//! Empty keywords never produce a hit here. The C++ trie differs: it emits no empty-keyword
-//! hit at the root, but does at every text position from depth 2 on. No consumer depends on
-//! those hits: an empty keyword is answered through `empty_string_id` instead, every match
-//! type but `Contains` rejects a hit that does not span the string, and the extra hits only
-//! make the C++ negative string memo record more (an optimization).
+//! An empty keyword is a hit of the C++ trie too, by the accident of how its failure states are
+//! built, and the hit is observable: a keyword that normalizes to the empty text under
+//! `EndWith` (Kotlin's `usingStrings("$", SimilarRegex)`) accepts it at the end of a string.
+//! [`EmptyHits`] reproduces it.
+
+use std::collections::VecDeque;
 
 use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 use hashbrown::HashMap;
+
+use crate::schema::StringMatchType;
 
 /// Up to this many distinct keywords a DFA is built; more use the contiguous NFA, which is
 /// much smaller.
@@ -51,6 +54,21 @@ pub struct Hit {
     pub keyword: usize,
 }
 
+impl Hit {
+    /// Whether the hit, in a text of `len` bytes, is one under match type `ty`. Callers resolve
+    /// `SimilarRegex` first (C++ aborts on it); a type outside the schema enum hits nothing
+    /// (C++ reads an uninitialized `bool`, R27).
+    pub fn satisfies(&self, ty: StringMatchType, len: usize) -> bool {
+        match ty {
+            StringMatchType::Contains => true,
+            StringMatchType::StartWith => self.begin == 0,
+            StringMatchType::EndWith => self.end == len,
+            StringMatchType::Equal => self.begin == 0 && self.end == len,
+            _ => false,
+        }
+    }
+}
+
 struct Keyword {
     bytes: Box<[u8]>,
     ignore_case: bool,
@@ -62,6 +80,8 @@ pub struct KeywordTrie {
     ac: Option<AhoCorasick>,
     /// For each automaton pattern, the keywords (by index) whose lowercased form it is.
     variants: Vec<Vec<u32>>,
+    /// The empty keywords (by index) and where they hit.
+    empty: Option<Box<(Vec<u32>, EmptyHits)>>,
 }
 
 impl KeywordTrie {
@@ -73,12 +93,14 @@ impl KeywordTrie {
         let mut patterns: Vec<Vec<u8>> = Vec::new();
         let mut variants: Vec<Vec<u32>> = Vec::new();
         let mut owned = Vec::with_capacity(keywords.len());
+        let mut empty = Vec::new();
         for (i, &(bytes, ignore_case)) in keywords.iter().enumerate() {
             owned.push(Keyword {
                 bytes: bytes.into(),
                 ignore_case,
             });
             if bytes.is_empty() {
+                empty.push(i as u32);
                 continue;
             }
             let lowered = bytes.to_ascii_lowercase();
@@ -94,10 +116,13 @@ impl KeywordTrie {
             true => None,
             false => Some(build_automaton(&patterns)?),
         };
+        let empty = (!empty.is_empty())
+            .then(|| Box::new((empty, EmptyHits::new(keywords.iter().map(|k| k.0)))));
         Some(KeywordTrie {
             keywords: owned,
             ac,
             variants,
+            empty,
         })
     }
 
@@ -116,8 +141,9 @@ impl KeywordTrie {
     }
 
     /// `ParseText`: calls `f` for every occurrence of every keyword in `text`, overlapping
-    /// ones included. Hits come in increasing order of their end offset; the order among the
-    /// hits that end together is not the C++ order.
+    /// ones included. Hits come in increasing order of their end offset, then those of the
+    /// empty keywords, also by offset; the order among the hits that end together is not the
+    /// C++ order. (Every consumer only collects the keywords hit.)
     pub fn parse_text(&self, text: &[u8], mut f: impl FnMut(Hit)) {
         let Some(ac) = &self.ac else {
             return;
@@ -135,6 +161,18 @@ impl KeywordTrie {
                 }
             }
         }
+        if let Some(empty) = &self.empty {
+            let (keywords, hits) = &**empty;
+            hits.each(text, |end| {
+                for &k in keywords {
+                    f(Hit {
+                        begin: end,
+                        end,
+                        keyword: k as usize,
+                    });
+                }
+            });
+        }
     }
 
     /// [`parse_text`](Self::parse_text) collected.
@@ -142,6 +180,99 @@ impl KeywordTrie {
         let mut hits = Vec::new();
         self.parse_text(text, |h| hits.push(h));
         hits
+    }
+}
+
+/// Where the C++ trie reports an empty keyword (`Builder::ConstructFailureStates`).
+///
+/// The empty keyword is an emit of the root. A state of depth 1 does not take over the emits of
+/// its failure state, the root; a deeper one does. So the empty keyword is emitted in exactly
+/// the states of depth 2 and more whose failure chain reaches the root without passing through
+/// depth 1: after a byte sequence that ends with two or more bytes of a keyword's head, the
+/// last of which is the first byte of no keyword.
+#[derive(Debug)]
+pub struct EmptyHits {
+    nodes: Vec<EmptyNode>,
+}
+
+#[derive(Debug, Default)]
+struct EmptyNode {
+    /// Sorted by byte.
+    children: Vec<(u8, u32)>,
+    fail: u32,
+    emits: bool,
+}
+
+impl EmptyHits {
+    /// Over all keywords of the trie; the empty ones change nothing.
+    pub fn new<'k>(keywords: impl Iterator<Item = &'k [u8]>) -> Self {
+        let mut nodes = vec![EmptyNode::default()];
+        for keyword in keywords {
+            let mut node = 0usize;
+            for c in keyword.to_ascii_lowercase() {
+                let found = nodes[node].children.binary_search_by_key(&c, |e| e.0);
+                node = match found {
+                    Ok(i) => nodes[node].children[i].1 as usize,
+                    Err(i) => {
+                        let created = nodes.len();
+                        nodes.push(EmptyNode::default());
+                        nodes[node].children.insert(i, (c, created as u32));
+                        created
+                    }
+                };
+            }
+        }
+        let mut this = EmptyHits { nodes };
+        // Breadth first; a state of depth 1 fails to the root and emits nothing.
+        let mut queue: VecDeque<u32> = this.nodes[0].children.iter().map(|e| e.1).collect();
+        while let Some(parent) = queue.pop_front() {
+            let above = this.nodes[parent as usize].fail;
+            for (c, child) in this.nodes[parent as usize].children.clone() {
+                let fail = this.next(above, c);
+                let emits = fail == 0 || this.nodes[fail as usize].emits;
+                let node = &mut this.nodes[child as usize];
+                (node.fail, node.emits) = (fail, emits);
+                queue.push_back(child);
+            }
+        }
+        this
+    }
+
+    /// The state after byte `c` (lowercase) in state `node`.
+    fn next(&self, mut node: u32, c: u8) -> u32 {
+        loop {
+            let EmptyNode { children, fail, .. } = &self.nodes[node as usize];
+            match children.binary_search_by_key(&c, |e| e.0) {
+                Ok(i) => return children[i].1,
+                Err(_) if node == 0 => return 0,
+                Err(_) => node = *fail,
+            }
+        }
+    }
+
+    /// Whether an empty keyword of match type `ty` accepts a hit in `text`.
+    pub fn any_satisfies(&self, ty: StringMatchType, text: &[u8]) -> bool {
+        let mut any = false;
+        self.each(text, |end| {
+            let hit = Hit {
+                begin: end,
+                end,
+                keyword: 0,
+            };
+            any |= hit.satisfies(ty, text.len());
+        });
+        any
+    }
+
+    /// Calls `f` with every end offset in `text` where an empty keyword is hit.
+    pub fn each(&self, text: &[u8], mut f: impl FnMut(usize)) {
+        let mut node = 0;
+        for (i, c) in text.iter().enumerate() {
+            node = self.next(node, c.to_ascii_lowercase());
+            if self.nodes[node as usize].emits {
+                f(i + 1);
+            }
+        }
     }
 }
 

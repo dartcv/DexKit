@@ -180,20 +180,13 @@ impl DexItem {
                 let Some(&ty) = types.get(word) else {
                     return;
                 };
-                let matched = match ty {
-                    StringMatchType::Contains => true,
-                    StringMatchType::StartWith => hit.begin == 0,
-                    StringMatchType::EndWith => hit.end == value.len(),
-                    StringMatchType::Equal => hit.begin == 0 && hit.end == value.len(),
-                    // Callers resolve SimilarRegex first; C++ aborts here.
-                    _ => false,
-                };
-                if matched {
+                if hit.satisfies(ty, value.len()) {
                     accept(&mut planes, string_id, word);
                 }
             });
             if string_id == empty_string_id && types.contains_key(&b""[..]) {
-                debug_assert_eq!(types.get(&b""[..]), Some(&StringMatchType::Equal));
+                // Under any type: C++ only `DEXKIT_CHECK`s that it is `Equal`, which release
+                // builds compile out and `^` or `$` alone violate.
                 accept(&mut planes, string_id, b"");
             }
         });

@@ -31,6 +31,7 @@ use super::cache::{table_key, CacheScope};
 use super::field::field_matches;
 use super::method::method_matches;
 use super::{hungarian, in_count_range, MatchCtx, MatchResult, Vec_};
+use crate::index::keyword_trie::EmptyHits;
 use crate::index::{decode_field_use, MethodReference};
 use crate::schema::{
     MatchType, MethodMatcher, MethodsMatcher, StringMatchType, StringMatcher, UsingFieldMatcher,
@@ -50,17 +51,37 @@ use crate::DexItem;
 /// winning, each keeping its own `ignore_case`), and every keyword must be hit by some string
 /// under its match type. A trie hit of a keyword in a string is an occurrence of it (ASCII
 /// case-folded if `ignore_case`), so "hit under the match type" is a [`StringPredicate`] with
-/// that type; the trie never reports the empty keyword, which C++ counts as hit when one of
-/// the strings is the empty string (`empty_string_id`).
+/// that type. The empty keyword counts as hit when one of the strings is the empty string
+/// (`empty_string_id`), and wherever the trie reports it under its type ([`EmptyHits`]).
 pub(crate) enum UsingStrings {
     Each(Vec<StringPredicate<'static>>),
     Keywords(Vec<Keyword>),
 }
 
-/// One distinct keyword: the empty one, or one predicate per `ignore_case` asked for.
-pub(crate) struct Keyword {
-    empty: bool,
-    predicates: Vec<StringPredicate<'static>>,
+/// One distinct keyword.
+pub(crate) enum Keyword {
+    /// One predicate per `ignore_case` asked for.
+    Text(Vec<StringPredicate<'static>>),
+    /// The empty one, with its match type and, under a type that can accept them, its hits.
+    Empty(StringMatchType, Option<EmptyHits>),
+}
+
+impl Keyword {
+    /// Whether string `id` of `item` hits the keyword.
+    fn matches(&self, item: &DexItem, id: u32) -> bool {
+        match self {
+            Keyword::Text(predicates) => {
+                let s = item.string(id);
+                predicates.iter().any(|p| p.matches(s))
+            }
+            Keyword::Empty(ty, hits) => {
+                id == item.empty_string_id()
+                    || hits
+                        .as_ref()
+                        .is_some_and(|h| h.any_satisfies(*ty, item.string(id)))
+            }
+        }
+    }
 }
 
 impl UsingStrings {
@@ -91,21 +112,21 @@ impl UsingStrings {
                 }
             }
         }
-        UsingStrings::Keywords(
-            entries
+        let all: Vec<&[u8]> = entries.iter().map(|e| e.0).collect();
+        let keyword = |(value, match_type, seen): (&'a [u8], StringMatchType, [bool; 2])| {
+            if value.is_empty() {
+                let observable =
+                    [StringMatchType::EndWith, StringMatchType::Contains].contains(&match_type);
+                let hits = observable.then(|| EmptyHits::new(all.iter().copied()));
+                return Keyword::Empty(match_type, hits);
+            }
+            let variants = [false, true]
                 .into_iter()
-                .map(|(value, match_type, seen)| Keyword {
-                    empty: value.is_empty(),
-                    predicates: [false, true]
-                        .into_iter()
-                        .filter(|&ignore_case| seen[usize::from(ignore_case)])
-                        .map(|ignore_case| {
-                            StringPredicate::new(value, match_type, ignore_case).into_owned()
-                        })
-                        .collect(),
-                })
-                .collect(),
-        )
+                .filter(|&ic| seen[usize::from(ic)]);
+            let predicate = |ic| StringPredicate::new(value, match_type, ic).into_owned();
+            Keyword::Text(variants.map(predicate).collect())
+        };
+        UsingStrings::Keywords(entries.into_iter().map(keyword).collect())
     }
 
     /// The prepared list of `matchers`, the `using_strings` of `owner`, from the cache.
@@ -139,19 +160,12 @@ impl UsingStrings {
                     large.resize(keywords.len(), false);
                     &mut large
                 };
-                let empty_string_id = item.empty_string_id();
                 for id in ids {
-                    let s = item.string(id);
                     for (k, keyword) in keywords.iter().enumerate() {
                         if hit[k] {
                             continue;
                         }
-                        let matched = if keyword.empty {
-                            id == empty_string_id
-                        } else {
-                            keyword.predicates.iter().any(|p| p.matches(s))
-                        };
-                        if matched {
+                        if keyword.matches(item, id) {
                             hit[k] = true;
                             remaining -= 1;
                             if remaining == 0 {

@@ -464,6 +464,7 @@ fn package_trie_matches_cpp() {
 fn keyword_trie_matches_cpp_hit_for_hit() {
     let mut total_hits = 0u64;
     let mut total_texts = 0usize;
+    let mut empty_hits = 0usize;
     for (name, path) in apks() {
         let (_rust, items) = items(&path);
         let strings = distinct_strings(&items);
@@ -498,6 +499,9 @@ fn keyword_trie_matches_cpp_hit_for_hit() {
             if let Some(first) = list.first().cloned() {
                 list.push(first); // an exact duplicate
             }
+            // Twice, in either mode: every copy of the empty keyword hits inside the others.
+            list.push((Vec::new(), false));
+            list.insert(list.len() / 2, (Vec::new(), true));
             let refs: Vec<(&[u8], bool)> = list.iter().map(|(k, ic)| (k.as_slice(), *ic)).collect();
             let cpp = CppAhoCorasick::new(&refs);
             let rust = KeywordTrie::new(&refs).expect("builds");
@@ -518,12 +522,16 @@ fn keyword_trie_matches_cpp_hit_for_hit() {
                     String::from_utf8_lossy(text)
                 );
                 total_hits += got.len() as u64;
+                empty_hits += got.iter().filter(|h| h.0 == h.1).count();
                 total_texts += 1;
             }
         }
     }
-    eprintln!("keyword trie diff: {total_texts} (text, keyword set) pairs, {total_hits} hits");
-    assert!(total_hits > 10_000);
+    eprintln!(
+        "keyword trie diff: {total_texts} (text, keyword set) pairs, {total_hits} hits, \
+         {empty_hits} of the empty keyword"
+    );
+    assert!(total_hits > 10_000 && empty_hits > 10_000);
 }
 
 // ---- StringPool ----------------------------------------------------------------------------

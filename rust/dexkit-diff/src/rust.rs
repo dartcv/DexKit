@@ -23,6 +23,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use dexkit_core::error::{Error, Result};
+use dexkit_core::exec::{Executor, ScopedExecutor};
 use dexkit_core::find::FindError;
 use dexkit_core::mmap::Image;
 use dexkit_core::schema::{FindClass, FindField, FindMethod};
@@ -59,6 +60,16 @@ impl RustBackend {
     /// The wrapped engine.
     pub fn kit(&self) -> &Arc<DexKit> {
         &self.kit
+    }
+
+    /// Makes the queries run on `n` threads, genuinely in parallel. Without it they run inline
+    /// on a `SerialExecutor`, whatever `thread_num` is.
+    pub fn run_on_threads(&self, n: u32) {
+        self.set_thread_num(n);
+        let scoped = ScopedExecutor::new(n as usize);
+        self.kit.set_test_executor(
+            (n > 1).then(|| Arc::new(scoped) as Arc<dyn Executor + Send + Sync>),
+        );
     }
 
     /// `DexKit::export_dex_file`.

@@ -1256,14 +1256,6 @@ impl Tally {
     }
 }
 
-/// Makes the queries of `rust` run on `n` threads (default: inline, whatever `thread_num`).
-fn run_on_threads(rust: &RustBackend, n: u32) {
-    rust.set_thread_num(n);
-    let scoped = ScopedExecutor::new(n as usize);
-    rust.kit()
-        .set_test_executor((n > 1).then(|| Arc::new(scoped) as Arc<dyn Executor + Send + Sync>));
-}
-
 /// Diffs every query of `corpus` on `path`: fresh engines per thread setting, two passes each.
 fn diff_corpus(apk: &str, path: &Path, corpus: impl Fn(&RustBackend) -> Corpus, tally: &mut Tally) {
     let n = threads();
@@ -1271,7 +1263,7 @@ fn diff_corpus(apk: &str, path: &Path, corpus: impl Fn(&RustBackend) -> Corpus, 
         let cpp = CppBackend::open(path);
         let rust = RustBackend::open(path);
         cpp.set_thread_num(cpp_threads);
-        run_on_threads(&rust, rust_threads);
+        rust.run_on_threads(rust_threads);
         let corpus = corpus(&rust);
         let key = format!("{apk} cpp={cpp_threads} rust={rust_threads}");
         for pass in ["cold", "warm"] {
@@ -1827,6 +1819,132 @@ fn composite_using_strings_match_cpp() {
     }
 }
 
+/// `using_strings` lists with a text that normalizes to the empty one, under every type and
+/// next to other texts: the C++ keyword trie hits the empty keyword inside the other keywords
+/// of its list, and `EndWith` (a lone `$`, reachable from Kotlin) and `Contains` count it.
+fn empty_text_corpus(n: &'static Names) -> Corpus {
+    use StringMatchType as T;
+    let empties: [(&str, Text); 6] = [
+        ("$", ("$", T::SimilarRegex, false)),
+        ("$ ignoring case", ("$", T::SimilarRegex, true)),
+        ("^", ("^", T::SimilarRegex, false)),
+        ("^$", ("^$", T::SimilarRegex, false)),
+        ("contains", ("", T::Contains, false)),
+        ("end", ("", T::EndWith, false)),
+    ];
+    let others: [(&str, Vec<Text>); 5] = [
+        ("alone", vec![]),
+        ("text", vec![(n.contains, T::Contains, false)]),
+        ("first letter", vec![(&n.prefix[..1], T::Contains, true)]),
+        (
+            "prefix and text",
+            vec![
+                (n.prefix, T::StartWith, false),
+                (&n.contains[1..], T::Contains, false),
+            ],
+        ),
+        (
+            "other empty",
+            vec![
+                ("", T::Equal, false),
+                ("^$", T::SimilarRegex, true),
+                (n.prefix, T::StartWith, false),
+            ],
+        ),
+    ];
+    let mut c = Corpus::default();
+    for (empty_label, empty) in empties {
+        for (label, texts) in &others {
+            for first in [false, true] {
+                let mut xs = texts.clone();
+                xs.insert(if first { 0 } else { xs.len() }, empty);
+                let xs = &xs;
+                let label = format!("{empty_label} {label} first={first}");
+                let s = Scope::default();
+                c.add(format!("class: {label}"), |b| {
+                    let using_strings = Some(strings(b, xs));
+                    let args = ClassMatcherArgs {
+                        using_strings,
+                        ..Default::default()
+                    };
+                    let m = class(b, args);
+                    find_class(b, &s, Some(m))
+                });
+                c.add(format!("method: {label}"), |b| {
+                    let using_strings = Some(strings(b, xs));
+                    let args = MethodMatcherArgs {
+                        using_strings,
+                        ..Default::default()
+                    };
+                    let m = method(b, args);
+                    find_method(b, &s, Some(m))
+                });
+                for shape in ["all_of", "any_of", "nested any_of in all_of"] {
+                    c.add(format!("method: {shape} {label}"), |b| {
+                        let m = composite_method(b, shape, xs);
+                        find_method(b, &s, Some(m))
+                    });
+                }
+                c.add(format!("class: annotation {label}"), |b| {
+                    let using_strings = Some(strings(b, xs));
+                    let annotation = AnnotationMatcher::create(
+                        b,
+                        &AnnotationMatcherArgs {
+                            using_strings,
+                            ..Default::default()
+                        },
+                    );
+                    let list = Some(b.create_vector(&[annotation]));
+                    let annotations = Some(AnnotationsMatcher::create(
+                        b,
+                        &AnnotationsMatcherArgs {
+                            annotations: list,
+                            ..Default::default()
+                        },
+                    ));
+                    let args = ClassMatcherArgs {
+                        annotations,
+                        ..Default::default()
+                    };
+                    let m = class(b, args);
+                    find_class(b, &s, Some(m))
+                });
+            }
+        }
+    }
+    c
+}
+
+#[test]
+fn empty_texts_match_cpp() {
+    let mut tally = Tally::default();
+    for (apk, path, names) in [
+        ("demo", demo_apk(), &DEMO),
+        ("multidex", multidex_apk(), &MULTIDEX),
+    ] {
+        diff_corpus(apk, &path, |_| empty_text_corpus(names), &mut tally);
+    }
+    tally.report();
+    for (apk, op, non_empty, rows) in [
+        ("demo", Op::FindClass, 228, 193864),
+        ("demo", Op::FindMethod, 596, 163304),
+        ("multidex", Op::FindClass, 68, 68),
+        ("multidex", Op::FindMethod, 228, 228),
+    ] {
+        tally.floor(apk, op, non_empty, rows);
+    }
+    let rows = |label: &str| -> usize {
+        let key = ("demo".to_owned(), label.to_owned());
+        *tally.rows[&key].first().expect("a row count")
+    };
+    for kind in ["class", "method"] {
+        // `^` and `^$` find the users of the empty string, `$` those of more strings.
+        let text = |empty: &str| rows(&format!("{kind}: {empty} text first=false"));
+        assert_eq!(text("^"), text("^$"));
+        assert!(text("^") < text("$"), "{} {}", text("^"), text("$"));
+    }
+}
+
 // ---- random queries --------------------------------------------------------------------------
 
 /// A small deterministic generator (xorshift64*).
@@ -2017,7 +2135,7 @@ fn random_queries_match_cpp() {
             let cpp = CppBackend::open(&path);
             let rust = RustBackend::open(&path);
             cpp.set_thread_num(t);
-            run_on_threads(&rust, t);
+            rust.run_on_threads(t);
             let corpus = random_corpus(names, &samples(&rust), count, 0x9E37_79B9_7F4A_7C15);
             let (mut compared, mut non_empty) = (0, 0);
             for q in &corpus.0 {
@@ -2085,7 +2203,7 @@ fn duplicate_classes_match_cpp() {
         let cpp = CppBackend::open_images(&images).expect("C++ loads");
         let rust = RustBackend::open_images(&images).expect("Rust loads");
         cpp.set_thread_num(t);
-        run_on_threads(&rust, t);
+        rust.run_on_threads(t);
         let (none, texts) = (
             Scope::default(),
             [(n.contains, StringMatchType::Contains, false)],
@@ -2313,7 +2431,7 @@ fn long_using_strings_lists_match_cpp() {
         let cpp = CppBackend::open(&path);
         let rust = RustBackend::open(&path);
         cpp.set_thread_num(t);
-        run_on_threads(&rust, t);
+        rust.run_on_threads(t);
         for n in [1, 61, 62, 63, 64, 65, 80] {
             for shape in ["plain", "root and empty any_of"] {
                 for ambiguous in [false, true] {
@@ -2362,7 +2480,7 @@ fn odd_ids_match_cpp() {
             let cpp = CppBackend::open(&path);
             let rust = RustBackend::open(&path);
             cpp.set_thread_num(t);
-            run_on_threads(&rust, t);
+            rust.run_on_threads(t);
             let ids = samples(&rust);
             let dexes = rust.kit().dex_items().len() as u16;
             let odd = |valid: &[i64]| -> Vec<(&'static str, Vec<i64>)> {

@@ -1176,6 +1176,11 @@ fn empty_keyword_hits_match_cpp() {
                     "with a literal and its last letter",
                     vec![(n.equal, c, false), (last, c, false)],
                 ),
+                // The state after the whole literal fails to one of depth 2 and more.
+                (
+                    "with overlapping literals",
+                    vec![(n.equal, c, false), (&n.equal[1..], c, false)],
+                ),
                 ("with a part", vec![(n.part, T::Equal, false)]),
                 (
                     "with several",
@@ -1242,8 +1247,8 @@ fn empty_keyword_hits_match_cpp() {
     tally.floor(
         4,
         &[
-            ("demo", [(776, 93092), (720, 210256)]),
-            ("multidex", [(364, 364), (364, 364)]),
+            ("demo", [(880, 100768), (824, 224688)]),
+            ("multidex", [(448, 448), (448, 448)]),
         ],
     );
 }

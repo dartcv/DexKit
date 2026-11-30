@@ -20,6 +20,7 @@
 //! The recorded corpora (`corpus/`) and the determinism of the C++ core on their queries.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use dexkit_core::DexKit;
 
@@ -73,16 +74,52 @@ pub fn stored_images(dir: &Path) -> Option<Vec<Vec<u8>>> {
 /// every image's length and bytes, in load order.
 pub fn images_identity(kit: &DexKit) -> u64 {
     let mut seen = Vec::new();
-    let mut bytes = Vec::new();
+    let mut images = Vec::new();
     for item in kit.dex_items() {
         let image = item.image();
-        if !seen.contains(&std::sync::Arc::as_ptr(image)) {
-            seen.push(std::sync::Arc::as_ptr(image));
-            bytes.extend_from_slice(&(image.len() as u64).to_le_bytes());
-            bytes.extend_from_slice(image.bytes());
+        if !seen.contains(&Arc::as_ptr(image)) {
+            seen.push(Arc::as_ptr(image));
+            images.push(image.bytes().to_vec());
         }
     }
+    identity(&images)
+}
+
+/// [`images_identity`] of images that are not loaded.
+pub fn identity(images: &[Vec<u8>]) -> u64 {
+    let mut bytes = Vec::new();
+    for image in images {
+        bytes.extend_from_slice(&(image.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(image);
+    }
     fnv1a64(&bytes)
+}
+
+/// Why the images stored in `dir` are not the ones its name stands for: an `image-<n>.dex` that
+/// leaves a gap or does not count up from 0, or an identity other than the name. `None` when they
+/// are, or when the directory stores no images.
+pub fn image_problem(dir: &Path) -> Option<String> {
+    let set = dir.file_name()?.to_str()?;
+    let names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .map(|entry| entry.expect("directory entry").file_name())
+        .filter_map(|name| name.to_str().map(str::to_owned))
+        .filter(|name| name.starts_with("image-"))
+        .collect();
+    let images = match stored_images(dir) {
+        Some(images) => images,
+        None if names.is_empty() => return None,
+        None => return Some(format!("{set}: image-0.dex is missing")),
+    };
+    let expected: Vec<String> = (0..images.len())
+        .map(|i| format!("image-{i}.dex"))
+        .collect();
+    let extra: Vec<&String> = names.iter().filter(|n| !expected.contains(n)).collect();
+    if !extra.is_empty() {
+        return Some(format!("{set}: {extra:?} besides {} images", images.len()));
+    }
+    let actual = format!("{:016x}", identity(&images));
+    (actual != set).then(|| format!("{set}: its images have identity {actual}"))
 }
 
 /// The C++ core twice on the same images: at one thread and at `available_parallelism()`
@@ -232,6 +269,41 @@ mod tests {
         assert!(!same_tree(op, &ab, &strings(&["b", "a"])));
         assert!(!same_tree(op, &ab, &strings(&["a"])));
         assert!(!same_tree(op, &ab, &[]));
+    }
+
+    #[test]
+    fn stored_images_are_checked_against_the_set_name() {
+        let root = std::env::temp_dir().join(format!("dexkit-identity-{}", std::process::id()));
+        let images: Vec<Vec<u8>> = vec![b"first".to_vec(), b"second".to_vec()];
+        let dir = root.join(format!("{:016x}", identity(&images)));
+        let put = |name: &str, bytes: &[u8]| std::fs::write(dir.join(name), bytes).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        put("image-0.dex", &images[0]);
+        put("image-1.dex", &images[1]);
+        let swapped = [images[1].clone(), images[0].clone()];
+        let (a, b) = (dir.join("image-0.dex"), dir.join("image-1.dex"));
+        let problem = || image_problem(&dir);
+        assert_eq!(problem(), None);
+        std::fs::write(&a, &swapped[0]).unwrap();
+        std::fs::write(&b, &swapped[1]).unwrap();
+        assert!(problem().unwrap().contains("identity"), "swapped");
+        std::fs::write(&a, &images[0]).unwrap();
+        std::fs::write(&b, &images[1]).unwrap();
+        std::fs::write(&b, [&images[1][..], b"x"].concat()).unwrap();
+        assert!(problem().unwrap().contains("identity"), "appended");
+        std::fs::write(&b, &images[1]).unwrap();
+        put("image-2.dex", b"extra");
+        assert!(problem().unwrap().contains("identity"), "a third image");
+        std::fs::remove_file(dir.join("image-2.dex")).unwrap();
+        put("image-3.dex", b"gap");
+        assert!(problem().unwrap().contains("image-3.dex"), "a gap");
+        std::fs::remove_file(dir.join("image-3.dex")).unwrap();
+        std::fs::rename(&a, dir.join("image-9.dex")).unwrap();
+        assert!(
+            problem().unwrap().contains("image-0.dex is missing"),
+            "no first image"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

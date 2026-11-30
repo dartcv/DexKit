@@ -21,10 +21,11 @@
 //!
 //! Recorded with `sh ./gradlew :dexkit:test -Pdexkit.native=rust -Pdexkit.record=true` and
 //! reduced by `import_recording` (one file per distinct input of the same images, the first one
-//! recorded). `corpus/a/<set>/` holds the inputs that belong to one set of images:
+//! recorded), which also writes `MANIFEST`. The corpus must match it file by file. `corpus/a/<set>/` holds the inputs that belong to one set of images:
 //! `<seq>-<op>.bin` (see `dexkit-jni/src/record.rs`) and the images as `image-<n>.dex`, except
 //! `demo-<identity>`, whose image is `dexkit/apk/demo.apk`. That file is git-ignored and
-//! rebuilt, so nothing here asserts what is in it: both cores answer the same input on whatever
+//! rebuilt, so a build other than the recorded one is reported and then only half of the
+//! recorded counts are required; nothing here asserts what is in it: both cores answer the same input on whatever
 //! was built. Ids recorded from another build may not exist in this one; a getter taking such an
 //! id is skipped and counted, and nothing is skipped when the identity is the recorded one.
 
@@ -32,8 +33,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use dexkit_diff::backend::{Backend, InputKind};
+use dexkit_diff::corpus::{import, problems};
 use dexkit_diff::determinism::{
-    corpus_files, images_identity, load_corpus, row_count, stored_images, Cores, Source,
+    corpus_files, image_problem, images_identity, load_corpus, row_count, stored_images, Cores,
+    Source,
 };
 use dexkit_diff::normalize::decode;
 use dexkit_diff::{assert_same, demo_apk, DexItemInfo, Op, RustBackend, UNORDERED_OPS};
@@ -76,9 +79,8 @@ struct Counts {
     rows: usize,
 }
 
-/// `(set, op, entries, non-empty)`: the sets whose images are stored are replayed exactly as
-/// recorded. For `demo`, whose image is rebuilt, about half of what was recorded must be there
-/// and answer with rows.
+/// `(set, op, entries, non-empty)`, exactly as recorded. A demo.apk other than the recorded one
+/// must give at least half of its numbers.
 #[rustfmt::skip]
 const EXPECTED: &[(&str, Op, usize, usize)] = &[
     ("118e625d7bbafb9b", Op::FindClass, 11, 10),
@@ -104,23 +106,23 @@ const EXPECTED: &[(&str, Op, usize, usize)] = &[
     ("cd0ccab60405a847", Op::FindMethod, 188, 140),
     ("cd0ccab60405a847", Op::GetMethodData, 1, 1),
     ("cd0ccab60405a847", Op::GetMethodUsingNumbers, 51, 47),
-    ("demo", Op::BatchFindClassUsingStrings, 2, 2),
-    ("demo", Op::BatchFindMethodUsingStrings, 8, 7),
-    ("demo", Op::FindClass, 34, 24),
-    ("demo", Op::FindMethod, 72, 52),
-    ("demo", Op::FindField, 2, 2),
-    ("demo", Op::GetClassData, 2, 2),
-    ("demo", Op::GetMethodData, 2, 2),
+    ("demo", Op::BatchFindClassUsingStrings, 4, 3),
+    ("demo", Op::BatchFindMethodUsingStrings, 16, 14),
+    ("demo", Op::FindClass, 67, 48),
+    ("demo", Op::FindMethod, 143, 103),
+    ("demo", Op::FindField, 4, 4),
+    ("demo", Op::GetClassData, 3, 3),
+    ("demo", Op::GetMethodData, 4, 4),
     ("demo", Op::GetFieldData, 1, 1),
-    ("demo", Op::GetClassByIds, 1, 1),
-    ("demo", Op::GetMethodByIds, 1, 1),
+    ("demo", Op::GetClassByIds, 2, 2),
+    ("demo", Op::GetMethodByIds, 2, 2),
     ("demo", Op::GetFieldByIds, 1, 1),
-    ("demo", Op::GetClassAnnotations, 1, 1),
-    ("demo", Op::GetParameterNames, 3, 2),
-    ("demo", Op::GetMethodOpCodes, 63, 63),
-    ("demo", Op::GetCallMethods, 63, 20),
-    ("demo", Op::GetInvokeMethods, 63, 61),
-    ("demo", Op::GetMethodUsingStrings, 63, 15),
+    ("demo", Op::GetClassAnnotations, 2, 2),
+    ("demo", Op::GetParameterNames, 5, 3),
+    ("demo", Op::GetMethodOpCodes, 126, 125),
+    ("demo", Op::GetCallMethods, 126, 39),
+    ("demo", Op::GetInvokeMethods, 126, 122),
+    ("demo", Op::GetMethodUsingStrings, 126, 29),
 ];
 
 struct SetReport {
@@ -156,6 +158,12 @@ fn replay(dir: &Path) -> SetReport {
         "{name}: {} dex files, identity {identity:016x} (recorded {recorded})",
         infos.len()
     );
+    if format!("{identity:016x}") != recorded {
+        println!(
+            "{name}: NOT the recorded demo.apk: it was rebuilt since, so ids may be different \
+             and only half of the recorded counts are required"
+        );
+    }
 
     let mut report = SetReport {
         counts: BTreeMap::new(),
@@ -209,10 +217,36 @@ fn sets() -> Vec<PathBuf> {
     sets
 }
 
+/// Why the corpus is not the one `MANIFEST` describes, or an image is not the one its set is named
+/// after; empty when it is.
+fn corpus_problems() -> Vec<String> {
+    let mut found = problems(&corpus_dir());
+    found.extend(sets().iter().filter_map(|dir| image_problem(dir)));
+    found
+}
+
+/// Every file of the corpus, and nothing else, is there as imported.
+#[test]
+fn corpus_a_is_complete() {
+    let found = corpus_problems();
+    assert!(
+        found.is_empty(),
+        "{} problems:\n{}",
+        found.len(),
+        found.join("\n")
+    );
+}
+
 /// Every recorded entry gives the same result on C++ and Rust, and C++ itself gives the same at
 /// any thread count unless the op is listed in `UNORDERED_OPS`.
 #[test]
 fn corpus_a_matches_cpp() {
+    let found = corpus_problems();
+    assert!(
+        found.is_empty(),
+        "the corpus is not as imported:\n{}",
+        found.join("\n")
+    );
     let mut total = 0;
     let mut failures = vec![];
     for dir in sets() {
@@ -242,29 +276,36 @@ fn corpus_a_matches_cpp() {
             }
         }
         failures.extend(report.mismatches);
-        // Every op of the set is expected, and answers with at least what is expected.
+        // Every op of the set is expected with exactly the recorded counts; a demo.apk that is
+        // not the recorded one must give at least half of them.
         let set = name.split_once('-').map_or(name.as_str(), |(set, _)| set);
+        let exact = report.recorded_images;
         let expected: BTreeMap<Op, (usize, usize)> = EXPECTED
             .iter()
             .filter(|(s, ..)| *s == set)
             .map(|&(_, op, entries, non_empty)| (op, (entries, non_empty)))
             .collect();
-        let replayed: BTreeSet<Op> = report.counts.keys().copied().collect();
-        let mut wanted: BTreeSet<Op> = expected.keys().copied().collect();
-        wanted.extend(&replayed);
-        for op in wanted {
-            let (entries, non_empty) = expected.get(&op).copied().unwrap_or((usize::MAX, 0));
+        for op in expected
+            .keys()
+            .chain(report.counts.keys())
+            .collect::<BTreeSet<_>>()
+        {
+            let (entries, non_empty) = expected.get(op).copied().unwrap_or((0, 0));
             let got = report
                 .counts
-                .get(&op)
+                .get(op)
                 .map_or((0, 0), |c| (c.entries, c.non_empty));
-            let exact = set != "demo";
-            if got.0 < entries || got.1 < non_empty || (exact && got != (entries, non_empty)) {
+            let wanted = (entries.div_ceil(2), non_empty.div_ceil(2));
+            let enough = match exact {
+                true => got == (entries, non_empty),
+                false => got.0 >= wanted.0 && got.1 >= wanted.1,
+            };
+            if !enough || !expected.contains_key(op) {
                 failures.push(format!(
                     "{name} {}: {got:?} (entries, non-empty), expected {}{:?}",
                     op.name(),
                     if exact { "" } else { "at least " },
-                    (entries, non_empty)
+                    if exact { (entries, non_empty) } else { wanted },
                 ));
             }
         }
@@ -293,59 +334,14 @@ fn corpus_a_matches_cpp() {
     );
 }
 
-/// Copies a recording into `corpus/a`: one file per distinct `(op, input)` of the same images.
-/// Never overwrites or deletes anything. Run with `--ignored` after recording.
+/// Copies a recording into `corpus/a` (see `dexkit_diff::corpus::import`). Run with `--ignored`
+/// after recording.
 #[test]
 #[ignore = "imports dexkit/build/dexkit-record into corpus/a"]
 fn import_recording() {
     let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dexkit/build/dexkit-record");
-    let mut engines: Vec<PathBuf> = std::fs::read_dir(&from)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .collect();
-    engines.sort();
-    let demo = format!(
-        "{:016x}",
-        images_identity(RustBackend::open(demo_apk()).kit())
-    );
-    let mut files = vec![];
-    for engine in &engines {
-        let (_, identity) = engine
-            .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .split_once('-')
-            .unwrap();
-        let name = match stored_images(engine) {
-            Some(_) => identity.to_owned(),
-            None => {
-                assert_eq!(identity, demo, "{}: not demo.apk", engine.display());
-                format!("demo-{identity}")
-            }
-        };
-        let to = corpus_dir().join(name);
-        std::fs::create_dir_all(&to).unwrap();
-        for (i, image) in stored_images(engine).into_iter().flatten().enumerate() {
-            std::fs::write(to.join(format!("image-{i}.dex")), image).unwrap();
-        }
-        files.extend(
-            corpus_files(engine)
-                .into_iter()
-                .map(|file| (to.clone(), file)),
-        );
-    }
-    // The order of the recording, across the engines.
-    files.sort_by_key(|(_, file)| file.file_name().unwrap().to_owned());
-    let mut seen = std::collections::HashSet::new();
-    for (to, file) in files {
-        let bytes = std::fs::read(&file).unwrap();
-        let name = file.file_name().unwrap().to_str().unwrap().to_owned();
-        let op = name.split_once('-').unwrap().1.to_owned();
-        if seen.insert((to.clone(), op, bytes.clone())) {
-            assert!(!to.join(&name).exists(), "{}", to.join(&name).display());
-            std::fs::write(to.join(name), bytes).unwrap();
-        }
-    }
-    println!("{} distinct inputs", seen.len());
+    assert!(from.is_dir(), "record first: {}", from.display());
+    let demo = images_identity(RustBackend::open(demo_apk()).kit());
+    let added = import(&from, &corpus_dir(), demo).unwrap_or_else(|e| panic!("{e}"));
+    println!("{added} inputs added");
 }

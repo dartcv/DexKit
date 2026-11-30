@@ -22,6 +22,7 @@
 
 pub mod backend;
 pub mod compare;
+pub mod corpus;
 pub mod cpp;
 pub mod cpp_matcher;
 pub mod cpp_strings;

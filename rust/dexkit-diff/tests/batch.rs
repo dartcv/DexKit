@@ -43,9 +43,13 @@ use std::time::{Duration, Instant};
 use dexkit_core::exec::{Executor, Job, ScopedExecutor};
 use dexkit_core::index::encode_id;
 use dexkit_core::schema::*;
+use dexkit_core::DexItem;
 use dexkit_diff::{assert_same, demo_apk, multidex_apk, Backend, CppBackend, Op, RustBackend};
 use flatbuffers::{FlatBufferBuilder, ForwardsUOffset, Vector, WIPOffset};
 use StringMatchType as T;
+
+#[path = "common/gen_dex.rs"]
+mod gen_dex;
 
 type B<'a> = FlatBufferBuilder<'a>;
 
@@ -1584,21 +1588,117 @@ fn together_fails_when_a_job_cannot_start() {
     }
 }
 
+/// The literals of the methods of `item`, those a generated dex can hold.
+fn method_literals(item: &DexItem) -> Vec<Vec<String>> {
+    let usable = |s: &String| s.chars().all(|c| c != '\0' && u32::from(c) < 0x1_0000);
+    (0..item.dex().method_count() as u32)
+        .map(|m| {
+            let ids = item.method_using_string_ids(m);
+            let strings = ids.into_iter().map(|id| item.string(id).to_vec());
+            strings
+                .filter_map(|s| String::from_utf8(s).ok())
+                .filter(usable)
+                .collect()
+        })
+        .collect()
+}
+
+/// A dex of 6000 classes with 4 methods of 3 literals each, unlike `demo` in its ids: two
+/// literals of every method are literals of demo methods, in another order, and one is its own
+/// and sorts right behind one of those, so the ids of the shared ones spread out.
+fn generated_dex(demo: &DexItem) -> Vec<u8> {
+    let literals: Vec<String> = method_literals(demo)
+        .into_iter()
+        .flatten()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut r = Rng(0x6E4_DE8);
+    let pick = |r: &mut Rng| -> String { r.pick(&literals).clone() };
+    let names = ["onCreate", "run", "a", "toString"];
+    let classes: Vec<gen_dex::Class> = (0..6000)
+        .map(|i| gen_dex::Class {
+            descriptor: match i % 3 {
+                0 => format!("Lorg/luckypray/dexkit/demo/gen/C{i};"),
+                1 => format!("Landroidx/gen/C{i};"),
+                _ => format!("Lgen/C{i};"),
+            },
+            methods: names
+                .iter()
+                .map(|name| {
+                    let mut strings: Vec<String> = (0..2).map(|_| pick(&mut r)).collect();
+                    strings.push(format!("{}\u{1}{i}{name}", pick(&mut r)));
+                    ((*name).to_owned(), strings)
+                })
+                .collect(),
+        })
+        .collect();
+    // Sorted before every literal but the empty one: they shift the ids of all the others.
+    let extra: Vec<String> = (0..3000).map(|i| format!("\u{1}{i:04}")).collect();
+    gen_dex::write(&classes, &extra)
+}
+
+/// The two large dex files really are large, and number the strings they share differently.
+fn check_generated_dex(demo: &DexItem, generated: &DexItem) {
+    let ids = |item: &DexItem| -> BTreeMap<Vec<u8>, u32> {
+        (0..item.dex().method_count() as u32)
+            .flat_map(|m| item.method_using_string_ids(m))
+            .map(|id| (item.string(id).to_vec(), id))
+            .collect()
+    };
+    for (name, item) in [("demo", demo), ("generated", generated)] {
+        let methods = item.dex().method_count();
+        let uses: usize = method_literals(item).iter().map(Vec::len).sum();
+        println!(
+            "parallel: {name}: {methods} methods, {} strings, {uses} literal uses",
+            item.string_count()
+        );
+        assert!(methods >= 20_000 && uses >= 20_000, "{name}");
+    }
+    let (demo_ids, generated_ids) = (ids(demo), ids(generated));
+    let shared = || generated_ids.iter().filter(|e| demo_ids.contains_key(e.0));
+    let same = shared().filter(|e| demo_ids[e.0] == *e.1).count();
+    // An id of both dex files that is a literal of both, but not the same one.
+    let demo_used: BTreeSet<u32> = demo_ids.values().copied().collect();
+    let crossed = generated_ids
+        .iter()
+        .filter(|e| demo_used.contains(e.1) && demo_ids.get(e.0) != Some(e.1))
+        .count();
+    println!(
+        "parallel: {} literals shared, {same} under the same id; {crossed} ids are another \
+         literal in the other dex",
+        shared().count()
+    );
+    assert!(shared().count() >= 5000 && same * 100 <= shared().count());
+    assert!(crossed >= 2000, "{crossed}");
+    let types = |item: &DexItem| -> BTreeMap<Vec<u8>, u32> {
+        let all = 0..item.type_count() as u32;
+        all.map(|t| (item.type_name(t).to_vec(), t)).collect()
+    };
+    let (demo_types, generated_types) = (types(demo), types(generated));
+    assert!(generated_types
+        .iter()
+        .all(|(name, t)| demo_types.get(name) != Some(t)));
+}
+
 /// A batch has one task per dex and the demo APK has one dex, so no thread setting runs its
-/// batches in parallel. Here the demo dex is loaded twice around the multi-dex ones: five tasks,
-/// two of them large, that Rust runs at the same time, cold and warm, against C++ on 1 and on N
-/// threads.
+/// batches in parallel. Here the demo dex and a generated one, whose ids differ, are loaded
+/// around the multi-dex ones: five tasks, two of them large, that Rust runs at the same time,
+/// against C++ on 1 and on N threads. The sampled groups hit literals all over both dex files,
+/// so state one task leaks into another shows.
 #[test]
 fn parallel_tasks_match_cpp() {
     let demo = dex_files(&demo_apk());
     let multidex = dex_files(&multidex_apk());
-    let images: Vec<&[u8]> = demo
-        .iter()
+    let demo_item = RustBackend::open(demo_apk()).kit().dex_items()[0].clone();
+    let generated = generated_dex(&demo_item);
+    let images: Vec<&[u8]> = [&demo[0]]
+        .into_iter()
         .chain(&multidex)
-        .chain(&demo)
+        .chain([&generated])
         .map(Vec::as_slice)
         .collect();
-    assert_eq!(images.len(), 5);
+    assert_eq!((demo.len(), images.len()), (1, 5));
     let mut tally = Tally::default();
     let mut overlaps: BTreeMap<bool, (usize, usize)> = BTreeMap::new();
     for t in [1, threads()] {
@@ -1607,11 +1707,28 @@ fn parallel_tasks_match_cpp() {
         cpp.set_thread_num(t);
         let exec = Arc::new(Together::default());
         rust.kit().set_test_executor(Some(exec.clone()));
+        let items = rust.kit().dex_items();
+        if t == 1 {
+            check_generated_dex(&items[0], &items[4]);
+        }
         let mut cases = Vec::new();
         for (scope_label, scope) in scopes(&rust, &DEMO) {
-            if ["none", "scan", "search", "in_classes", "in_methods"].contains(&scope_label) {
-                for (label, groups) in groups(&DEMO) {
+            if ["none", "scan", "search", "in_methods"].contains(&scope_label) {
+                for (label, groups) in groups(&DEMO).into_iter().step_by(2) {
                     cases.push(case(format!("{label} / {scope_label}"), &scope, groups));
+                }
+            }
+            if ["none", "scan", "in_classes"].contains(&scope_label) {
+                let (demo, generated) = (method_literals(&items[0]), method_literals(&items[4]));
+                let both: Vec<_> = demo
+                    .into_iter()
+                    .chain(generated)
+                    .filter(|m| !m.is_empty())
+                    .collect();
+                let mut r = Rng(0xFA11);
+                for i in 0..2 {
+                    let groups = literal_groups(&mut r, &both, 40);
+                    cases.push(case(format!("sampled {i} / {scope_label}"), &scope, groups));
                 }
             }
         }
@@ -1622,18 +1739,15 @@ fn parallel_tasks_match_cpp() {
                 cases.push(case(format!("{text} / {label}"), scope, groups));
             }
         }
-        for pass in ["cold", "warm"] {
-            for c in &cases {
-                for op in OPS {
-                    let setting = format!("cpp={t}/{pass}");
-                    diff_one("five", &cpp, &rust, op, c, &setting, &mut tally);
-                    let runs = exec.take();
-                    assert_eq!(runs.len(), 1, "{}: calls of the executor", c.label);
-                    assert_eq!(runs[0].spans.len(), 5, "{}: tasks", c.label);
-                    let e = overlaps.entry(c.scope.exclude.is_some()).or_insert((0, 0));
-                    e.0 += 1;
-                    e.1 += usize::from(runs[0].overlapped(0, 4));
-                }
+        for c in &cases {
+            for op in OPS {
+                diff_one("five", &cpp, &rust, op, c, &format!("cpp={t}"), &mut tally);
+                let runs = exec.take();
+                assert_eq!(runs.len(), 1, "{}: calls of the executor", c.label);
+                assert_eq!(runs[0].spans.len(), 5, "{}: tasks", c.label);
+                let e = overlaps.entry(c.scope.exclude.is_some()).or_insert((0, 0));
+                e.0 += 1;
+                e.1 += usize::from(runs[0].overlapped(0, 4));
             }
         }
     }
@@ -1645,7 +1759,18 @@ fn parallel_tasks_match_cpp() {
         );
     }
     tally.report("parallel");
-    tally.floor(4, &[("five", [(288, 24638), (284, 50785)])]);
+    tally.floor(2, &[("five", [(342, 71033), (340, 134456)])]);
+}
+
+/// `count` groups of one whole literal each.
+fn literal_groups(r: &mut Rng, methods: &[Vec<String>], count: usize) -> Vec<Group> {
+    (0..count)
+        .map(|i| {
+            let strings = r.pick(methods);
+            let text = (r.pick(strings).clone(), T::Equal, r.chance(20));
+            text_group(format!("{i:02}"), vec![text])
+        })
+        .collect()
 }
 
 // ---- executors -------------------------------------------------------------------------------

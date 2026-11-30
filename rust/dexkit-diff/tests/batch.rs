@@ -826,6 +826,28 @@ fn scopes(rust: &RustBackend, n: &Names) -> Vec<(&'static str, Scope)> {
     ]
 }
 
+/// One scope per dex and list, holding the ids of that dex only: rows of the other dex files,
+/// whose type and method ids are the same numbers, must not come back.
+fn one_dex_scopes(rust: &RustBackend) -> Vec<(String, Scope)> {
+    let mut scopes = Vec::new();
+    for item in rust.kit().dex_items() {
+        let id = item.id();
+        let classes = item.class_def_types().map(|t| encode_id(id, t)).collect();
+        let methods = 0..item.dex().method_count() as u32;
+        let in_classes = Scope {
+            in_classes: Some(classes),
+            ..Default::default()
+        };
+        let in_methods = Scope {
+            in_methods: Some(methods.map(|m| encode_id(id, m)).collect()),
+            ..Default::default()
+        };
+        scopes.push((format!("in_classes of dex {id}"), in_classes));
+        scopes.push((format!("in_methods of dex {id}"), in_methods));
+    }
+    scopes
+}
+
 /// Groups for every rule of the keyword map. Texts that normalize to the empty one, other than
 /// an `Equal` empty one, have their own test.
 fn groups(n: &Names) -> Vec<(&'static str, Vec<Group>)> {
@@ -1185,6 +1207,51 @@ fn high_dex_ids_match_cpp() {
         }
     }
     tally.report("high dex ids");
+}
+
+/// The rows of the ids of one dex are the rows of that dex: the per-dex results add up to the
+/// unfiltered one, and no dex answers for the ids of another.
+#[test]
+fn ids_of_one_dex_match_cpp() {
+    let mut tally = Tally::default();
+    let n = &MULTIDEX;
+    // Without a text every class with methods, or method with code, is a row.
+    let all = vec![group("all", &[])];
+    let cases = |rust: &RustBackend| {
+        let mut cases = vec![case("none", &Scope::default(), all.clone())];
+        for (label, scope) in one_dex_scopes(rust) {
+            let text = group("k", &[(n.equal, T::Equal, false)]);
+            cases.push(case(format!("text, {label}"), &scope, vec![text]));
+            cases.push(case(label, &scope, all.clone()));
+        }
+        cases
+    };
+    diff("multidex", &multidex_apk(), cases, &mut tally);
+    let dexes = RustBackend::open(multidex_apk()).dex_num();
+    for op in OPS {
+        let rows = |label: String| -> usize {
+            tally.rows("multidex", op, &label).iter().map(|r| r.1).sum()
+        };
+        let all = rows("none".to_owned());
+        assert!(all > 0);
+        let per_dex = |kind: &str| -> Vec<usize> {
+            (0..dexes)
+                .map(|d| rows(format!("{kind} of dex {d}")))
+                .collect()
+        };
+        for kind in ["in_classes", "in_methods"] {
+            // Class batches have no method list: it is not read.
+            if kind == "in_methods" && op == OPS[0] {
+                assert!(per_dex(kind).iter().all(|&r| r == all));
+                continue;
+            }
+            let per_dex = per_dex(kind);
+            assert_eq!(per_dex.iter().sum::<usize>(), all, "{kind} {per_dex:?}");
+            let with_rows = per_dex.iter().filter(|r| **r > 0).count();
+            assert!(with_rows >= 2, "{kind} {per_dex:?}");
+        }
+    }
+    tally.report("ids of one dex");
 }
 
 // ---- keywords that normalize to the empty text -----------------------------------------------
@@ -1862,6 +1929,11 @@ fn parallel_tasks_match_cpp() {
                 }
             }
         }
+        for (label, scope) in one_dex_scopes(&rust) {
+            let part = group("part", &[(DEMO.part, T::Contains, false)]);
+            let equal = group("equal", &[(DEMO.equal, T::Equal, false)]);
+            cases.push(case(label, &scope, vec![part, equal]));
+        }
         for (text, ty) in [("$", T::SimilarRegex), ("^$", T::SimilarRegex)] {
             let texts = [(DEMO.equal, T::Contains, false), (text, ty, false)];
             for (label, scope) in &scopes(&rust, &DEMO)[..2] {
@@ -1889,7 +1961,7 @@ fn parallel_tasks_match_cpp() {
         );
     }
     tally.report("parallel");
-    tally.floor(2, &[("five", [(342, 71033), (340, 134456)])]);
+    tally.floor(2, &[("five", [(356, 73469), (348, 135338)])]);
 }
 
 /// `count` groups of one whole literal each.

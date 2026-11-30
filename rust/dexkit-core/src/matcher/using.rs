@@ -67,18 +67,12 @@ pub(crate) enum Keyword {
 }
 
 impl Keyword {
-    /// Whether string `id` of `item` hits the keyword.
-    fn matches(&self, item: &DexItem, id: u32) -> bool {
+    /// Whether the string `s` hits the keyword; `is_empty`: its id is `empty_string_id`.
+    fn matches(&self, s: &[u8], is_empty: bool) -> bool {
         match self {
-            Keyword::Text(predicates) => {
-                let s = item.string(id);
-                predicates.iter().any(|p| p.matches(s))
-            }
+            Keyword::Text(predicates) => predicates.iter().any(|p| p.matches(s)),
             Keyword::Empty(ty, hits) => {
-                id == item.empty_string_id()
-                    || hits
-                        .as_ref()
-                        .is_some_and(|h| h.any_satisfies(*ty, item.string(id)))
+                is_empty || hits.as_ref().is_some_and(|h| h.any_satisfies(*ty, s))
             }
         }
     }
@@ -160,12 +154,15 @@ impl UsingStrings {
                     large.resize(keywords.len(), false);
                     &mut large
                 };
+                let empty_string_id = item.empty_string_id();
                 for id in ids {
+                    let s = item.string(id);
+                    let is_empty = id == empty_string_id;
                     for (k, keyword) in keywords.iter().enumerate() {
                         if hit[k] {
                             continue;
                         }
-                        if keyword.matches(item, id) {
+                        if keyword.matches(s, is_empty) {
                             hit[k] = true;
                             remaining -= 1;
                             if remaining == 0 {

@@ -1452,3 +1452,239 @@ fn root_string_prefilter_changes_no_result() {
         }
     }
 }
+
+// ---- composite matchers and using_strings ----------------------------------------------------
+
+type Text = (&'static str, StringMatchType, bool);
+
+/// How `composite_corpus` wraps a `using_strings` list.
+const SHAPES: [&str; 8] = [
+    "plain",
+    "root and empty any_of",
+    "all_of",
+    "any_of",
+    "any_of one unextractable",
+    "none_of",
+    "nested any_of in all_of",
+    "root and composite super/declaring class",
+];
+
+fn composite_class<'a>(b: &mut B<'a>, shape: &str, xs: &[Text]) -> WIPOffset<ClassMatcher<'a>> {
+    let leaf = |b: &mut B<'a>, xs: &[Text]| {
+        let using_strings = Some(strings(b, xs));
+        class(
+            b,
+            ClassMatcherArgs {
+                using_strings,
+                ..Default::default()
+            },
+        )
+    };
+    let empty = class(b, ClassMatcherArgs::default());
+    let mut args = ClassMatcherArgs::default();
+    match shape {
+        "plain" => args.using_strings = Some(strings(b, xs)),
+        "root and empty any_of" => {
+            args.using_strings = Some(strings(b, xs));
+            args.any_of = Some(b.create_vector(&[empty]));
+        }
+        "all_of" => {
+            let ms: Vec<_> = xs.iter().map(|x| leaf(b, &[*x])).collect();
+            args.all_of = Some(b.create_vector(&ms));
+        }
+        "any_of" => {
+            let ms: Vec<_> = xs.iter().map(|x| leaf(b, &[*x])).collect();
+            let all = leaf(b, xs);
+            args.any_of = Some(b.create_vector(&[&[all][..], &ms].concat()));
+        }
+        "any_of one unextractable" => {
+            let l = leaf(b, xs);
+            args.any_of = Some(b.create_vector(&[l, empty]));
+        }
+        "none_of" => {
+            let l = leaf(b, xs);
+            args.none_of = Some(b.create_vector(&[l]));
+        }
+        "nested any_of in all_of" => {
+            let l = leaf(b, xs);
+            let any_of = Some(b.create_vector(&[l]));
+            let inner = class(
+                b,
+                ClassMatcherArgs {
+                    any_of,
+                    ..Default::default()
+                },
+            );
+            args.all_of = Some(b.create_vector(&[inner]));
+        }
+        _ => {
+            let any_of = Some(b.create_vector(&[empty]));
+            let parent = class(
+                b,
+                ClassMatcherArgs {
+                    any_of,
+                    ..Default::default()
+                },
+            );
+            args.using_strings = Some(strings(b, xs));
+            args.super_class = Some(parent);
+        }
+    }
+    class(b, args)
+}
+
+fn composite_method<'a>(b: &mut B<'a>, shape: &str, xs: &[Text]) -> WIPOffset<MethodMatcher<'a>> {
+    let leaf = |b: &mut B<'a>, xs: &[Text]| {
+        let using_strings = Some(strings(b, xs));
+        method(
+            b,
+            MethodMatcherArgs {
+                using_strings,
+                ..Default::default()
+            },
+        )
+    };
+    let empty = method(b, MethodMatcherArgs::default());
+    let mut args = MethodMatcherArgs::default();
+    match shape {
+        "plain" => args.using_strings = Some(strings(b, xs)),
+        "root and empty any_of" => {
+            args.using_strings = Some(strings(b, xs));
+            args.any_of = Some(b.create_vector(&[empty]));
+        }
+        "all_of" => {
+            let ms: Vec<_> = xs.iter().map(|x| leaf(b, &[*x])).collect();
+            args.all_of = Some(b.create_vector(&ms));
+        }
+        "any_of" => {
+            let ms: Vec<_> = xs.iter().map(|x| leaf(b, &[*x])).collect();
+            let all = leaf(b, xs);
+            args.any_of = Some(b.create_vector(&[&[all][..], &ms].concat()));
+        }
+        "any_of one unextractable" => {
+            let l = leaf(b, xs);
+            args.any_of = Some(b.create_vector(&[l, empty]));
+        }
+        "none_of" => {
+            let l = leaf(b, xs);
+            args.none_of = Some(b.create_vector(&[l]));
+        }
+        "nested any_of in all_of" => {
+            let l = leaf(b, xs);
+            let any_of = Some(b.create_vector(&[l]));
+            let inner = method(
+                b,
+                MethodMatcherArgs {
+                    any_of,
+                    ..Default::default()
+                },
+            );
+            args.all_of = Some(b.create_vector(&[inner]));
+        }
+        _ => {
+            let c = class(b, ClassMatcherArgs::default());
+            let any_of = Some(b.create_vector(&[c]));
+            let owner = class(
+                b,
+                ClassMatcherArgs {
+                    any_of,
+                    ..Default::default()
+                },
+            );
+            args.using_strings = Some(strings(b, xs));
+            args.declaring_class = Some(owner);
+        }
+    }
+    method(b, args)
+}
+
+/// Every shape over `using_strings` lists whose texts repeat under another match type or case
+/// flag. The composite prefilter (`using_strings_prefilter.cpp`) wants every distinct
+/// `(text, type, ignore_case)` hit, the matcher one hit per text: they disagree here.
+fn composite_corpus(n: &'static Names) -> Corpus {
+    use StringMatchType as T;
+    let lists: Vec<(&str, Vec<Text>)> = vec![
+        ("one", vec![(n.contains, T::Contains, false)]),
+        (
+            "two texts",
+            vec![
+                (n.contains, T::Contains, false),
+                (n.prefix, T::StartWith, false),
+            ],
+        ),
+        (
+            "same text, equal then prefix",
+            vec![(n.prefix, T::Equal, false), (n.prefix, T::StartWith, false)],
+        ),
+        (
+            "same text, prefix then equal",
+            vec![(n.prefix, T::StartWith, false), (n.prefix, T::Equal, false)],
+        ),
+        (
+            "same text, both case flags",
+            vec![(n.icase, T::Contains, true), (n.icase, T::Contains, false)],
+        ),
+        (
+            "same text, both case flags, types differ",
+            vec![(n.icase, T::Contains, false), (n.icase, T::StartWith, true)],
+        ),
+        (
+            "case variants of one text",
+            vec![
+                (n.icase, T::Contains, true),
+                (n.contains, T::Contains, true),
+            ],
+        ),
+        (
+            "regex and its equivalent",
+            vec![
+                (n.equal, T::Equal, false),
+                (n.contains, T::SimilarRegex, false),
+            ],
+        ),
+        ("empty equal", vec![("", T::Equal, false)]),
+        (
+            "empty equal and text",
+            vec![("", T::Equal, false), (n.contains, T::Contains, false)],
+        ),
+        (
+            "missing",
+            vec![("zz-no-such-string-zz", T::Contains, false)],
+        ),
+        ("none", vec![]),
+    ];
+    let mut c = Corpus::default();
+    for (label, xs) in &lists {
+        for shape in SHAPES {
+            // Lists and shapes nearly everything satisfies are confined to one package: their
+            // results would only be large.
+            let wide = matches!(shape, "none_of" | "any_of one unextractable") || xs.is_empty();
+            let pkg = [n.pkg];
+            let s = Scope {
+                search: wide.then_some(&pkg[..]),
+                ..Default::default()
+            };
+            c.add(format!("class: composite {shape}: {label}"), |b| {
+                let m = composite_class(b, shape, xs);
+                find_class(b, &s, Some(m))
+            });
+            c.add(format!("method: composite {shape}: {label}"), |b| {
+                let m = composite_method(b, shape, xs);
+                find_method(b, &s, Some(m))
+            });
+        }
+    }
+    c
+}
+
+#[test]
+fn composite_using_strings_match_cpp() {
+    let mut tally = Tally::default();
+    for (apk, path, names) in [
+        ("demo", demo_apk(), &DEMO),
+        ("multidex", multidex_apk(), &MULTIDEX),
+    ] {
+        diff_corpus(apk, &path, |_| composite_corpus(names), &mut tally);
+    }
+    tally.report();
+}

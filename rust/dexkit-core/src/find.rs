@@ -41,9 +41,9 @@
 //! (`MatchScope`, [`MatchCtx::with_root_strings`]). The prefilter only skips entities that
 //! cannot match, so results are the same with it off ([`DexKit::set_root_string_prefilter`]).
 //!
-//! Not ported: the per-query `using_strings` prefilter of `using_strings_prefilter.cpp`
-//! (`MayMatch*UsingStringsPrefilter`), a further necessary-condition filter in front of the
-//! matchers; it changes no result.
+//! A root matcher with a composite somewhere is preceded by the composite `using_strings`
+//! prefilter ([`crate::find_prefilter`]), which does change results and applies with and
+//! without the index and `find_first`.
 
 use flatbuffers::{FlatBufferBuilder, ForwardsUOffset, Vector};
 use hashbrown::{HashMap, HashSet};
@@ -54,6 +54,7 @@ use crate::analyze::{analyze_find_class, analyze_find_field, analyze_find_method
 use crate::dex_item::DexItem;
 use crate::dexkit::DexKit;
 use crate::exec::{run_all_skippable, Executor};
+use crate::find_prefilter::StringsPrefilter;
 use crate::index::inverted_string::{QueryPlan, Route};
 use crate::index::package_trie::PackageTrie;
 use crate::matcher::class::{class_matches, name_to_descriptor};
@@ -162,6 +163,8 @@ struct Cx<'q> {
     in_classes: Option<HashMap<u32, HashSet<u32>>>,
     in_members: Option<HashMap<u32, HashSet<u32>>>,
     empty: HashSet<u32>,
+    /// `Get{Class,Method}UsingStringsPrefilterPlan` of the root matcher.
+    prefilter: Option<StringsPrefilter>,
 }
 
 /// The scope of one dex: its slices of the id sets and the package filter.
@@ -183,6 +186,11 @@ impl<'q> Cx<'q> {
             in_classes: slice(&self.in_classes),
             in_members: slice(&self.in_members),
         }
+    }
+
+    /// Whether the composite `using_strings` prefilter lets an entity through.
+    fn strings_may_match(&self, test: impl FnOnce(&StringsPrefilter) -> bool) -> bool {
+        self.prefilter.as_ref().is_none_or(test)
     }
 
     fn has_packages(&self) -> bool {
@@ -374,7 +382,10 @@ fn class_batch(
             let Some(t) = type_of(i as usize) else {
                 return Ok(false);
             };
-            if !in_scope(t) || !class_matches(&ctx, t, m)? {
+            if !in_scope(t)
+                || !cx.strings_may_match(|p| p.may_match_class(item, t))
+                || !class_matches(&ctx, t, m)?
+            {
                 return Ok(false);
             }
             found.push(t);
@@ -415,7 +426,10 @@ fn class_declared(
     type_idx: u32,
 ) -> Result<Vec<u32>, MatchError> {
     let cx = s.cx;
-    if !s.class_ok(type_idx) || !s.packages_ok(item.type_name(type_idx)) {
+    if !s.class_ok(type_idx)
+        || !s.packages_ok(item.type_name(type_idx))
+        || !cx.strings_may_match(|p| p.may_match_class(item, type_idx))
+    {
         return Ok(Vec::new());
     }
     with_worker_cache(cx.query_id, cx.buf, |cache| {
@@ -511,7 +525,10 @@ fn method_batch(
         let ctx = root_context(base, item, using_strings, false, &plan, candidates.as_ref());
         let mut found = Vec::new();
         let mut try_match = |id: u32| -> Result<bool, MatchError> {
-            if !method_in_scope(&s, item, id) || !method_matches(&ctx, id, m)? {
+            if !method_in_scope(&s, item, id)
+                || !cx.strings_may_match(|p| p.may_match_method(item, id))
+                || !method_matches(&ctx, id, m)?
+            {
                 return Ok(false);
             }
             found.push(id);
@@ -559,6 +576,7 @@ fn method_declared(
                 return Ok(false);
             };
             if !s.packages_ok(item.type_name(u32::from(method.class_idx)))
+                || !cx.strings_may_match(|p| p.may_match_method(item, id))
                 || !method_matches(&ctx, id, m)?
             {
                 return Ok(false);
@@ -699,6 +717,7 @@ impl DexKit {
             in_classes: id_sets(in_classes),
             in_members: id_sets(in_members),
             empty: HashSet::new(),
+            prefilter: None,
         }
     }
 
@@ -708,7 +727,7 @@ impl DexKit {
         let guard = self.enter_query(ret.need_flags);
         let items = guard.items();
         let _cache = WorkerCacheGuard::new();
-        let cx = self.find_cx(
+        let mut cx = self.find_cx(
             q._tab.buf(),
             q.search_packages(),
             q.exclude_packages(),
@@ -718,6 +737,10 @@ impl DexKit {
             q.find_first(),
         );
         let m = q.matcher();
+        cx.prefilter = m
+            .filter(|_| ret.composite)
+            .and_then(StringsPrefilter::for_class);
+        let cx = cx;
         let mut found = Found { rows: Vec::new() };
         let fast = m
             .filter(|_| !ret.composite)
@@ -779,7 +802,7 @@ impl DexKit {
         let guard = self.enter_query(ret.need_flags);
         let items = guard.items();
         let _cache = WorkerCacheGuard::new();
-        let cx = self.find_cx(
+        let mut cx = self.find_cx(
             q._tab.buf(),
             q.search_packages(),
             q.exclude_packages(),
@@ -789,6 +812,10 @@ impl DexKit {
             q.find_first(),
         );
         let m = q.matcher();
+        cx.prefilter = m
+            .filter(|_| ret.composite)
+            .and_then(StringsPrefilter::for_method);
+        let cx = cx;
         let mut found = Found { rows: Vec::new() };
         let fast = m
             .filter(|_| !ret.composite)

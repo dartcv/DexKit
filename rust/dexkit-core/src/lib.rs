@@ -25,6 +25,7 @@ pub mod dexkit;
 pub mod error;
 pub mod exec;
 pub mod find;
+mod find_prefilter;
 pub mod flags;
 mod gate;
 pub mod getters;

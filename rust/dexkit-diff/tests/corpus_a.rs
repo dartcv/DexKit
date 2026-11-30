@@ -35,8 +35,8 @@ use std::path::{Path, PathBuf};
 use dexkit_diff::backend::{Backend, InputKind};
 use dexkit_diff::corpus::{import, problems};
 use dexkit_diff::determinism::{
-    corpus_files, image_problem, images_identity, load_corpus, row_count, stored_images, Cores,
-    Source,
+    corpus_files, image_problem, images_identity, load_corpus, parallelism, row_count,
+    stored_images, Cores, Source,
 };
 use dexkit_diff::normalize::decode;
 use dexkit_diff::{assert_same, demo_apk, DexItemInfo, Op, RustBackend, UNORDERED_OPS};
@@ -129,6 +129,9 @@ struct SetReport {
     counts: BTreeMap<Op, Counts>,
     /// Entries that C++ answers differently at 1 thread and in parallel: `(op, file)`.
     nondeterministic: Vec<(Op, String)>,
+    /// The thread numbers of the serial and the parallel C++ engine after the replay
+    /// (`Cores::cpp_threads`).
+    threads: [(u32, u32); 2],
     /// Entries that C++ and Rust answer differently: the failure text.
     mismatches: Vec<String>,
     /// Entries whose recorded id does not exist in these images.
@@ -168,6 +171,7 @@ fn replay(dir: &Path) -> SetReport {
     let mut report = SetReport {
         counts: BTreeMap::new(),
         nondeterministic: vec![],
+        threads: [(0, 0); 2],
         mismatches: vec![],
         skipped: 0,
         recorded_images: format!("{identity:016x}") == recorded,
@@ -204,6 +208,7 @@ fn replay(dir: &Path) -> SetReport {
         counts.non_empty += usize::from(rows > 0);
         counts.rows += rows;
     }
+    report.threads = cores.cpp_threads();
     report
 }
 
@@ -237,6 +242,18 @@ fn corpus_a_is_complete() {
     );
 }
 
+/// What to report when C++ does not answer an entry of `op` the same way every time.
+fn nondeterminism(set: &str, file: &str, op: Op) -> Option<String> {
+    let listed = UNORDERED_OPS.iter().any(|(o, _)| *o == op);
+    (!listed).then(|| {
+        format!(
+            "{set}/{file}: {} is not deterministic in C++; a human decides whether it belongs in \
+             UNORDERED_OPS",
+            op.name()
+        )
+    })
+}
+
 /// Every recorded entry gives the same result on C++ and Rust, and C++ itself gives the same at
 /// any thread count unless the op is listed in `UNORDERED_OPS`.
 #[test]
@@ -266,16 +283,21 @@ fn corpus_a_matches_cpp() {
         if report.recorded_images && report.skipped > 0 {
             failures.push(format!("{name}: {} entries skipped", report.skipped));
         }
-        for (op, file) in &report.nondeterministic {
-            if !UNORDERED_OPS.iter().any(|(o, _)| o == op) {
-                failures.push(format!(
-                    "{name}/{file}: {} is not deterministic in C++; a human decides whether it \
-                     belongs in UNORDERED_OPS",
-                    op.name()
-                ));
-            }
-        }
+        let varies = report.nondeterministic.iter();
+        failures.extend(varies.filter_map(|(op, file)| nondeterminism(&name, file, *op)));
         failures.extend(report.mismatches);
+        // The parallel engine was really set to more than one thread. Not every set makes it
+        // create its query pool (a declared class needs none): the demo set does, with that many
+        // workers.
+        let [serial, parallel] = report.threads;
+        let n = parallelism();
+        println!("{name}: C++ threads (set, pool) {serial:?} and {parallel:?}");
+        let pool_ok = |pool: u32| pool == n || (pool == 0 && !name.starts_with("demo-"));
+        if serial.0 != 1 || serial.1 > 1 || parallel.0 != n || n < 2 || !pool_ok(parallel.1) {
+            failures.push(format!(
+                "{name}: the C++ engines ran on {serial:?} and {parallel:?} threads, want 1 and {n}"
+            ));
+        }
         // Every op of the set is expected with exactly the recorded counts; a demo.apk that is
         // not the recorded one must give at least half of them.
         let set = name.split_once('-').map_or(name.as_str(), |(set, _)| set);
@@ -344,4 +366,14 @@ fn import_recording() {
     let demo = images_identity(RustBackend::open(demo_apk()).kit());
     let added = import(&from, &corpus_dir(), demo).unwrap_or_else(|e| panic!("{e}"));
     println!("{added} inputs added");
+}
+
+/// The report of a set whose C++ answer varies names the op and the file; an op that is listed
+/// in `UNORDERED_OPS` is not reported, and no op is.
+#[test]
+fn a_nondeterministic_answer_is_reported() {
+    assert!(UNORDERED_OPS.is_empty(), "nothing is unordered yet");
+    let report = nondeterminism("set", "000001-FindClass.bin", Op::FindClass).unwrap();
+    assert!(report.contains("set/000001-FindClass.bin"), "{report}");
+    assert!(report.contains("FindClass"), "{report}");
 }

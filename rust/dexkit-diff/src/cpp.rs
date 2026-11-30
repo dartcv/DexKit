@@ -68,6 +68,7 @@ extern "C" {
     ) -> c_int;
     fn dk_free(buf: *mut DkBuf);
     fn dk_set_thread_num(dk: *mut c_void, num: c_int);
+    fn dk_threads(dk: *mut c_void, thread_num: *mut u32, pool_threads: *mut u32);
     fn dk_verify(kind: c_int, input: *const u8, len: usize) -> c_int;
     fn dk_analyze(kind: c_int, input: *const u8, len: usize, declared: *mut DkBuf) -> u32;
 }
@@ -190,6 +191,15 @@ impl CppBackend {
             0 => Ok(()),
             code => Err(code),
         }
+    }
+
+    /// The set thread number, and the number of workers of the shared query pool: 0 until a query
+    /// needed one.
+    pub fn threads(&self) -> (u32, u32) {
+        let (mut thread_num, mut pool) = (0, 0);
+        // SAFETY: `handle` is live and both are valid out parameters.
+        unsafe { dk_threads(self.handle, &mut thread_num, &mut pool) };
+        (thread_num, pool)
     }
 
     /// Like [`Backend::query`], but reports a failed call instead of panicking.

@@ -128,6 +128,10 @@ void dk_free(dk_buf *buf);
 // rejects 0 and negatives before it gets here).
 void dk_set_thread_num(void *dk, int num);
 
+// Thread number set on the engine, and the workers of its shared query pool (0 until a query
+// created one).
+void dk_threads(void *dk, uint32_t *thread_num, uint32_t *pool_threads);
+
 // Runs the C++ FlatBuffers verifier for the query root of `kind` (Find*/BatchFind* only).
 // Returns 1 when the buffer verifies, 0 when it does not, DK_BAD_KIND for any other kind.
 int dk_verify(int kind, const uint8_t *input, size_t len);

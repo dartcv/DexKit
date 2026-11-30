@@ -196,15 +196,25 @@ impl Cores {
     /// decoded results in order, not as multisets. Each round repeats, so that a first run that
     /// differs from the next ones shows too.
     pub fn cpp_is_deterministic(&self, op: Op, query: &[u8]) -> bool {
-        let first = self.serial.query(op, query);
-        [&self.parallel, &self.serial, &self.parallel]
-            .into_iter()
-            .all(|cpp| same_tree(op, &first, &cpp.query(op, query)))
+        let engines = [&self.serial, &self.parallel, &self.serial, &self.parallel];
+        is_deterministic(op, engines.into_iter().map(|cpp| cpp.query(op, query)))
+    }
+
+    /// `(set thread number, workers of the query pool)` of the serial and the parallel C++ engine.
+    /// The pool exists once a query needed it, so the second number is 0 before.
+    pub fn cpp_threads(&self) -> [(u32, u32); 2] {
+        [&self.serial, &self.parallel].map(CppBackend::threads)
     }
 
     pub fn dex_item_info(&self, index: usize) -> Option<crate::DexItemInfo> {
         self.serial.dex_item_info(index)
     }
+}
+
+/// Whether every result of `op` decodes to the same tree as the first one, rows in order.
+fn is_deterministic(op: Op, results: impl Iterator<Item = Vec<u8>>) -> bool {
+    let results: Vec<Vec<u8>> = results.collect();
+    results.iter().all(|r| same_tree(op, &results[0], r))
 }
 
 /// Whether two results of `op` decode to the same tree, rows in the same order.
@@ -269,6 +279,66 @@ mod tests {
         assert!(!same_tree(op, &ab, &strings(&["b", "a"])));
         assert!(!same_tree(op, &ab, &strings(&["a"])));
         assert!(!same_tree(op, &ab, &[]));
+    }
+
+    /// The positive control of the determinism check: one differing run, at any place, is seen.
+    #[test]
+    fn a_single_different_run_is_not_deterministic() {
+        let op = Op::GetMethodUsingStrings;
+        let (ab, ba) = (strings(&["a", "b"]), strings(&["b", "a"]));
+        assert!(is_deterministic(op, vec![ab.clone(); 4].into_iter()));
+        for at in 1..4 {
+            let mut runs = vec![ab.clone(); 4];
+            runs[at] = ba.clone();
+            assert!(!is_deterministic(op, runs.into_iter()), "run {at}");
+        }
+    }
+
+    /// The same through real engines: two engines loaded with different images answer the same
+    /// query differently, and the check says so.
+    #[test]
+    fn engines_that_answer_differently_are_not_deterministic() {
+        let fixture = |name: &str| {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("corpus/a")
+                .join(name);
+            stored_images(&dir).unwrap()
+        };
+        let (two, one) = (fixture("a6cfb2fbd7b0de79"), fixture("b9afc0de4128614e"));
+        let descriptor = b"Lfixture/First;";
+        let same = Cores::open(&Source::Images(&two));
+        assert!(same.cpp_is_deterministic(Op::GetClassData, descriptor));
+        let mixed = Cores {
+            serial: Source::Images(&two).cpp(),
+            ..Cores::open(&Source::Images(&one))
+        };
+        // The control needs a class of only one of the two.
+        assert!(
+            row_count(&tree(
+                Op::GetClassData,
+                &mixed.cpp(Op::GetClassData, descriptor)
+            )) == 1
+        );
+        assert!(!mixed.cpp_is_deterministic(Op::GetClassData, descriptor));
+    }
+
+    #[test]
+    fn the_parallel_engine_runs_on_more_than_one_thread() {
+        let images =
+            stored_images(&Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus/a/118e625d7bbafb9b"))
+                .unwrap();
+        let cores = Cores::open(&Source::Images(&images));
+        let [serial, parallel] = cores.cpp_threads();
+        assert_eq!((serial.0, parallel.0), (1, parallelism()));
+        assert!(parallel.0 > 1);
+        // The pools exist once a query needed them.
+        assert_eq!((serial.1, parallel.1), (0, 0));
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus/a/118e625d7bbafb9b");
+        for (op, query) in load_corpus(&dir) {
+            cores.cpp_is_deterministic(op, &query);
+        }
+        let [serial, parallel] = cores.cpp_threads();
+        assert_eq!((serial.1, parallel.1), (1, parallelism()));
     }
 
     #[test]

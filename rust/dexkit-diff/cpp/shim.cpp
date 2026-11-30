@@ -394,6 +394,13 @@ void dk_set_thread_num(void *dk, int num) {
     }
 }
 
+void dk_threads(void *dk, uint32_t *thread_num, uint32_t *pool_threads) {
+    auto *kit = static_cast<dexkit::DexKit *>(dk);
+    std::lock_guard lock(kit->query_executor_mutex);
+    *thread_num = kit->_thread_num.load(std::memory_order_acquire);
+    *pool_threads = kit->shared_query_pool_thread_num_;
+}
+
 void dk_free(dk_buf *buf) {
     std::free(buf->data);
     buf->data = nullptr;

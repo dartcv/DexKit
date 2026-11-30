@@ -29,12 +29,6 @@ use jni::JNIEnv;
 
 use crate::exceptions::{guard_obj, jni_fail, JniFail};
 
-/// Every JNI symbol exported for `NativeReflect`.
-pub const EXPORTED_REFLECT_JNI: &[&str] = &[
-    "Java_org_luckypray_dexkit_util_NativeReflect_getReflectedField",
-    "Java_org_luckypray_dexkit_util_NativeReflect_getReflectedMethod",
-];
-
 /// What the lookups need of a member kind.
 trait Member {
     /// The error `Get*ID` throws when there is no such member.
@@ -181,32 +175,41 @@ fn reflected<M: Member>(
     Ok(std::ptr::null_mut())
 }
 
-#[no_mangle]
-#[allow(non_snake_case)]
-pub extern "system" fn Java_org_luckypray_dexkit_util_NativeReflect_getReflectedField(
-    mut env: JNIEnv,
-    _class: JClass,
-    declaring_class: JClass,
-    name: JString,
-    jni_sig: JString,
-    is_static: JObject,
-) -> jobject {
-    guard_obj(&mut env, |env| {
-        reflected::<FieldMember>(env, &declaring_class, &name, &jni_sig, &is_static, true)
-    })
+/// Defines each entry point and the `EXPORTED_REFLECT_JNI` table from one list.
+macro_rules! reflect_exports {
+    ($( fn $name:ident => $member:ident, keep_error = $keep_error:literal; )*) => {
+        $(
+            #[no_mangle]
+            #[allow(non_snake_case)]
+            pub extern "system" fn $name(
+                mut env: JNIEnv,
+                _class: JClass,
+                declaring_class: JClass,
+                name: JString,
+                jni_sig: JString,
+                is_static: JObject,
+            ) -> jobject {
+                guard_obj(&mut env, |env| {
+                    reflected::<$member>(
+                        env,
+                        &declaring_class,
+                        &name,
+                        &jni_sig,
+                        &is_static,
+                        $keep_error,
+                    )
+                })
+            }
+        )*
+
+        /// Every JNI symbol exported for `NativeReflect`.
+        pub const EXPORTED_REFLECT_JNI: &[&str] = &[$( stringify!($name) ),*];
+    };
 }
 
-#[no_mangle]
-#[allow(non_snake_case)]
-pub extern "system" fn Java_org_luckypray_dexkit_util_NativeReflect_getReflectedMethod(
-    mut env: JNIEnv,
-    _class: JClass,
-    declaring_class: JClass,
-    name: JString,
-    jni_sig: JString,
-    is_static: JObject,
-) -> jobject {
-    guard_obj(&mut env, |env| {
-        reflected::<MethodMember>(env, &declaring_class, &name, &jni_sig, &is_static, false)
-    })
+reflect_exports! {
+    fn Java_org_luckypray_dexkit_util_NativeReflect_getReflectedField
+        => FieldMember, keep_error = true;
+    fn Java_org_luckypray_dexkit_util_NativeReflect_getReflectedMethod
+        => MethodMember, keep_error = false;
 }

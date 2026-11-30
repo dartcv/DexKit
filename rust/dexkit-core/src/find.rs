@@ -1048,7 +1048,8 @@ mod tests {
         let kit = DexKit::new();
         for (find_first, ok) in [(false, false), (true, true)] {
             let cx = kit.find_cx(&[], None, None, false, None, None, find_first);
-            let tasks: Vec<(usize, Box<dyn FnOnce(usize) -> Batch + Send>)> = vec![
+            type Task<'t> = Box<dyn FnOnce(usize) -> Batch + Send + 't>;
+            let tasks: Vec<(usize, Task)> = vec![
                 (
                     0,
                     Box::new(|task| {

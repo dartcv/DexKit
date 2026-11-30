@@ -376,6 +376,18 @@ macro_rules! jni_exports {
 
         /// Every JNI symbol exported for `DexKitBridge`.
         pub const EXPORTED_JNI: &[&str] = &[$( stringify!($name) ),*];
+
+        /// `(kind, symbol, argument types, address)` of every entry of `EXPORTED_JNI`, for the
+        /// recorder's test: the `obj` entries are the queries and getters.
+        #[cfg(feature = "record")]
+        pub const RECORD_EXPORTS: &[(&str, &str, &[&str], *const ())] = &[$(
+            (
+                stringify!($kind),
+                stringify!($name),
+                &[$( stringify!($ty) ),*],
+                $name as *const (),
+            )
+        ),*];
     };
     (@one val $name:ident ($($arg:ident : $ty:ty),*) $ret:ty []) => {
         #[no_mangle]

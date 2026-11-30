@@ -27,8 +27,10 @@
 //! - random batches;
 //! - keywords that normalize to the empty text, whose C++ automaton hits are observable.
 //!
-//! Every query runs as both operations and twice per engine (before and after the inverted
-//! index exists), with C++ and Rust on 1 thread and then on N. A batch has one task per dex, so
+//! Every query runs as both operations and in two passes over one pair of engines, with C++ and
+//! Rust on 1 thread and then on N. Only the first query is cold (both cores build the
+//! string table and the inverted index of every dex for it); `cold_engines_match_cpp` runs
+//! queries on engines that have run nothing before. A batch has one task per dex, so
 //! only APKs with several run in parallel: the (small) multi-dex fixture, and the five dex
 //! files of `parallel_tasks_match_cpp`, whose tasks are made to overlap. A scope with an empty
 //! exclude list filters nothing but takes the scanning path, so the
@@ -293,7 +295,7 @@ fn diff(apk: &str, path: &Path, cases: impl Fn(&RustBackend) -> Vec<Case>, tally
         cpp.set_thread_num(n);
         rust.run_on_threads(n);
         let cases = cases(&rust);
-        for pass in ["cold", "warm"] {
+        for pass in ["first", "second"] {
             for c in &cases {
                 for op in OPS {
                     diff_one(
@@ -1406,6 +1408,85 @@ fn random_batches_match_cpp() {
     );
 }
 
+// ---- cold engines ----------------------------------------------------------------------------
+
+/// How many dex files of `rust` have their string table, and their inverted index.
+fn warmth(rust: &RustBackend) -> (usize, usize) {
+    let items = rust.kit().dex_items();
+    let strings = items.iter().filter(|i| i.method_using_strings().is_some());
+    let indexes = items.iter().filter(|i| i.inverted_strings().is_some());
+    (strings.count(), indexes.count())
+}
+
+/// A sample of every kind of query, each on engines that have run nothing before. Both cores
+/// build the string table and the inverted index of every dex when a query first needs the
+/// strings, whatever its route, so every query here builds them (checked for Rust).
+#[test]
+fn cold_engines_match_cpp() {
+    let mut tally = Tally::default();
+    for (apk, path, n) in apks() {
+        let sampler = RustBackend::open(&path);
+        // Opening the demo APK is slow: fewer queries, the thread settings taking turns.
+        let demo = apk == "demo";
+        let mut cases = Vec::new();
+        if demo {
+            cases.extend(example_cases(&sampler).into_iter().step_by(3));
+        }
+        // Other groups under every scope.
+        let step = if demo { 20 } else { 5 };
+        for (i, (scope_label, scope)) in scopes(&sampler, n).into_iter().enumerate() {
+            for (label, groups) in groups(n).into_iter().skip(i % step).step_by(step) {
+                cases.push(case(format!("{label} / {scope_label}"), &scope, groups));
+            }
+        }
+        for (i, (label, text, ty)) in empty_texts().into_iter().enumerate() {
+            for (scope_label, scope) in &scopes(&sampler, n)[i % 2..=i % 2] {
+                let texts = [(n.equal, T::Contains, false), (text, ty, false)];
+                let groups = vec![group("k", &texts), group("l", &texts[1..])];
+                cases.push(case(
+                    format!("{label} empty / {scope_label}"),
+                    scope,
+                    groups,
+                ));
+            }
+        }
+        let random = if demo { 10 } else { 60 };
+        cases.extend(random_cases(
+            &sampler,
+            n,
+            random,
+            0xC01D,
+            &["", "$", "^", "zz-none"],
+        ));
+        for threads in [1, threads()] {
+            for (i, c) in cases.iter().enumerate() {
+                if demo && (i % 2 == 0) != (threads == 1) {
+                    continue;
+                }
+                for op in OPS {
+                    let cpp = CppBackend::open(&path);
+                    let rust = RustBackend::open(&path);
+                    cpp.set_thread_num(threads);
+                    rust.run_on_threads(threads);
+                    assert_eq!(warmth(&rust), (0, 0), "{apk} {}", c.label);
+                    let setting = format!("threads={threads}/cold");
+                    diff_one(apk, &cpp, &rust, op, c, &setting, &mut tally);
+                    let all = rust.dex_num();
+                    assert_eq!(warmth(&rust), (all, all), "{apk} {}", c.label);
+                }
+            }
+        }
+    }
+    tally.report("cold engines");
+    tally.floor(
+        2,
+        &[
+            ("demo", [(38, 1314), (34, 2077)]),
+            ("multidex", [(198, 235), (162, 247)]),
+        ],
+    );
+}
+
 // ---- large batches ---------------------------------------------------------------------------
 
 /// Enough keywords to leave the DFA of the Rust automaton and to exceed the bitmap budget of
@@ -1838,7 +1919,7 @@ impl Executor for Reversed {
     }
 }
 
-/// The bytes of a result do not depend on what runs the tasks, nor on a cold index.
+/// The bytes of a result do not depend on what runs the tasks.
 #[test]
 fn results_do_not_depend_on_the_executor() {
     type Exec = Arc<dyn Executor + Send + Sync>;

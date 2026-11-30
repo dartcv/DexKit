@@ -42,6 +42,9 @@ use dexkit_diff::{
 };
 use flatbuffers::{FlatBufferBuilder, ForwardsUOffset, Vector, WIPOffset};
 
+#[path = "common/gen_dex.rs"]
+mod gen_dex;
+
 type B<'a> = FlatBufferBuilder<'a>;
 type Strings<'a> = WIPOffset<Vector<'a, ForwardsUOffset<StringMatcher<'a>>>>;
 
@@ -2187,6 +2190,75 @@ fn dex_files(apk: &Path) -> Vec<Vec<u8>> {
             Some(bytes)
         })
         .collect()
+}
+
+/// The empty string is string 0 of a dex that has it, and no string of one that has not. The
+/// lists are asked for at the root, where a prefilter answers for them, and where only the
+/// matcher can: in a declared class and, as a composite, in a member of a class.
+#[test]
+fn the_empty_string_is_per_dex() {
+    use StringMatchType as T;
+    let class_def = |descriptor: &str, literals: &[&str]| gen_dex::Class {
+        descriptor: descriptor.to_owned(),
+        methods: vec![(
+            "m".to_owned(),
+            literals.iter().map(|l| (*l).to_owned()).collect(),
+        )],
+    };
+    let first = "\u{1}first";
+    let without = gen_dex::write(&[class_def("La/Without;", &[first])], &[]);
+    let with = gen_dex::write(&[class_def("Lb/With;", &["", first])], &[]);
+    let images: [&[u8]; 2] = [&without, &with];
+    for t in [1, threads()] {
+        let cpp = CppBackend::open_images(&images).expect("C++ loads");
+        let rust = RustBackend::open_images(&images).expect("Rust loads");
+        cpp.set_thread_num(t);
+        rust.run_on_threads(t);
+        let empty_id = |i: usize| rust.kit().dex_items()[i].empty_string_id();
+        assert!(empty_id(0) != 0 && empty_id(1) == 0);
+        let both = [("", T::Equal, false), (first, T::Equal, false)];
+        for (texts, want) in [(&both[..1], 1), (&both[1..], 2), (&both[..], 1)] {
+            let none = Scope::default();
+            let mut c = Corpus::default();
+            c.add("class", |b| {
+                let using_strings = Some(strings(b, texts));
+                let args = ClassMatcherArgs {
+                    using_strings,
+                    ..Default::default()
+                };
+                let m = class(b, args);
+                find_class(b, &none, Some(m))
+            });
+            c.add("method", |b| {
+                let using_strings = Some(strings(b, texts));
+                let args = MethodMatcherArgs {
+                    using_strings,
+                    ..Default::default()
+                };
+                let m = method(b, args);
+                find_method(b, &none, Some(m))
+            });
+            c.add("method of a class", |b| {
+                let using_strings = Some(strings(b, texts));
+                let args = ClassMatcherArgs {
+                    using_strings,
+                    ..Default::default()
+                };
+                let declaring_class = Some(class(b, args));
+                let args = MethodMatcherArgs {
+                    declaring_class,
+                    ..Default::default()
+                };
+                let m = method(b, args);
+                find_method(b, &none, Some(m))
+            });
+            for q in &c.0 {
+                let cpp_rows = cpp.try_query(q.op, &q.bytes).expect("C++ query");
+                assert_same(q.op, &q.bytes, &cpp_rows, &rust.query(q.op, &q.bytes));
+                assert_eq!(rows(q.op, &cpp_rows), want, "{} {texts:?}", q.label);
+            }
+        }
+    }
 }
 
 /// The dex files of the multi-dex fixture, every one loaded twice. Every class is then defined

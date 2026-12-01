@@ -2053,16 +2053,19 @@ fn results_do_not_depend_on_the_executor() {
     let mut rows = 0;
     for (apk, path, n) in apks() {
         let serial = RustBackend::open(&path);
+        serial.run_inline();
         let cases = random_cases(&serial, n, 60, 0xE8EC, &["", "$", "e"]);
-        let execs: [(Exec, usize); 3] = [
-            (Arc::new(Reversed), 1),
-            (Arc::new(ScopedExecutor::new(2)), 4),
-            (Arc::new(ScopedExecutor::new(threads() as usize)), 4),
+        let execs: [(Option<Exec>, usize); 4] = [
+            (Some(Arc::new(Reversed)), 1),
+            (Some(Arc::new(ScopedExecutor::new(2))), 4),
+            (Some(Arc::new(ScopedExecutor::new(threads() as usize))), 4),
+            // The engine's own pool.
+            (None, 4),
         ];
         for (exec, times) in execs {
             for _ in 0..times {
                 let other = RustBackend::open(&path);
-                other.kit().set_test_executor(Some(exec.clone()));
+                other.kit().set_test_executor(exec.clone());
                 for c in &cases {
                     for op in OPS {
                         let bytes = batch(op, &c.scope, Some(&c.groups));

@@ -464,6 +464,8 @@ fn worker() {
     }
     let [(serial, _), (parallel, pool)] = engines.cpp.each_ref().map(CppBackend::threads);
     say(format!("threads {serial} {parallel} {pool}"));
+    let [(serial, _), (parallel, pool)] = engines.rust.each_ref().map(RustBackend::threads);
+    say(format!("rust-threads {serial} {parallel} {pool}"));
     say("end".to_owned());
 }
 
@@ -501,6 +503,8 @@ struct Run {
     seen: BTreeSet<(String, String)>,
     /// `(thread number, pool size)` of the parallel C++ engine of each worker that finished.
     threads: Vec<(u32, u32, u32)>,
+    /// The same of the Rust engines.
+    rust_threads: Vec<(u32, u32, u32)>,
     /// The slowest entries, in milliseconds.
     slow: Vec<(u64, usize)>,
 }
@@ -592,6 +596,10 @@ impl Job<'_> {
                 "threads" => {
                     let t: Vec<u32> = words.iter().map(|w| w.parse().unwrap()).collect();
                     run.threads.push((t[0], t[1], t[2]));
+                }
+                "rust-threads" => {
+                    let t: Vec<u32> = words.iter().map(|w| w.parse().unwrap()).collect();
+                    run.rust_threads.push((t[0], t[1], t[2]));
                 }
                 "end" => ended = true,
                 _ => panic!("{}: {line:?}", w.progress.display()),
@@ -845,8 +853,8 @@ fn check_apk(name: &str, apk: &Path, seed: u64, n: usize, strict: bool, total: &
     .unwrap();
     writeln!(
         out,
-        "  C++ threads (serial, parallel, pool): {:?}",
-        run.threads
+        "  threads (serial, parallel, pool) of C++: {:?}, of Rust: {:?}",
+        run.threads, run.rust_threads
     )
     .unwrap();
     println!("{out}");
@@ -861,6 +869,17 @@ fn check_apk(name: &str, apk: &Path, seed: u64, n: usize, strict: bool, total: &
         if serial != 1 || parallel != n_threads || n_threads < 2 {
             problems.push(format!("C++ ran on {serial} and {parallel} threads"));
         }
+    }
+    // The parallel Rust engine ran its queries on a pool of that many workers.
+    for &(serial, parallel, pool) in &run.rust_threads {
+        if (serial, parallel, pool) != (1, n_threads, n_threads) {
+            problems.push(format!(
+                "Rust ran on {serial} and {parallel} threads, with a pool of {pool}"
+            ));
+        }
+    }
+    if run.rust_threads.is_empty() {
+        problems.push("no worker reports its Rust threads".to_owned());
     }
     for (part, (queries, hits, rows)) in matched {
         let c = total.matched.entry(part).or_default();

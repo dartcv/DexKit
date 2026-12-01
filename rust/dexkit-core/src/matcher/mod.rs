@@ -66,6 +66,8 @@ pub use cache::{
     detach_worker_cache, next_query_id, with_worker_cache, BoundCache, WorkerCache,
     WorkerCacheGuard,
 };
+#[cfg(test)]
+pub(crate) use cache::{worker_cache_len, CacheScope};
 
 use flatbuffers::{Follow, ForwardsUOffset, Vector};
 use thiserror::Error;

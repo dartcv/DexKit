@@ -31,15 +31,18 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use parking_lot::Mutex;
+
 use crate::dex::header::{HEADER_V40_SIZE, HEADER_V41_SIZE, VERSION_41};
 use crate::dex::{check_dex_magic, Header};
 use crate::dex_item::DexItem;
 use crate::error::{Error, Result};
-use crate::exec::{run_all, Executor, ScopedExecutor, SerialExecutor};
+use crate::exec::{run_all, Executor, ScopedExecutor};
 use crate::flags::{normalize_init_flags, K_FIELD_IDENTITY};
 use crate::gate::FlagGate;
 use crate::index::ClassDeclMap;
 use crate::mmap::{map_file, Image};
+use crate::scheduler::{QueryExecutor, QueryPriority, SharedScheduler};
 use crate::zip::extract_dex_images;
 
 /// `sizeof(dex::Header)` in the C++ core: the largest (v41) header.
@@ -102,26 +105,35 @@ impl State {
 }
 
 /// An entered query (`QueryExecutionGuard`): the dex files it runs on, warm
-/// with the flags it asked for, and the executor for its tasks.
+/// with the flags it asked for, and the source of the executor for its tasks.
 ///
-/// For now entering never waits (no admission control, Task 21) and tasks
-/// run inline; Task 20 swaps in the scheduler-backed executor, attached for
-/// the guard's lifetime.
+/// Entering never waits for other queries (no admission control, Task 21).
 #[must_use = "the query runs while the guard is alive"]
-pub struct QueryGuard {
+pub struct QueryGuard<'k> {
+    kit: &'k DexKit,
     items: Vec<Arc<DexItem>>,
-    executor: Arc<dyn Executor + Send + Sync>,
+    test_executor: Option<Arc<dyn Executor + Send + Sync>>,
 }
 
-impl QueryGuard {
+impl QueryGuard<'_> {
     /// Every dex file, ordered by id, as of entering.
     pub fn items(&self) -> &[Arc<DexItem>] {
         &self.items
     }
 
-    /// The executor for this query's tasks.
-    pub fn executor(&self) -> &dyn Executor {
-        &*self.executor
+    /// `CreateQueryExecutor`: attaches query `query_id` to the engine's pool, which is created
+    /// if need be, until the executor is dropped. A query without tasks never calls this, so it
+    /// starts no threads.
+    ///
+    /// Unlike C++ it has no skip hint for `find_first` queries, see [`crate::exec`] (R38).
+    pub fn executor(&self, query_id: u64, priority: QueryPriority) -> Box<dyn Executor + '_> {
+        match &self.test_executor {
+            Some(exec) => Box::new(&**exec),
+            None => {
+                let pool = self.kit.query_scheduler(self.kit.thread_num());
+                Box::new(QueryExecutor::new(pool, query_id, priority, None))
+            }
+        }
     }
 }
 
@@ -130,6 +142,10 @@ pub struct DexKit {
     state: RwLock<State>,
     thread_num: AtomicU32,
     max_concurrent_queries: AtomicU32,
+    /// The pool every query runs on and the thread count it was made for
+    /// (`shared_query_scheduler_`, `shared_query_pool_thread_num_`). `None` until a query needs
+    /// it. A query holds its own handle to the pool, and no task takes this lock.
+    query_pool: Mutex<Option<(u32, Arc<SharedScheduler>)>>,
     /// `cross_ref_aggregate_flag` and its claims (`cross_ref_aggregate_inflight_flags`).
     aggregate_gate: FlagGate,
     /// Whether find queries plan root string candidates (always, as C++; off only to test
@@ -160,6 +176,7 @@ impl DexKit {
             state: RwLock::new(State::default()),
             thread_num: AtomicU32::new(u32::try_from(threads).unwrap_or(u32::MAX)),
             max_concurrent_queries: AtomicU32::new(0),
+            query_pool: Mutex::new(None),
             aggregate_gate: FlagGate::default(),
             root_string_prefilter: AtomicBool::new(true),
             test_executor: RwLock::new(None),
@@ -250,7 +267,7 @@ impl DexKit {
     /// As in `InitDexCache`, the per-dex caches come first (`required` minus
     /// `K_FIELD_IDENTITY`), then the cross-ref phase (`xref`), which splits
     /// the normalized flags into per-dex bindings and cross-dex aggregates.
-    pub fn enter_query(&self, required: u32) -> QueryGuard {
+    pub fn enter_query(&self, required: u32) -> QueryGuard<'_> {
         let required = normalize_init_flags(required);
         let items = self.dex_items();
         let cache_flags = required & !K_FIELD_IDENTITY;
@@ -259,14 +276,37 @@ impl DexKit {
         }
         self.ensure_cross_ref(&items, required);
         QueryGuard {
+            kit: self,
             items,
-            executor: self
+            test_executor: self
                 .test_executor
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
-                .clone()
-                .unwrap_or_else(|| Arc::new(SerialExecutor::new())),
+                .clone(),
         }
+    }
+
+    /// `GetOrCreateSharedQueryScheduler`: the pool for `threads` threads, made anew if the
+    /// current one has another size.
+    fn query_scheduler(&self, threads: u32) -> Arc<SharedScheduler> {
+        let mut pool = self.query_pool.lock();
+        if let Some((_, scheduler)) = pool.as_ref().filter(|(n, _)| *n == threads) {
+            return scheduler.clone();
+        }
+        let scheduler = SharedScheduler::new(threads);
+        let old = pool.replace((threads, scheduler.clone()));
+        // Dropping a pool may join its workers.
+        drop(pool);
+        drop(old);
+        scheduler
+    }
+
+    /// The workers of the current query pool, 0 if there is none. For tests that queries run
+    /// on it.
+    #[doc(hidden)]
+    pub fn query_pool_threads(&self) -> usize {
+        let pool = self.query_pool.lock();
+        pool.as_ref().map_or(0, |(_, pool)| pool.worker_count())
     }
 
     /// The cache phase of `InitDexCache`: `ensure_init` on every dex that
@@ -292,9 +332,13 @@ impl DexKit {
         self.thread_num.load(Ordering::Acquire)
     }
 
-    /// Sets the number of worker threads; 0 is raised to 1 (`SetThreadNum`).
+    /// Sets the number of worker threads; 0 is raised to 1 (`SetThreadNum`). The next query
+    /// makes a new pool; queries that are running finish on the one they have.
     pub fn set_thread_num(&self, n: u32) {
         self.thread_num.store(n.max(1), Ordering::Release);
+        let old = self.query_pool.lock().take();
+        // Not under the lock: dropping a pool may join its workers.
+        drop(old);
     }
 
     /// Whether find queries narrow root `using_strings` through the inverted string index.

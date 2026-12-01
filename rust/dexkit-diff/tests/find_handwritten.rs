@@ -2658,8 +2658,8 @@ impl Executor for Reversed {
 }
 
 /// `find_first` returns the row single-threaded C++ returns however the tasks are scheduled:
-/// the generated and composite `find_first` queries, in reverse task order and in a stress loop
-/// on real threads.
+/// the generated and composite `find_first` queries, in reverse task order and in stress loops
+/// on scoped threads and on the engine's own pool.
 #[test]
 fn find_first_is_the_first_match_on_any_executor() {
     let mut raced = 0;
@@ -2670,6 +2670,7 @@ fn find_first_is_the_first_match_on_any_executor() {
         let cpp = CppBackend::open(&path);
         cpp.set_thread_num(1);
         let rust = RustBackend::open(&path);
+        rust.set_thread_num(8);
         // The generated queries in a long stress loop, the composite ones (find_first goes
         // through the composite prefilter too) and random ones in a short one.
         let ids = samples(&rust);
@@ -2687,28 +2688,31 @@ fn find_first_is_the_first_match_on_any_executor() {
         for (q, stress) in &queries {
             let stress = *stress;
             let want = cpp.try_query(q.op, &q.bytes).expect("C++ query");
-            let run = |exec: Arc<dyn Executor + Send + Sync>, times: usize| -> usize {
-                rust.kit().set_test_executor(Some(exec));
+            let run = |exec: Option<Arc<dyn Executor + Send + Sync>>, times: usize| -> usize {
+                rust.kit().set_test_executor(exec);
                 (0..times)
                     .filter(|_| row_ids(q.op, &rust.query(q.op, &q.bytes)) != row_ids(q.op, &want))
                     .count()
             };
-            let reversed = run(Arc::new(Reversed), 1);
-            let scoped = run(Arc::new(ScopedExecutor::new(8)), stress);
+            let reversed = run(Some(Arc::new(Reversed)), 1);
+            let scoped = run(Some(Arc::new(ScopedExecutor::new(8))), stress);
+            let pool = run(None, stress);
             let found = rows(q.op, &want);
             assert!(found <= 1, "{}: {found} rows", q.label);
             *kinds.entry(q.op.name()).or_default() += found;
-            if stress == 500 || reversed + scoped > 0 {
+            if stress == 500 || reversed + scoped + pool > 0 {
                 println!(
-                    "R38 {apk} {}: reversed wrong {reversed}/1, scoped(8) wrong {scoped}/{stress}",
+                    "R38 {apk} {}: reversed wrong {reversed}/1, scoped(8) wrong {scoped}/{stress}, \
+                     pool(8) wrong {pool}/{stress}",
                     q.label
                 );
             }
-            raced += reversed + scoped;
-            if reversed + scoped == 0 {
+            raced += reversed + scoped + pool;
+            if reversed + scoped + pool == 0 {
                 assert_same(q.op, &q.bytes, &want, &rust.query(q.op, &q.bytes));
             }
         }
+        assert_eq!(rust.threads(), (8, 8), "queries ran on the pool");
         println!(
             "R38 {apk}: {} queries, found per kind {kinds:?}",
             queries.len()
@@ -2797,10 +2801,15 @@ fn find_first_order_holds_across_dex_files() {
             .expect("C++ query");
         assert!(row_ids(op, &full).iter().any(|id| id.0 > 0 && id.1 < 1000));
         for (exec, times) in [
-            (Arc::new(Reversed) as Arc<dyn Executor + Send + Sync>, 1),
-            (Arc::new(ScopedExecutor::new(8)), 200),
+            (
+                Some(Arc::new(Reversed) as Arc<dyn Executor + Send + Sync>),
+                1,
+            ),
+            (Some(Arc::new(ScopedExecutor::new(8))), 200),
+            // The engine's own pool.
+            (None, 200),
         ] {
-            rust.kit().set_test_executor(Some(exec));
+            rust.kit().set_test_executor(exec);
             for _ in 0..times {
                 assert_same(op, &bytes, &want, &rust.query(op, &bytes));
             }

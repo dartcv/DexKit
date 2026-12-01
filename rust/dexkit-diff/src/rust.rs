@@ -23,7 +23,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use dexkit_core::error::{Error, Result};
-use dexkit_core::exec::{Executor, ScopedExecutor};
+use dexkit_core::exec::SerialExecutor;
 use dexkit_core::find::FindError;
 use dexkit_core::mmap::Image;
 use dexkit_core::schema::{
@@ -64,14 +64,23 @@ impl RustBackend {
         &self.kit
     }
 
-    /// Makes the queries run on `n` threads, genuinely in parallel. Without it they run inline
-    /// on a `SerialExecutor`, whatever `thread_num` is.
+    /// Makes the queries run on the engine's own pool of `n` threads, as in production. Without
+    /// it they run there too, on `available_parallelism()` threads.
     pub fn run_on_threads(&self, n: u32) {
         self.set_thread_num(n);
-        let scoped = ScopedExecutor::new(n as usize);
-        self.kit.set_test_executor(
-            (n > 1).then(|| Arc::new(scoped) as Arc<dyn Executor + Send + Sync>),
-        );
+        self.kit.set_test_executor(None);
+    }
+
+    /// Makes the queries run inline on the thread that asks.
+    pub fn run_inline(&self) {
+        self.kit
+            .set_test_executor(Some(Arc::new(SerialExecutor::new())));
+    }
+
+    /// `(thread_num, workers of the query pool)`, 0 workers before a query needed the pool.
+    pub fn threads(&self) -> (u32, u32) {
+        let pool = u32::try_from(self.kit.query_pool_threads()).expect("few workers");
+        (self.kit.thread_num(), pool)
     }
 
     /// `DexKit::export_dex_file`.

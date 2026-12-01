@@ -206,6 +206,11 @@ impl Cores {
         [&self.serial, &self.parallel].map(CppBackend::threads)
     }
 
+    /// The same of the Rust engines.
+    pub fn rust_threads(&self) -> [(u32, u32); 2] {
+        [&self.rust[0].1, &self.rust[1].1].map(RustBackend::threads)
+    }
+
     pub fn dex_item_info(&self, index: usize) -> Option<crate::DexItemInfo> {
         self.serial.dex_item_info(index)
     }

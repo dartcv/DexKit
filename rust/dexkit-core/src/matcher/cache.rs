@@ -55,8 +55,12 @@
 //!    and the call's query buffer: `with_worker_cache(id, query_bytes, |cache| { let ctx =
 //!    MatchCtx::new(kit, item, cache); ... })`.
 //! 3. On the caller thread, hold a [`WorkerCacheGuard`] (`let _g = WorkerCacheGuard::new();`)
-//!    for the call, so the caller's entries are dropped when it returns or unwinds. Helper
-//!    threads of `ScopedExecutor` exit with the call, which drops theirs.
+//!    for the call, so the caller's entries are dropped when it returns or unwinds.
+//!
+//! The entries of other threads are the executor's business. A worker of the shared pool
+//! ([`crate::scheduler`]) drops its entries before it runs a task of another query and before
+//! it goes idle, so it outlives queries but its entries do not. Helper threads of
+//! `ScopedExecutor` exit with the call.
 //!
 //! # R36: no `TypeNameDescriptor` sharing
 //!
@@ -267,6 +271,12 @@ pub fn detach_worker_cache() {
     WORKER_CACHE.with(WorkerCache::detach);
 }
 
+/// Number of values the current thread's cache holds.
+#[cfg(test)]
+pub(crate) fn worker_cache_len() -> usize {
+    WORKER_CACHE.with(WorkerCache::len)
+}
+
 /// Calls [`detach_worker_cache`] on drop: held by a find or batch call on its caller thread.
 #[derive(Debug)]
 pub struct WorkerCacheGuard(std::marker::PhantomData<*const ()>);
@@ -356,21 +366,20 @@ mod tests {
         let buf = vec![0u8; 8];
         let key = buf.as_ptr() as usize;
         let q1 = next_query_id();
-        let len = || WORKER_CACHE.with(WorkerCache::len);
         {
             let _guard = WorkerCacheGuard::new();
             with_worker_cache(q1, &buf, |c| {
                 c.get_or_insert(CacheScope::OpCodes, key, || 1u8);
             });
             with_worker_cache(q1, &buf, |_| ());
-            assert_eq!(len(), 1);
+            assert_eq!(worker_cache_len(), 1);
             with_worker_cache(next_query_id(), &buf, |_| ());
-            assert_eq!(len(), 0);
+            assert_eq!(worker_cache_len(), 0);
             with_worker_cache(q1, &buf, |c| {
                 c.get_or_insert(CacheScope::OpCodes, key, || 1u8);
             });
-            assert_eq!(len(), 1);
+            assert_eq!(worker_cache_len(), 1);
         }
-        assert_eq!(len(), 0);
+        assert_eq!(worker_cache_len(), 0);
     }
 }

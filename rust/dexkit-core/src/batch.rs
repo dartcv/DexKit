@@ -59,7 +59,9 @@ use crate::flags::K_USING_STRING;
 use crate::index::inverted_string::Bits;
 use crate::index::keyword_trie::KeywordTrie;
 use crate::index::negative_memo::{NegativeStringMemo, StringMemoBudget};
+use crate::matcher::next_query_id;
 use crate::results::{class_meta, method_meta};
+use crate::scheduler::QueryPriority;
 use crate::schema::*;
 use crate::string_match::normalize_similar_regex;
 
@@ -401,7 +403,7 @@ fn methods_of_dex(
 
 /// Runs `search` on every dex. The rows of each group: `(position of the dex, id)`.
 fn run(
-    guard: &QueryGuard,
+    guard: &QueryGuard<'_>,
     plan: &Plan<'_>,
     filter: &Filter,
     search: fn(&Plan<'_>, &DexItem, &Filter, &StringMemoBudget) -> Rows,
@@ -414,7 +416,8 @@ fn run(
         .map(|item: &Arc<DexItem>| move || search(plan, item, filter, budget))
         .collect();
     let mut merged = vec![Vec::new(); plan.keys.len()];
-    for (dex, rows) in run_all(guard.executor(), tasks).into_iter().enumerate() {
+    let exec = guard.executor(next_query_id(), QueryPriority::Normal);
+    for (dex, rows) in run_all(&*exec, tasks).into_iter().enumerate() {
         for (group, ids) in merged.iter_mut().zip(rows) {
             group.extend(ids.into_iter().map(|id| (dex, id)));
         }

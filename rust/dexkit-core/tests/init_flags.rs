@@ -28,7 +28,9 @@ use std::sync::{Arc, Barrier};
 use dexkit_core::exec::{run_all, Executor, ScopedExecutor, SerialExecutor};
 use dexkit_core::flags::*;
 use dexkit_core::index::{decode_id, encode_id, try_decode_id, NumberLiteral};
+use dexkit_core::matcher::next_query_id;
 use dexkit_core::mmap::{map_file, Image};
+use dexkit_core::scheduler::QueryPriority;
 use dexkit_core::zip::extract_dex_images;
 use dexkit_core::{DexItem, DexKit};
 
@@ -341,7 +343,7 @@ fn enter_query_warms_every_dex() {
             assert_eq!(item.ready_flags() & K_FIELD_IDENTITY, 0);
         }
         let ids: Vec<u16> = run_all(
-            guard.executor(),
+            &*guard.executor(next_query_id(), QueryPriority::Normal),
             guard.items().iter().map(|i| move || i.id()).collect(),
         );
         assert_eq!(ids, vec![0, 1, 2]);

@@ -57,11 +57,12 @@ use super::test_support::*;
 use super::*;
 use crate::schema::*;
 
-/// The smallest stack a matcher runs on: helpers of `ScopedExecutor` are `std::thread`s with
-/// the default 2 MiB stack, and the JNI caller thread, which drains jobs too, has the 1 MiB of
-/// an ART thread, of which Java and the bridge have used some. Debug builds take about 4.5
-/// times the stack of release builds (unoptimized frames); they are held to the 2 MiB of the
-/// helpers, release builds (what ships) to the 1 MiB of a caller thread.
+/// The smallest stack a matcher runs on: workers of the query pool have 2 MiB
+/// (`WORKER_STACK_SIZE`), and the JNI caller thread, which matches declared classes itself (and
+/// runs the tasks if no worker could be started), has the 1 MiB of an ART thread, of which Java
+/// and the bridge have used some. Debug builds take about 4.5 times the stack of release builds
+/// (unoptimized frames); they are held to the 2 MiB of the workers, release builds (what ships)
+/// to the 1 MiB of a caller thread.
 const WORKER_STACK: usize = if cfg!(debug_assertions) {
     2 << 20
 } else {

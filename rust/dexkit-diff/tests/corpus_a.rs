@@ -132,6 +132,8 @@ struct SetReport {
     /// The thread numbers of the serial and the parallel C++ engine after the replay
     /// (`Cores::cpp_threads`).
     threads: [(u32, u32); 2],
+    /// The same of the Rust engines.
+    rust_threads: [(u32, u32); 2],
     /// Entries that C++ and Rust answer differently: the failure text.
     mismatches: Vec<String>,
     /// Entries whose recorded id does not exist in these images.
@@ -172,6 +174,7 @@ fn replay(dir: &Path) -> SetReport {
         counts: BTreeMap::new(),
         nondeterministic: vec![],
         threads: [(0, 0); 2],
+        rust_threads: [(0, 0); 2],
         mismatches: vec![],
         skipped: 0,
         recorded_images: format!("{identity:016x}") == recorded,
@@ -209,6 +212,7 @@ fn replay(dir: &Path) -> SetReport {
         counts.rows += rows;
     }
     report.threads = cores.cpp_threads();
+    report.rust_threads = cores.rust_threads();
     report
 }
 
@@ -286,17 +290,19 @@ fn corpus_a_matches_cpp() {
         let varies = report.nondeterministic.iter();
         failures.extend(varies.filter_map(|(op, file)| nondeterminism(&name, file, *op)));
         failures.extend(report.mismatches);
-        // The parallel engine was really set to more than one thread. Not every set makes it
-        // create its query pool (a declared class needs none): the demo set does, with that many
-        // workers.
-        let [serial, parallel] = report.threads;
+        // The parallel engines were really set to more than one thread. Not every set makes
+        // them create the query pool (a declared class needs none): the demo set does, with
+        // that many workers.
         let n = parallelism();
-        println!("{name}: C++ threads (set, pool) {serial:?} and {parallel:?}");
-        let pool_ok = |pool: u32| pool == n || (pool == 0 && !name.starts_with("demo-"));
-        if serial.0 != 1 || serial.1 > 1 || parallel.0 != n || n < 2 || !pool_ok(parallel.1) {
-            failures.push(format!(
-                "{name}: the C++ engines ran on {serial:?} and {parallel:?} threads, want 1 and {n}"
-            ));
+        for (core, [serial, parallel]) in [("C++", report.threads), ("Rust", report.rust_threads)] {
+            println!("{name}: {core} threads (set, pool) {serial:?} and {parallel:?}");
+            let pool_ok = |pool: u32| pool == n || (pool == 0 && !name.starts_with("demo-"));
+            if serial.0 != 1 || serial.1 > 1 || parallel.0 != n || n < 2 || !pool_ok(parallel.1) {
+                failures.push(format!(
+                    "{name}: the {core} engines ran on {serial:?} and {parallel:?} threads, \
+                     want 1 and {n}"
+                ));
+            }
         }
         // Every op of the set is expected with exactly the recorded counts; a demo.apk that is
         // not the recorded one must give at least half of them.

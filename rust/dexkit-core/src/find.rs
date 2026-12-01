@@ -68,6 +68,7 @@ use crate::matcher::{
     next_query_id, with_worker_cache, MatchCtx, MatchError, RootStrings, WorkerCacheGuard,
 };
 use crate::results::{class_meta, field_descriptor, field_meta, method_descriptor, method_meta};
+use crate::scheduler::QueryPriority;
 use crate::schema::*;
 use crate::string_match::string_matches;
 
@@ -192,6 +193,14 @@ impl EarlyExit {
     /// Whether the result of `task` can no longer matter: an earlier task matched.
     fn should_exit(&self, task: usize) -> bool {
         self.enabled && self.lowest_match.load(Ordering::Acquire) < task
+    }
+
+    /// The priority of the query (`ConfigureFindFirstQuery`).
+    fn priority(&self) -> QueryPriority {
+        match self.enabled {
+            true => QueryPriority::LatencySensitive,
+            false => QueryPriority::Normal,
+        }
     }
 
     /// Records that `task` matched.
@@ -781,6 +790,7 @@ impl DexKit {
             let ids = class_declared(cx.scope(item), item, m, type_idx)?;
             found.rows.extend(ids.into_iter().map(|idx| (dex, idx)));
         } else {
+            let exec = guard.executor(cx.query_id, cx.early.priority());
             let mut tasks = Vec::new();
             for (dex, item) in items.iter().enumerate() {
                 if !declares_all(item, &ret.declare_class) {
@@ -803,7 +813,7 @@ impl DexKit {
                     }));
                 }
             }
-            gather(&cx, guard.executor(), tasks, &mut found)?;
+            gather(&cx, &*exec, tasks, &mut found)?;
         }
 
         let mut b = FlatBufferBuilder::new();
@@ -852,6 +862,7 @@ impl DexKit {
             let ids = method_declared(cx.scope(item), item, m, type_idx)?;
             found.rows.extend(ids.into_iter().map(|idx| (dex, idx)));
         } else {
+            let exec = guard.executor(cx.query_id, cx.early.priority());
             let mut tasks = Vec::new();
             for (dex, item) in items.iter().enumerate() {
                 if !declares_all(item, &ret.declare_class) {
@@ -874,7 +885,7 @@ impl DexKit {
                     }));
                 }
             }
-            gather(&cx, guard.executor(), tasks, &mut found)?;
+            gather(&cx, &*exec, tasks, &mut found)?;
         }
 
         let mut b = FlatBufferBuilder::new();
@@ -923,6 +934,7 @@ impl DexKit {
             let ids = field_declared(cx.scope(item), item, m, type_idx)?;
             found.rows.extend(ids.into_iter().map(|idx| (dex, idx)));
         } else {
+            let exec = guard.executor(cx.query_id, cx.early.priority());
             let mut tasks = Vec::new();
             for (dex, item) in items.iter().enumerate() {
                 if !declares_all(item, &ret.declare_class) {
@@ -939,7 +951,7 @@ impl DexKit {
                     }));
                 }
             }
-            gather(&cx, guard.executor(), tasks, &mut found)?;
+            gather(&cx, &*exec, tasks, &mut found)?;
         }
 
         let mut b = FlatBufferBuilder::new();
@@ -967,6 +979,7 @@ impl DexKit {
 mod tests {
     use super::*;
     use crate::exec::{Job, ScopedExecutor, SerialExecutor};
+    use crate::scheduler::{QueryExecutor, SharedScheduler};
 
     /// Runs every job on one thread, the last one first.
     struct Reversed;
@@ -980,6 +993,17 @@ mod tests {
                 job();
             }
         }
+    }
+
+    /// A find_first query on a pool of its own.
+    fn pool(threads: u32) -> QueryExecutor {
+        let priority = QueryPriority::LatencySensitive;
+        QueryExecutor::new(
+            SharedScheduler::new(threads),
+            next_query_id(),
+            priority,
+            None,
+        )
     }
 
     type TryMatch<'t> = Box<dyn FnMut(u32) -> bool + Send + 't>;
@@ -1023,31 +1047,33 @@ mod tests {
     fn a_later_match_does_not_stop_an_earlier_scan() {
         use std::sync::mpsc::channel;
         const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
-        let (scanning, earlier_scans) = channel();
-        let (matched, later_matched) = channel();
-        let earlier: TryMatch = Box::new(move |id| {
-            if id == 0 {
-                scanning.send(()).expect("the later task waits");
-                later_matched
+        for exec in [&ScopedExecutor::new(2) as &dyn Executor, &pool(2)] {
+            let (scanning, earlier_scans) = channel();
+            let (matched, later_matched) = channel();
+            let earlier: TryMatch = Box::new(move |id| {
+                if id == 0 {
+                    scanning.send(()).expect("the later task waits");
+                    later_matched
+                        .recv_timeout(LIMIT)
+                        .expect("the later task runs");
+                }
+                id == 4
+            });
+            let later: TryMatch = Box::new(move |_| {
+                earlier_scans
                     .recv_timeout(LIMIT)
-                    .expect("the later task runs");
-            }
-            id == 4
-        });
-        let later: TryMatch = Box::new(move |_| {
-            earlier_scans
-                .recv_timeout(LIMIT)
-                .expect("the earlier task runs");
-            true
-        });
-        let rows = find_first_rows(
-            &ScopedExecutor::new(2),
-            vec![
-                (earlier, Box::new(|| ())),
-                (later, Box::new(move || matched.send(()).expect("it waits"))),
-            ],
-        );
-        assert_eq!(rows, vec![(0, 4)]);
+                    .expect("the earlier task runs");
+                true
+            });
+            let rows = find_first_rows(
+                exec,
+                vec![
+                    (earlier, Box::new(|| ())),
+                    (later, Box::new(move || matched.send(()).expect("it waits"))),
+                ],
+            );
+            assert_eq!(rows, vec![(0, 4)]);
+        }
     }
 
     /// A later task (of a later dex) matched before the earlier ones even started.
@@ -1066,6 +1092,8 @@ mod tests {
             for exec in [
                 &SerialExecutor::new() as &dyn Executor,
                 &ScopedExecutor::new(3),
+                &pool(1),
+                &pool(3),
                 &Reversed,
             ] {
                 assert_eq!(find_first_rows(exec, tasks()), want, "{hits:?}");
@@ -1103,6 +1131,7 @@ mod tests {
         for exec in [
             &SerialExecutor::new() as &dyn Executor,
             &ScopedExecutor::new(2),
+            &pool(2),
             &Reversed,
         ] {
             let cx = kit.find_cx(&[], None, None, false, None, None, true);

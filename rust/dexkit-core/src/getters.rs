@@ -52,7 +52,7 @@ use crate::schema::*;
 pub type ParameterNames = Vec<Option<Vec<u8>>>;
 
 /// The dex an id names, if there is one.
-fn dex_of(guard: &QueryGuard, id: i64) -> Option<(&Arc<DexItem>, u32)> {
+fn dex_of<'g>(guard: &'g QueryGuard<'_>, id: i64) -> Option<(&'g Arc<DexItem>, u32)> {
     let (dex, idx) = try_decode_id(id)?;
     Some((guard.items().get(usize::from(dex))?, idx))
 }

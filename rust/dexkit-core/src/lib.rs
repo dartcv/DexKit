@@ -34,6 +34,7 @@ pub mod index;
 pub mod matcher;
 pub mod mmap;
 pub mod results;
+pub mod scheduler;
 pub mod schema;
 pub mod string_match;
 pub mod xref;

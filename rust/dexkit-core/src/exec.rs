@@ -55,6 +55,12 @@
 //!
 //! A job must not call `execute` on the executor running it: a bounded pool
 //! may deadlock. [`SerialExecutor`] runs everything inline and allows it.
+//!
+//! # Implementations
+//!
+//! Queries run on [`QueryExecutor`](crate::scheduler::QueryExecutor), the shared pool of their
+//! engine. Loading and table builds run on [`ScopedExecutor`], like the per-call `ThreadPool`s
+//! of C++. A one-thread [`ScopedExecutor`] and tests use [`SerialExecutor`].
 
 use parking_lot::Mutex;
 
@@ -69,6 +75,16 @@ pub trait Executor: Sync {
 
     /// Runs every job and returns once all have finished.
     fn execute<'scope>(&self, jobs: Vec<Job<'scope>>);
+}
+
+impl<E: Executor + ?Sized> Executor for &E {
+    fn should_skip(&self) -> bool {
+        (**self).should_skip()
+    }
+
+    fn execute<'scope>(&self, jobs: Vec<Job<'scope>>) {
+        (**self).execute(jobs);
+    }
 }
 
 /// Runs `tasks` on `exec` and returns their results in submission order.
@@ -140,7 +156,8 @@ impl Executor for SerialExecutor<'_> {
     }
 }
 
-/// The stack of a [`ScopedExecutor`] helper thread: the std default, fixed. The deepest
+/// The stack of a worker of the query pool and of a [`ScopedExecutor`] helper thread: the std
+/// default, fixed. The deepest
 /// matchers the depth bound allows take about 330 KB in release builds and 1.7 MB in debug
 /// builds (`matcher::stack_tests`).
 pub const WORKER_STACK_SIZE: usize = 2 << 20;

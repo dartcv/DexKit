@@ -89,7 +89,7 @@ pub(crate) enum CacheScope {
     ClassUsingStrings,
     /// `MethodUsingStringsKeywords`: [`super::using::UsingStrings`].
     MethodUsingStrings,
-    /// `OpCodeMatchers`: [`super::op_codes::OpCodePattern`].
+    /// `OpCodeMatchers`: [`super::op_codes::OpCodeFinder`].
     OpCodes,
     /// `UsingNumbers`: `Vec<QueryNumber>`.
     UsingNumbers,

@@ -18,117 +18,82 @@
 // <https://www.gnu.org/licenses/>.
 // <https://github.com/LuckyPray/DexKit/blob/master/LICENSE>.
 
-//! `DexItem::IsOpCodesMatched` and the wildcard `kmp::FindIndex` it runs.
+//! `DexItem::IsOpCodesMatched`.
 
 use std::borrow::Cow;
+use std::rc::Rc;
+
+use flatbuffers::Vector;
+use memchr::memmem;
 
 use super::cache::{table_key, CacheScope};
 use super::{in_count_range, MatchCtx};
 use crate::schema::{OpCodeMatchType, OpCodesMatcher};
 
-/// The op code pattern of an `OpCodesMatcher` (the `OpCodeMatchers` cache): `None` for a
-/// negative entry, the low byte of any other (`optional<uint8_t>` from `int16`), and the KMP
-/// failure table of `kmp::FindNext`.
-pub(crate) struct OpCodePattern {
-    ops: Vec<Option<u8>>,
-    next: Vec<i32>,
+/// The pattern of an `OpCodesMatcher`: `None` for a negative entry, the low byte of any other
+/// (`optional<uint8_t>` from `int16`). C++ compares an op code with it by `==`, which is false
+/// for an empty `optional`: a pattern with a wildcard never matches.
+fn pattern_op(op: i16) -> Option<u8> {
+    (op >= 0).then_some(op as u8)
 }
 
-impl OpCodePattern {
-    pub(crate) fn new(m: &OpCodesMatcher<'_>) -> Self {
-        let ops: Vec<Option<u8>> = m
-            .op_codes()
-            .into_iter()
-            .flatten()
-            .map(|op| (op >= 0).then_some(op as u8))
-            .collect();
-        let next = find_next(&ops);
-        OpCodePattern { ops, next }
-    }
+/// Whether `ops`, as long as the pattern, is the pattern.
+fn same_ops(ops: &[u8], find: Vector<'_, i16>) -> bool {
+    find.len() == ops.len()
+        && find
+            .iter()
+            .zip(ops)
+            .all(|(f, &op)| pattern_op(f) == Some(op))
 }
 
-/// `kmp::FindNext` for a pattern with wildcards, as C++ computes it: an empty `optional`
-/// at `k` lets the prefix grow.
-fn find_next(find: &[Option<u8>]) -> Vec<i32> {
-    let mut next = vec![0i32; find.len() + 1];
-    let len = find.len();
-    let mut i = 0usize;
-    let mut k: i32 = -1;
-    next[0] = -1;
-    while i < len {
-        if k == -1 || find[k as usize].is_none() || find[i] == find[k as usize] {
-            i += 1;
-            k += 1;
-            next[i] = k;
-        } else {
-            k = next[k as usize];
-        }
-    }
-    next
-}
+/// What `kmp::FindIndex` finds the pattern with, for `Contains` (the `OpCodeMatchers` cache);
+/// `None` if it has a wildcard.
+pub(crate) struct OpCodeFinder(Option<memmem::Finder<'static>>);
 
-/// `kmp::FindIndex(data, find)`: the first index at which the search ends on a full match,
-/// or -1. `data[i] == find[j]` compares a byte with an `optional<uint8_t>`, which is false
-/// for an empty one: a pattern with a wildcard never matches.
-fn find_index(data: &[u8], find: &[Option<u8>], next: &[i32]) -> i64 {
-    let (mut i, mut j) = (0usize, 0i32);
-    let find_len = find.len() as i32;
-    while i < data.len() && j < find_len {
-        if j == -1 || find[j as usize] == Some(data[i]) {
-            i += 1;
-            j += 1;
-        } else {
-            j = next[j as usize];
-        }
+impl OpCodeFinder {
+    fn new(find: Vector<'_, i16>) -> Self {
+        let ops: Option<Vec<u8>> = find.iter().map(pattern_op).collect();
+        OpCodeFinder(ops.map(|ops| memmem::Finder::new(&ops).into_owned()))
     }
-    if j == find_len {
-        i as i64 - i64::from(j)
-    } else {
-        -1
+
+    fn is_in(&self, ops: &[u8]) -> bool {
+        self.0.as_ref().is_some_and(|f| f.find(ops).is_some())
     }
 }
 
 /// `IsOpCodesMatched` on the op code sequence `ops` of a method: the size must be in
 /// `op_code_count`, and a non-empty pattern must be found under `match_type`.
-pub fn op_codes_match(ops: &[u8], m: &OpCodesMatcher<'_>) -> bool {
-    op_codes_match_with(ops, m, &OpCodePattern::new(m))
-}
-
-fn op_codes_match_with(ops: &[u8], m: &OpCodesMatcher<'_>, pattern: &OpCodePattern) -> bool {
-    let op_code_size = ops.len();
-    if !in_count_range(op_code_size, m.op_code_count()) {
+///
+/// C++ runs `kmp::FindIndex` over the method for all types but `EndWith`. Its index is 0 if the
+/// sequence starts with the pattern, and only the types with another condition look further.
+fn op_codes_match(
+    ops: &[u8],
+    m: &OpCodesMatcher<'_>,
+    finder: impl FnOnce(Vector<'_, i16>) -> Rc<OpCodeFinder>,
+) -> bool {
+    if !in_count_range(ops.len(), m.op_code_count()) {
         return false;
     }
-    if m.op_codes().is_some() {
-        let find = &pattern.ops;
-        if find.len() > op_code_size {
-            return false;
-        }
-        if !find.is_empty() {
-            let condition = if m.match_type() == OpCodeMatchType::EndWith {
-                // C++ compares the tail directly (the first occurrence need not be it).
-                find.iter()
-                    .zip(&ops[op_code_size - find.len()..])
-                    .all(|(f, &op)| *f == Some(op))
-            } else {
-                let index = find_index(ops, find, &pattern.next);
-                match m.match_type() {
-                    OpCodeMatchType::Equal => index == 0 && find.len() == op_code_size,
-                    OpCodeMatchType::StartWith => index == 0,
-                    OpCodeMatchType::Contains => index != -1,
-                    _ => false,
-                }
-            };
-            if !condition {
-                return false;
-            }
-        }
+    let Some(find) = m.op_codes() else {
+        return true;
+    };
+    if find.len() > ops.len() {
+        return false;
     }
-    true
+    if find.is_empty() {
+        return true;
+    }
+    match m.match_type() {
+        OpCodeMatchType::Equal => same_ops(ops, find),
+        OpCodeMatchType::StartWith => same_ops(&ops[..find.len()], find),
+        OpCodeMatchType::EndWith => same_ops(&ops[ops.len() - find.len()..], find),
+        OpCodeMatchType::Contains => finder(find).is_in(ops),
+        _ => false,
+    }
 }
 
-/// [`op_codes_match`] on method `method_idx` of `ctx.item` (`method_opcode_seq`, or the code
-/// itself without the `kOpSequence` table), with the pattern from the worker cache.
+/// `IsOpCodesMatched` on method `method_idx` of `ctx.item` (`method_opcode_seq`, or the code
+/// itself without the `kOpSequence` table).
 pub fn method_op_codes_match(
     ctx: &MatchCtx<'_>,
     method_idx: u32,
@@ -142,16 +107,17 @@ pub fn method_op_codes_match(
         Some(table) => Cow::Borrowed(table.get(method_idx as usize)),
         None => Cow::Owned(item.method_op_codes(method_idx)),
     };
-    let pattern = ctx
-        .cache
-        .get_or_insert(CacheScope::OpCodes, table_key(&m._tab), || {
-            OpCodePattern::new(&m)
-        });
-    op_codes_match_with(&ops, &m, &pattern)
+    op_codes_match(&ops, &m, |find| {
+        ctx.cache
+            .get_or_insert(CacheScope::OpCodes, table_key(&m._tab), || {
+                OpCodeFinder::new(find)
+            })
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::matcher::test_support::*;
     use crate::schema::*;
 
@@ -182,15 +148,102 @@ mod tests {
         })
     }
 
+    /// `kmp::FindNext` for a pattern with wildcards, as C++ computes it: an empty `optional`
+    /// at `k` lets the prefix grow.
+    fn find_next(find: &[Option<u8>]) -> Vec<i32> {
+        let mut next = vec![0i32; find.len() + 1];
+        let len = find.len();
+        let mut i = 0usize;
+        let mut k: i32 = -1;
+        next[0] = -1;
+        while i < len {
+            if k == -1 || find[k as usize].is_none() || find[i] == find[k as usize] {
+                i += 1;
+                k += 1;
+                next[i] = k;
+            } else {
+                k = next[k as usize];
+            }
+        }
+        next
+    }
+
+    /// `kmp::FindIndex(data, find)`: the first index at which the search ends on a full match,
+    /// or -1. `data[i] == find[j]` compares a byte with an `optional<uint8_t>`, which is false
+    /// for an empty one: a pattern with a wildcard never matches.
+    fn find_index(data: &[u8], find: &[Option<u8>], next: &[i32]) -> i64 {
+        let (mut i, mut j) = (0usize, 0i32);
+        let find_len = find.len() as i32;
+        while i < data.len() && j < find_len {
+            if j == -1 || find[j as usize] == Some(data[i]) {
+                i += 1;
+                j += 1;
+            } else {
+                j = next[j as usize];
+            }
+        }
+        if j == find_len {
+            i as i64 - i64::from(j)
+        } else {
+            -1
+        }
+    }
+
     #[test]
     fn kmp_like_cpp() {
-        use super::{find_index, find_next};
         let idx = |data: &[u8], find: &[Option<u8>]| find_index(data, find, &find_next(find));
         assert_eq!(idx(&[1, 2, 1, 2, 3], &[Some(1), Some(2), Some(3)]), 2);
         assert_eq!(idx(&[1, 1, 1, 2], &[Some(1), Some(1), Some(2)]), 1);
         assert_eq!(idx(&[1, 2], &[Some(2), Some(1)]), -1);
         assert_eq!(idx(&[1, 2, 3], &[Some(1), None, Some(3)]), -1);
         assert_eq!(idx(&[], &[]), 0);
+    }
+
+    /// Every pattern of up to four op codes out of two and a wildcard, on every sequence of up
+    /// to six: what C++ makes of `kmp::FindIndex`.
+    #[test]
+    fn finds_what_kmp_finds() {
+        use OpCodeMatchType as T;
+        let words = |letters: &[i16], max: usize| {
+            let mut all: Vec<Vec<i16>> = vec![vec![]];
+            let mut at = 0;
+            while at < all.len() {
+                if all[at].len() < max {
+                    for &letter in letters {
+                        let next = [&all[at][..], &[letter]].concat();
+                        all.push(next);
+                    }
+                }
+                at += 1;
+            }
+            all
+        };
+        let sequences = words(&[7, 9], 6);
+        for pattern in words(&[7, 9 + 0x100, -1], 4) {
+            for ty in [T::Equal, T::StartWith, T::EndWith, T::Contains, T(99)] {
+                let query = op_codes_query(&pattern, ty, None);
+                let m = method_of(&query).op_codes().unwrap();
+                let find: Vec<_> = pattern.iter().map(|&op| pattern_op(op)).collect();
+                for ops in &sequences {
+                    let ops: Vec<u8> = ops.iter().map(|&op| op as u8).collect();
+                    let index = find_index(&ops, &find, &find_next(&find));
+                    let want = find.is_empty()
+                        || find.len() <= ops.len()
+                            && match ty {
+                                T::Equal => index == 0 && find.len() == ops.len(),
+                                T::StartWith => index == 0,
+                                T::Contains => index != -1,
+                                T::EndWith => find
+                                    .iter()
+                                    .zip(&ops[ops.len() - find.len()..])
+                                    .all(|(f, &op)| *f == Some(op)),
+                                _ => false,
+                            };
+                    let got = op_codes_match(&ops, &m, |find| Rc::new(OpCodeFinder::new(find)));
+                    assert_eq!(got, want, "{pattern:?} {ty:?} {ops:?}");
+                }
+            }
+        }
     }
 
     #[test]

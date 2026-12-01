@@ -143,16 +143,48 @@ pub fn using_numbers_match(
         Some(table) => Cow::Borrowed(table.get(method_idx as usize)),
         None => Cow::Owned(item.method_using_number_list(method_idx)),
     };
-    if numbers.len() > using_numbers.len() {
+    numbers_match(&using_numbers, &numbers)
+}
+
+/// Whether every one of `numbers` has a literal of its own that it matches.
+fn numbers_match(literals: &[EncodeNumber], numbers: &[QueryNumber]) -> MatchResult {
+    if numbers.len() > literals.len() {
         return Ok(false);
     }
     // Nearly every method ends here: it has no literal at all for some query number.
-    let has = |m: QueryNumber| using_numbers.iter().any(|n| number_matches(n, m));
+    let has = |m: QueryNumber| literals.iter().any(|n| number_matches(n, m));
     if !numbers.iter().all(|&m| has(m)) {
         return Ok(false);
     }
-    let count = hungarian(using_numbers.len(), numbers.len(), |j, i| {
-        Ok(number_matches(&using_numbers[j], numbers[i]))
+    let count = hungarian(literals.len(), numbers.len(), |j, i| {
+        Ok(number_matches(&literals[j], numbers[i]))
     })?;
     Ok(count == numbers.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_number_needs_a_literal_of_its_own() {
+        let literals = |values: &[i32]| -> Vec<EncodeNumber> {
+            let number = |&v: &i32| EncodeNumber {
+                op: 0x14, // const
+                value: NumberLiteral::Int(v),
+            };
+            values.iter().map(number).collect()
+        };
+        let matches = |values: &[i32], numbers: &[i32]| {
+            let numbers: Vec<_> = numbers.iter().map(|&n| QueryNumber::Int(n)).collect();
+            numbers_match(&literals(values), &numbers).unwrap()
+        };
+        assert!(matches(&[5, 7], &[7]));
+        assert!(matches(&[5, 7], &[7, 5]));
+        assert!(!matches(&[5, 7], &[5, 5]));
+        assert!(matches(&[5, 7, 5], &[5, 5]));
+        assert!(!matches(&[5, 7], &[5, 8]));
+        assert!(!matches(&[5], &[5, 5]));
+        assert!(!matches(&[], &[5]));
+    }
 }

@@ -382,6 +382,15 @@ mod tests {
         // `old` is of a dropped generation: it neither reads nor writes entries.
         old.get_or_insert(CacheScope::OpCodes, a.as_ptr() as usize, || 1u8);
         assert!(cache.is_empty());
+        // Also if another query has the same buffer.
+        let of_2 = cache.bind(2, &b);
+        let of_3 = cache.bind(3, &b);
+        of_2.get_or_insert(CacheScope::OpCodes, b.as_ptr() as usize, || 1u8);
+        assert!(cache.is_empty());
+        of_3.get_or_insert(CacheScope::OpCodes, b.as_ptr() as usize, || 1u8);
+        assert_eq!(cache.len(), 1);
+        let stale = of_2.get_or_insert(CacheScope::OpCodes, b.as_ptr() as usize, || 2u8);
+        assert_eq!(*stale, 2);
         // A key outside the bound buffer is not cached either.
         let bound = cache.bind(2, &b);
         bound.get_or_insert(CacheScope::OpCodes, a.as_ptr() as usize, || 1u8);

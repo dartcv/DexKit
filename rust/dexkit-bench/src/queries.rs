@@ -134,9 +134,9 @@ struct Facts {
     methods: Vec<Ref>,
 }
 
-/// `count` of `all` that `choose` something, evenly spread: from evenly spaced positions on, the
-/// next one that does and was not chosen yet.
-fn spread<T: Copy, R>(
+/// `count` different things that `choose` makes of items of `all`, evenly spread: from evenly
+/// spaced positions on, of the next item that gives one that is not chosen yet.
+fn spread<T: Copy, R: PartialEq>(
     all: &[T],
     count: usize,
     what: &str,
@@ -149,7 +149,7 @@ fn spread<T: Copy, R>(
         let found = (0..all.len())
             .map(|i| (start + i) % all.len())
             .filter(|at| !taken.contains(at))
-            .find_map(|at| Some((at, choose(all[at])?)));
+            .find_map(|at| Some((at, choose(all[at])?)).filter(|(_, x)| !chosen.contains(x)));
         let Some((at, x)) = found else {
             return Err(format!("this APK has {k} {what}, {count} are needed"));
         };

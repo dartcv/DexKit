@@ -247,3 +247,50 @@ impl Executor for QueryExecutor {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::matcher::next_query_id;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// What `execute` does if it unwinds between two submissions: the queued jobs, which no
+    /// activation will start, are taken back and dropped, the others are dropped too, and
+    /// nothing blocks.
+    #[test]
+    fn unwinding_while_submitting_takes_the_jobs_back() {
+        struct Counted(Arc<AtomicUsize>);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let pool = SharedScheduler::new(2);
+        let exec = QueryExecutor::new(pool, next_query_id(), QueryPriority::Normal, None);
+        let (ran, dropped) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let latch = Arc::new(Latch::default());
+            let _wait = WaitForJobs {
+                exec: &exec,
+                latch: &latch,
+                activated: false,
+            };
+            let mut tasks: Vec<Task> = (0..5)
+                .map(|index| {
+                    let (ran, counted) = (ran.clone(), Counted(dropped.clone()));
+                    let job = Box::new(move || {
+                        let _counted = counted;
+                        ran.fetch_add(1, Ordering::SeqCst);
+                    });
+                    let job = ErasedJob::new(job, index, &latch);
+                    Task::new(move || job.run())
+                })
+                .collect();
+            exec.scheduler.submit_all(exec.query_id, tasks.split_off(2));
+            panic!("between two submissions");
+        }));
+        assert!(result.is_err());
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+        assert_eq!(dropped.load(Ordering::SeqCst), 5);
+    }
+}

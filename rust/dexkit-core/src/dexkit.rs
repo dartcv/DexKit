@@ -294,6 +294,10 @@ impl DexKit {
             return scheduler.clone();
         }
         let scheduler = SharedScheduler::new(threads);
+        if scheduler.worker_count() == 0 {
+            // The query runs its tasks itself; the next one tries again to start threads.
+            return scheduler;
+        }
         let old = pool.replace((threads, scheduler.clone()));
         // Dropping a pool may join its workers.
         drop(pool);

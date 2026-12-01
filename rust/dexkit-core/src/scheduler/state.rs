@@ -171,6 +171,12 @@ impl<T> SchedulerState<T> {
         self.worker_count
     }
 
+    /// Queries the state still knows.
+    #[cfg(test)]
+    pub(super) fn slot_count(&self) -> usize {
+        self.query_slots.len()
+    }
+
     /// Tasks dispatched and not finished, of every query.
     pub(super) fn total_in_flight(&self) -> usize {
         self.total_in_flight

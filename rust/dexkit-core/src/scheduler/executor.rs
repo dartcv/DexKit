@@ -272,6 +272,39 @@ mod tests {
     use crate::matcher::next_query_id;
     use std::sync::atomic::AtomicUsize;
 
+    /// While the captures of a job are dropped, its latch still counts it: whoever waits for the
+    /// latch may free what they borrow. Of a job that is run, and of one that is dropped un-run.
+    #[test]
+    fn a_job_is_counted_until_its_captures_are_gone() {
+        struct Spy {
+            latch: Arc<Latch>,
+            live_at_drop: Arc<AtomicUsize>,
+        }
+        impl Drop for Spy {
+            fn drop(&mut self) {
+                // Nothing of a job is dropped under the lock of the latch.
+                let live = self.latch.state.try_lock().map_or(99, |state| state.live);
+                self.live_at_drop.store(live, Ordering::SeqCst);
+            }
+        }
+        for run in [false, true] {
+            let latch = Arc::new(Latch::default());
+            let live_at_drop = Arc::new(AtomicUsize::new(77));
+            let spy = Spy {
+                latch: latch.clone(),
+                live_at_drop: live_at_drop.clone(),
+            };
+            let job = ErasedJob::new(Box::new(move || drop(spy)), 0, &latch);
+            assert_eq!(live_at_drop.load(Ordering::SeqCst), 77);
+            match run {
+                true => job.run(),
+                false => drop(job),
+            }
+            assert_eq!(live_at_drop.load(Ordering::SeqCst), 1, "run: {run}");
+            assert_eq!(latch.state.lock().live, 0);
+        }
+    }
+
     /// What `execute` does if it unwinds between two submissions: the queued jobs, which no
     /// activation will start, are taken back and dropped, the others are dropped too, and
     /// nothing blocks.

@@ -143,6 +143,53 @@ fn executor(pool: &Arc<SharedScheduler>, priority: QueryPriority) -> QueryExecut
     QueryExecutor::new(pool.clone(), next_query_id(), priority, None)
 }
 
+/// Two queries share 4 workers, then one ends: the other gets all 4. Its tasks wait until 4 of
+/// them run, so a worker that sleeps through the end of the other query is missed. Whether it
+/// sleeps by then is not up to the test, so it tries often.
+#[test]
+fn the_end_of_a_query_wakes_workers_for_the_other() {
+    timeboxed(|| {
+        for _ in 0..100 {
+            let pool = SharedScheduler::new(4);
+            let meeting = Meeting::new(4);
+            let ends = executor(&pool, QueryPriority::Normal);
+            let stays = executor(&pool, QueryPriority::Normal);
+            let (started, running) = channel();
+            let mut go = Vec::new();
+            let ending: Vec<TaskHandle<()>> = (0..2)
+                .map(|_| {
+                    let (release, wait) = channel::<()>();
+                    go.push(release);
+                    let started = started.clone();
+                    ends.submit(move || {
+                        started.send(()).expect("the test waits");
+                        let _ = wait.recv_timeout(LIMIT);
+                    })
+                })
+                .collect();
+            let staying: Vec<TaskHandle<()>> = (0..8)
+                .map(|_| {
+                    let meeting = meeting.clone();
+                    stays.submit(move || meeting.meet(1))
+                })
+                .collect();
+            ends.activate();
+            stays.activate();
+            for _ in 0..2 {
+                running.recv_timeout(LIMIT).expect("both run");
+            }
+            for (release, task) in go.into_iter().zip(ending) {
+                drop(release);
+                task.join();
+            }
+            for task in staying {
+                task.join();
+            }
+            assert_eq!(meeting.rounds(), vec![vec![1; 4]; 2]);
+        }
+    });
+}
+
 /// Two queries of 1,000 equal tasks on 4 threads. Each task waits until 4 tasks run, so the
 /// rounds show what runs together: always two tasks of each query. Both then end together,
 /// which is stronger than completion times within 25% of each other, and needs no clock.

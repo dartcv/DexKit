@@ -503,6 +503,32 @@ mod tests {
         assert!(!exec.should_skip());
     }
 
+    /// A dropped executor leaves no slot behind, whether it ran tasks, ran none, or had tasks
+    /// that run only now.
+    #[test]
+    fn a_dropped_executor_detaches_its_query() {
+        let pool = SharedScheduler::new(2);
+        let slots = || pool.shared.state.lock().dispatch.slot_count();
+        drop(executor(&pool));
+        assert_eq!(slots(), 0, "nothing was submitted");
+        let exec = executor(&pool);
+        assert_eq!(slots(), 1);
+        assert_eq!(run_all(&exec, vec![|| 1, || 2, || 3]), vec![1, 2, 3]);
+        drop(exec);
+        let exec = executor(&pool);
+        let handles: Vec<TaskHandle<u32>> = (0..5).map(|i| exec.submit(move || i)).collect();
+        drop(exec);
+        for (i, handle) in handles.into_iter().enumerate() {
+            assert_eq!(handle.join() as usize, i);
+        }
+        // A worker takes a task off the books after it has told its result.
+        let start = std::time::Instant::now();
+        while slots() != 0 {
+            assert!(start.elapsed() < LIMIT, "{} slots are left", slots());
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
     fn workers_are_named_and_have_the_measured_stack() {
         let pool = SharedScheduler::new(1);

@@ -176,6 +176,39 @@ fn two_queries_share_workers_fairly() {
     });
 }
 
+/// A query of tasks that take forever cannot take more than its share of the workers, though it
+/// starts first: the tasks of `long` only end once every task of `short` did.
+#[test]
+fn long_tasks_leave_workers_to_other_queries() {
+    timeboxed(|| {
+        let pool = SharedScheduler::new(4);
+        let long = executor(&pool, QueryPriority::Normal);
+        let short = executor(&pool, QueryPriority::Normal);
+        let over = Arc::new(AtomicBool::new(false));
+        let long_tasks: Vec<TaskHandle<()>> = (0..8)
+            .map(|_| {
+                let over = over.clone();
+                long.submit(move || {
+                    let start = std::time::Instant::now();
+                    while !over.load(Ordering::SeqCst) {
+                        assert!(start.elapsed() < LIMIT, "the short tasks do not run");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                })
+            })
+            .collect();
+        let short_tasks: Vec<TaskHandle<usize>> =
+            (0..100).map(|i| short.submit(move || i)).collect();
+        long.activate();
+        short.activate();
+        for (i, task) in short_tasks.into_iter().enumerate() {
+            assert_eq!(task.join(), i);
+        }
+        over.store(true, Ordering::SeqCst);
+        long_tasks.into_iter().for_each(TaskHandle::join);
+    });
+}
+
 /// The order in which one free worker of a 4 thread pool runs 6 tasks of a normal query `N`
 /// and 9 of query `P`.
 fn order_of(priority: QueryPriority) -> String {

@@ -417,6 +417,12 @@ impl DexItem {
         out.extend_from_slice(self.type_name(proto.return_type_idx));
     }
 
+    /// Number of prototypes.
+    #[inline]
+    pub(crate) fn proto_count(&self) -> usize {
+        self.base.proto_type_list.len()
+    }
+
     /// Number of type ids.
     pub fn type_count(&self) -> usize {
         self.base.type_names.len()

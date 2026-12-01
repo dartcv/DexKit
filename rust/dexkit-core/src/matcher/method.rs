@@ -30,7 +30,7 @@ use super::op_codes::method_op_codes_match;
 use super::parameters::parameters_match;
 use super::using::{callers_match, invokes_match, method_using_strings_match, using_fields_match};
 use super::MatchResult;
-use super::{has_non_empty, match_all_of, match_any_of, match_none_of, MatchCtx};
+use super::{has_non_empty, match_all_of, match_any_of, match_none_of, MatchCtx, Present};
 use crate::results::java_method_modifiers;
 use crate::schema::{AnnotationsMatcher, MethodMatcher};
 use crate::string_match::StringTest;
@@ -73,49 +73,62 @@ fn method_matches_here(ctx: &MatchCtx<'_>, method_idx: u32, m: MethodMatcher<'_>
     let Some(method) = item.method_id(method_idx) else {
         return Ok(false);
     };
-    let access_flags = item.method_access_flags(method_idx);
-    if !access_matches(java_method_modifiers(access_flags), m.modifiers())
-        || !access_matches(access_flags, m.access_flags())
+    type M<'a> = MethodMatcher<'a>;
+    let set = Present::of(&m._tab);
+    if set.any(&[M::VT_MODIFIERS, M::VT_ACCESS_FLAGS]) {
+        let access_flags = item.method_access_flags(method_idx);
+        if !access_matches(java_method_modifiers(access_flags), m.modifiers())
+            || !access_matches(access_flags, m.access_flags())
+        {
+            return Ok(false);
+        }
+    }
+    if set.has(M::VT_DECLARING_CLASS)
+        && !class_matches(ctx, u32::from(method.class_idx), m.declaring_class())?
     {
         return Ok(false);
     }
-    if !class_matches(ctx, u32::from(method.class_idx), m.declaring_class())? {
+    if set.has(M::VT_OP_CODES) && !method_op_codes_match(ctx, method_idx, m.op_codes()) {
         return Ok(false);
     }
-    if !method_op_codes_match(ctx, method_idx, m.op_codes()) {
+    if set.has(M::VT_USING_STRINGS) && !method_using_strings_match(ctx, method_idx, &m) {
         return Ok(false);
     }
-    if !method_using_strings_match(ctx, method_idx, &m) {
+    if set.has(M::VT_ANNOTATIONS) && !method_annotation_matches(ctx, method_idx, m.annotations())? {
         return Ok(false);
     }
-    if !method_annotation_matches(ctx, method_idx, m.annotations())? {
+    // A method without a prototype matches nothing.
+    if usize::from(method.proto_idx) >= item.proto_count() {
         return Ok(false);
     }
-    let Some(proto) = item.dex().try_proto(u32::from(method.proto_idx)) else {
-        return Ok(false);
-    };
-    if !proto_shorty_matches(item, proto.shorty_idx, m.proto_shorty()) {
+    if set.any(&[M::VT_PROTO_SHORTY, M::VT_RETURN_TYPE]) {
+        let Some(proto) = item.dex().try_proto(u32::from(method.proto_idx)) else {
+            return Ok(false);
+        };
+        if !proto_shorty_matches(item, proto.shorty_idx, m.proto_shorty())
+            || !class_matches(ctx, proto.return_type_idx, m.return_type())?
+        {
+            return Ok(false);
+        }
+    }
+    if set.has(M::VT_PARAMETERS) && !parameters_match(ctx, method_idx, m.parameters())? {
         return Ok(false);
     }
-    if !class_matches(ctx, proto.return_type_idx, m.return_type())? {
+    if set.has(M::VT_USING_FIELDS) && !using_fields_match(ctx, method_idx, &m)? {
         return Ok(false);
     }
-    if !parameters_match(ctx, method_idx, m.parameters())? {
+    if set.has(M::VT_INVOKING_METHODS) && !invokes_match(ctx, method_idx, m.invoking_methods())? {
         return Ok(false);
     }
-    if !using_fields_match(ctx, method_idx, &m)? {
+    if set.has(M::VT_METHOD_CALLERS) && !callers_match(ctx, method_idx, m.method_callers())? {
         return Ok(false);
     }
-    if !invokes_match(ctx, method_idx, m.invoking_methods())? {
+    if set.any(&[M::VT_USING_NUMBERS_TYPE, M::VT_USING_NUMBERS])
+        && !using_numbers_match(ctx, method_idx, &m)?
+    {
         return Ok(false);
     }
-    if !callers_match(ctx, method_idx, m.method_callers())? {
-        return Ok(false);
-    }
-    if !using_numbers_match(ctx, method_idx, &m)? {
-        return Ok(false);
-    }
-    if !has_logical_groups(&m) {
+    if !set.any(&[M::VT_ALL_OF, M::VT_ANY_OF, M::VT_NONE_OF]) || !has_logical_groups(&m) {
         return Ok(true);
     }
     if !match_all_of(m.all_of(), |x| method_matches(ctx, method_idx, Some(x)))? {

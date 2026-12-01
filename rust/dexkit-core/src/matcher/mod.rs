@@ -69,7 +69,7 @@ pub use cache::{
 #[cfg(test)]
 pub(crate) use cache::{worker_cache_len, CacheScope};
 
-use flatbuffers::{Follow, ForwardsUOffset, Vector};
+use flatbuffers::{Follow, ForwardsUOffset, Table, VOffsetT, Vector};
 use thiserror::Error;
 
 pub use crate::analyze::MAX_MATCHER_DEPTH;
@@ -391,6 +391,36 @@ impl Memo {
                 map.insert((i, j), accepts);
             }
         }
+    }
+}
+
+/// The fields a matcher has, read from its vtable in one go. A matcher asks every candidate for
+/// each of its many fields, nearly all of which it does not have.
+#[derive(Clone, Copy)]
+pub(crate) struct Present(u32);
+
+impl Present {
+    #[inline]
+    pub(crate) fn of(table: &Table<'_>) -> Self {
+        let vtable = table.vtable();
+        // The sizes of the vtable and of the table, then the place of every field or 0.
+        let fields = vtable.as_bytes().get(4..).unwrap_or(&[]);
+        let mut set = 0;
+        for (field, place) in fields.as_chunks().0.iter().take(32).enumerate() {
+            set |= u32::from(u16::from_ne_bytes(*place) != 0) << field;
+        }
+        Present(set)
+    }
+
+    /// Whether the field `vt` (a `VT_*` constant) is there.
+    #[inline]
+    pub(crate) fn has(self, vt: VOffsetT) -> bool {
+        self.0 >> ((vt - 4) / 2) & 1 != 0
+    }
+
+    #[inline]
+    pub(crate) fn any(self, fields: &[VOffsetT]) -> bool {
+        fields.iter().any(|&vt| self.has(vt))
     }
 }
 

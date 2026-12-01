@@ -64,8 +64,8 @@ impl OpCodeFinder {
 /// `IsOpCodesMatched` on the op code sequence `ops` of a method: the size must be in
 /// `op_code_count`, and a non-empty pattern must be found under `match_type`.
 ///
-/// C++ runs `kmp::FindIndex` over the method for all types but `EndWith`. Its index is 0 if the
-/// sequence starts with the pattern, and only the types with another condition look further.
+/// C++ runs `kmp::FindIndex` over the method for all types but `EndWith`. Its index is 0 exactly
+/// if the sequence starts with the pattern, so only `Contains` has to search.
 fn op_codes_match(
     ops: &[u8],
     m: &OpCodesMatcher<'_>,

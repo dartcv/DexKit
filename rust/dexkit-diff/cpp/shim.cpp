@@ -415,6 +415,74 @@ void dk_free(dk_buf *buf) {
     buf->len = 0;
 }
 
+void *dk_open_path_on(const char *path, int threads, int *error) {
+    if (error) *error = 0;
+    try {
+        auto dk = std::make_unique<dexkit::DexKit>();
+        dk->SetThreadNum(threads);
+        auto ret = dk->AddDexPath(path, threads);
+        if (ret != dexkit::Error::SUCCESS) {
+            if (error) *error = static_cast<int>(ret);
+            return nullptr;
+        }
+        return dk.release();
+    } catch (...) {
+        if (error) *error = -1;
+        return nullptr;
+    }
+}
+
+int dk_run(void *dk, int kind, const uint8_t *input, size_t len, dk_result *out) {
+    using namespace dexkit::schema;
+    *out = {nullptr, nullptr, 0};
+    auto &kit = *static_cast<dexkit::DexKit *>(dk);
+    try {
+        Builder result;
+        switch (kind) {
+            case DK_BATCH_FIND_CLASS_USING_STRINGS:
+                result = kit.BatchFindClassUsingStrings(flatbuffers::GetRoot<BatchFindClassUsingStrings>(input));
+                break;
+            case DK_BATCH_FIND_METHOD_USING_STRINGS:
+                result = kit.BatchFindMethodUsingStrings(flatbuffers::GetRoot<BatchFindMethodUsingStrings>(input));
+                break;
+            case DK_FIND_CLASS:
+                result = kit.FindClass(flatbuffers::GetRoot<FindClass>(input));
+                break;
+            case DK_FIND_METHOD:
+                result = kit.FindMethod(flatbuffers::GetRoot<FindMethod>(input));
+                break;
+            case DK_FIND_FIELD:
+                result = kit.FindField(flatbuffers::GetRoot<FindField>(input));
+                break;
+            case DK_GET_CALL_METHODS:
+            case DK_GET_INVOKE_METHODS: {
+                if (len != sizeof(int64_t)) return DK_BAD_INPUT;
+                const int64_t id = ReadI64(input);
+                result = kind == DK_GET_CALL_METHODS ? kit.GetCallMethods(id) : kit.GetInvokeMethods(id);
+                break;
+            }
+            default:
+                return DK_BAD_KIND;
+        }
+        if (result == nullptr) return DK_NULL;
+        out->data = result->GetBufferPointer();
+        out->len = result->GetSize();
+        out->owner = result.release();
+        return DK_OK;
+    } catch (...) {
+        return DK_EXCEPTION;
+    }
+}
+
+void dk_result_free(dk_result *result) {
+    delete static_cast<flatbuffers::FlatBufferBuilder *>(result->owner);
+    *result = {nullptr, nullptr, 0};
+}
+
+int dk_is_warm(void *dk) {
+    return static_cast<dexkit::DexKit *>(dk)->NeedWarmUp(UINT32_MAX) ? 0 : 1;
+}
+
 int dk_verify(int kind, const uint8_t *input, size_t len) {
     if (!IsQueryKind(kind)) {
         return DK_BAD_KIND;

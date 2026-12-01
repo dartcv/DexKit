@@ -252,6 +252,10 @@ dependencies = [
 [[package]]
 name = "dexkit-bench"
 version = "0.1.0"
+dependencies = [
+ "dexkit-core",
+ "dexkit-diff",
+]
 
 [[package]]
 name = "dexkit-core"

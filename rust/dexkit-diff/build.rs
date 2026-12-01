@@ -32,25 +32,35 @@ fn main() {
     println!("cargo:rerun-if-changed=../../Core/dexkit");
     println!("cargo:rerun-if-changed=../../Core/third_party");
 
-    // The C++ core is always built optimised: debug builds of it are far too slow for the
-    // differential and benchmark runs, and the harness only needs its results.
+    // The C++ core is always built as `:dexkit:cmakeBuild` ships it, whatever the cargo profile:
+    // debug builds of it are far too slow for the differential runs, and `dexkit-bench` compares
+    // against the shipped code. The flags are those of `dexkit/build.gradle.kts`, without the ones
+    // the `cmake` crate would add (`-ffunction-sections`, `-fdata-sections`, `-march=...`).
+    let flags = "-O3 -DNDEBUG";
     let dst = cmake::Config::new(&core)
         .profile("Release")
+        .no_default_flags(true)
+        .define("CMAKE_CXX_FLAGS_RELEASE", flags)
+        .define("CMAKE_C_FLAGS_RELEASE", flags)
         .define("DEXKIT_ENABLE_INTERNAL_METRICS", "OFF")
         .build_target("dexkit_static")
         .build();
 
     // Include paths mirror target_include_directories() in Core/CMakeLists.txt.
     let mut shim = cc::Build::new();
+    // The linker keeps one copy of an inline function or template that the shim and the core both
+    // instantiate, maybe the shim's, so the shim has the flags of the core.
     shim.cpp(true)
-        .std("c++20")
+        .no_default_flags(true)
+        .std("gnu++20")
         .file("cpp/shim.cpp")
         .define("DEXKIT_ENABLE_INTERNAL_METRICS", "0")
         // Must match the Release build of the core above: several core headers change the
         // layout of their classes under NDEBUG (e.g. compact_method_index.h), so a shim built
         // without it would disagree with the library on the layout of `DexKit`.
         .define("NDEBUG", None)
-        .opt_level(2)
+        .flag("-O3")
+        .flag("-fPIC")
         .flag_if_supported("-pthread")
         // The core headers are not warning-clean; the warnings are not ours to fix here.
         .warnings(false)

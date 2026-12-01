@@ -35,7 +35,7 @@ use std::path::PathBuf;
 
 pub use backend::{Backend, DexItemInfo, Op};
 pub use compare::{assert_same, find_mismatch, Mismatch, UNORDERED_OPS};
-pub use cpp::{cpp_analyze, cpp_verify, CppBackend, CppError};
+pub use cpp::{cpp_analyze, cpp_verify, CppBackend, CppError, CppQuery, CppResult};
 pub use normalize::Value;
 pub use rust::RustBackend;
 

@@ -135,6 +135,29 @@ int dk_init_full_cache(void *dk);
 // created one).
 void dk_threads(void *dk, uint32_t *thread_num, uint32_t *pool_threads);
 
+// ---- benchmark (dexkit-bench) ---------------------------------------------------------------
+
+// Like dk_open_path, with `threads` as the thread number of the engine and of the loading itself.
+void *dk_open_path_on(const char *path, int threads, int *error);
+
+// The result of dk_run: the finished buffer inside its builder, and the builder that owns it.
+typedef struct dk_result {
+    void *owner;
+    const uint8_t *data;
+    size_t len;
+} dk_result;
+
+// Runs an operation as the JNI bridge does and nothing else: `input` is neither copied nor
+// verified, and the result stays in its builder until dk_result_free. `input` must be aligned to 8
+// and, for a Find*/BatchFind* kind, a buffer that dk_verify accepts. Other kinds are
+// GetCallMethods and GetInvokeMethods, with one id. Returns DK_OK and fills `out`, or the status
+// of the failure (DK_NULL for a null result).
+int dk_run(void *dk, int kind, const uint8_t *input, size_t len, dk_result *out);
+void dk_result_free(dk_result *result);
+
+// Whether every table is built (nothing is left for InitFullCache). No query may be running.
+int dk_is_warm(void *dk);
+
 // Runs the C++ FlatBuffers verifier for the query root of `kind` (Find*/BatchFind* only).
 // Returns 1 when the buffer verifies, 0 when it does not, DK_BAD_KIND for any other kind.
 int dk_verify(int kind, const uint8_t *input, size_t len);

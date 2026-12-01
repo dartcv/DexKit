@@ -25,6 +25,7 @@ use std::sync::Arc;
 use dexkit_core::error::{Error, Result};
 use dexkit_core::exec::SerialExecutor;
 use dexkit_core::find::FindError;
+use dexkit_core::flags::*;
 use dexkit_core::mmap::Image;
 use dexkit_core::schema::{
     BatchFindClassUsingStrings, BatchFindMethodUsingStrings, FindClass, FindField, FindMethod,
@@ -50,6 +51,35 @@ impl RustBackend {
         Ok(Self {
             kit: Arc::new(DexKit::open(path.as_ref(), 0)?),
         })
+    }
+
+    /// Opens an APK or dex file with `threads` threads for the engine and for the loading itself.
+    pub fn open_on(path: impl AsRef<Path>, threads: u32) -> Result<Self> {
+        assert!(threads > 0, "threadNum must be > 0");
+        Ok(Self {
+            kit: Arc::new(DexKit::open(path.as_ref(), threads as usize)?),
+        })
+    }
+
+    /// Whether every table is built.
+    pub fn is_warm(&self) -> bool {
+        let aggregates = K_CALLER_METHOD | K_RW_FIELD_METHOD;
+        let flags = K_CLASS_ANNOTATION
+            | K_FIELD_ANNOTATION
+            | K_METHOD_ANNOTATION
+            | K_PARAM_ANNOTATION
+            | K_USING_STRING
+            | K_METHOD_INVOKING
+            | K_METHOD_USING_FIELD
+            | K_OP_SEQUENCE
+            | K_USING_NUMBER
+            | aggregates;
+        let built = self.kit.dex_items().iter().all(|item| {
+            !item.need_init(flags)
+                && item.cross_ready_flags() & K_CROSS_REF_IDENTITY_FLAGS
+                    == K_CROSS_REF_IDENTITY_FLAGS
+        });
+        built && self.kit.cross_ref_aggregate_flags() & aggregates == aggregates
     }
 
     /// Loads in-memory images like `nativeInitDexKitByBytesArray`.

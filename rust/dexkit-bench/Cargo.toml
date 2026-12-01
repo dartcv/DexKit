@@ -6,3 +6,5 @@ license.workspace = true
 publish = false
 
 [dependencies]
+dexkit-core = { path = "../dexkit-core" }
+dexkit-diff = { path = "../dexkit-diff" }

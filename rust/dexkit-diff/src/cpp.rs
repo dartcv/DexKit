@@ -46,6 +46,13 @@ struct DkBuf {
     len: usize,
 }
 
+#[repr(C)]
+struct DkResult {
+    owner: *mut c_void,
+    data: *const u8,
+    len: usize,
+}
+
 extern "C" {
     fn dk_create_path(path: *const c_char) -> *mut c_void;
     fn dk_open_path(path: *const c_char, error: *mut c_int) -> *mut c_void;
@@ -70,6 +77,16 @@ extern "C" {
     fn dk_set_thread_num(dk: *mut c_void, num: c_int);
     fn dk_init_full_cache(dk: *mut c_void) -> c_int;
     fn dk_threads(dk: *mut c_void, thread_num: *mut u32, pool_threads: *mut u32);
+    fn dk_open_path_on(path: *const c_char, threads: c_int, error: *mut c_int) -> *mut c_void;
+    fn dk_run(
+        dk: *mut c_void,
+        kind: c_int,
+        input: *const u8,
+        len: usize,
+        out: *mut DkResult,
+    ) -> c_int;
+    fn dk_result_free(result: *mut DkResult);
+    fn dk_is_warm(dk: *mut c_void) -> c_int;
     fn dk_verify(kind: c_int, input: *const u8, len: usize) -> c_int;
     fn dk_analyze(kind: c_int, input: *const u8, len: usize, declared: *mut DkBuf) -> u32;
 }
@@ -182,6 +199,65 @@ impl CppBackend {
         } else {
             Ok(Self { handle })
         }
+    }
+
+    /// Opens an APK or dex file with `threads` threads for the engine and for the loading itself,
+    /// and returns the `dexkit::Error` code of a failed load (`-1` when the core threw).
+    pub fn open_on(path: impl AsRef<Path>, threads: u32) -> Result<Self, i32> {
+        assert!(threads > 0, "threadNum must be > 0");
+        let Ok(c_path) = CString::new(path.as_ref().to_string_lossy().into_owned()) else {
+            return Err(-1);
+        };
+        let threads = c_int::try_from(threads).expect("thread count fits in a C int");
+        let mut error: c_int = 0;
+        // SAFETY: `c_path` is a valid NUL-terminated string that outlives the call, and `error`
+        // is a valid out parameter.
+        let handle = unsafe { dk_open_path_on(c_path.as_ptr(), threads, &mut error) };
+        if handle.is_null() {
+            Err(error)
+        } else {
+            Ok(Self { handle })
+        }
+    }
+
+    /// Runs `query` like the JNI bridge does, without copying its bytes or its result: see
+    /// `dk_run`.
+    pub fn run(&self, query: &CppQuery) -> Result<CppResult, CppError> {
+        // SAFETY: the input is aligned, and was verified when `query` was made.
+        unsafe { self.run_on(query.op, query.words.as_ptr(), query.len) }
+    }
+
+    /// Runs the getter `op` (`GetCallMethods` or `GetInvokeMethods`) like [`CppBackend::run`].
+    pub fn run_id(&self, op: Op, id: i64) -> Result<CppResult, CppError> {
+        if !matches!(op, Op::GetCallMethods | Op::GetInvokeMethods) {
+            return Err(CppError::BadKind);
+        }
+        let word = id as u64;
+        // SAFETY: `word` is the aligned id, and these getters take nothing else.
+        unsafe { self.run_on(op, &word, 8) }
+    }
+
+    /// # Safety
+    /// `words` must hold `len` bytes of valid input for `op` (see `dk_run`).
+    unsafe fn run_on(&self, op: Op, words: *const u64, len: usize) -> Result<CppResult, CppError> {
+        let mut out = DkResult {
+            owner: std::ptr::null_mut(),
+            data: std::ptr::null(),
+            len: 0,
+        };
+        // SAFETY: `handle` is live, the input is valid as the caller says, and `out` is a valid
+        // out parameter that the shim initialises.
+        let status = unsafe { dk_run(self.handle, op.kind(), words.cast(), len, &mut out) };
+        match status {
+            DK_OK => Ok(CppResult(out)),
+            other => Err(status_to_error(other)),
+        }
+    }
+
+    /// Whether every table is built. Needs exclusive access, as no query may be running.
+    pub fn is_warm(&mut self) -> bool {
+        // SAFETY: `handle` is live and nothing else uses the engine.
+        unsafe { dk_is_warm(self.handle) == 1 }
     }
 
     /// `DexKit::ExportDexFile`: the `dexkit::Error` code of a failure (`-1` when the core threw).
@@ -300,6 +376,58 @@ impl Drop for CppBackend {
     fn drop(&mut self) {
         // SAFETY: `handle` came from `dk_create_path` and is released exactly once.
         unsafe { dk_release(self.handle) };
+    }
+}
+
+/// A query for [`CppBackend::run`], aligned like a FlatBuffers query and already verified.
+pub struct CppQuery {
+    op: Op,
+    /// The input, filled up with zeros to whole words.
+    words: Box<[u64]>,
+    len: usize,
+}
+
+impl CppQuery {
+    /// `None` when `op` is no query or `input` does not verify.
+    pub fn new(op: Op, input: &[u8]) -> Option<CppQuery> {
+        let valid = cpp_verify(op, input) == Some(true);
+        let words = input.chunks(8).map(|chunk| {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            u64::from_ne_bytes(word)
+        });
+        valid.then(|| CppQuery {
+            op,
+            words: words.collect(),
+            len: input.len(),
+        })
+    }
+
+    pub fn op(&self) -> Op {
+        self.op
+    }
+
+    /// The input.
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: `words` holds at least `len` initialised bytes, and a `u8` has no alignment.
+        unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast(), self.len) }
+    }
+}
+
+/// A result of [`CppBackend::run`], still in its FlatBuffers builder.
+pub struct CppResult(DkResult);
+
+impl CppResult {
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: the builder that owns these initialised bytes is freed by `Drop` only.
+        unsafe { std::slice::from_raw_parts(self.0.data, self.0.len) }
+    }
+}
+
+impl Drop for CppResult {
+    fn drop(&mut self) {
+        // SAFETY: filled by `dk_run` and freed exactly once.
+        unsafe { dk_result_free(&mut self.0) };
     }
 }
 

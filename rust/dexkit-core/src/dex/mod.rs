@@ -78,6 +78,27 @@ impl DexLayout {
         &self.header
     }
 
+    /// The dex view of `bytes`, the buffer the dex was parsed from.
+    #[inline]
+    pub(crate) fn view<'a>(&self, bytes: &'a [u8]) -> &'a [u8] {
+        bytes
+            .get(self.base..self.base.saturating_add(self.len))
+            .unwrap_or(&[])
+    }
+
+    /// [`DexFile::try_method`] of the dex with view `data`.
+    #[inline]
+    pub(crate) fn method(&self, data: &[u8], idx: u32) -> Option<MethodId> {
+        let h = &self.header;
+        MethodId::read(item(
+            data,
+            h.method_ids_off,
+            h.method_ids_size,
+            MethodId::SIZE,
+            idx,
+        )?)
+    }
+
     /// Offset of this dex's header inside the buffer it was parsed from.
     pub fn header_offset(&self) -> usize {
         self.base + self.header.container_off() as usize
@@ -90,6 +111,17 @@ pub struct DexFile<'a> {
     /// The dex view: all offsets in the file are relative to its start.
     data: &'a [u8],
     layout: DexLayout,
+}
+
+/// Bytes of item `idx` of a section of `data`, or `None` if `idx` is outside the declared count
+/// or the buffer.
+#[inline]
+fn item(data: &[u8], off: u32, count: u32, item_size: usize, idx: u32) -> Option<&[u8]> {
+    if idx >= count {
+        return None;
+    }
+    let start = (off as usize).checked_add((idx as usize).checked_mul(item_size)?)?;
+    data.get(start..start.checked_add(item_size)?)
 }
 
 fn invalid<T>() -> Result<T> {
@@ -243,11 +275,12 @@ impl<'a> DexFile<'a> {
     /// `bytes` must be the buffer `layout` was parsed from. This is safe even
     /// if it is not: the view is re-sliced with a bounds check and every
     /// accessor checks its indices, so mismatched bytes give empty results.
+    #[inline]
     pub fn from_layout(bytes: &'a [u8], layout: DexLayout) -> DexFile<'a> {
-        let data = bytes
-            .get(layout.base..layout.base.saturating_add(layout.len))
-            .unwrap_or(&[]);
-        DexFile { data, layout }
+        DexFile {
+            data: layout.view(bytes),
+            layout,
+        }
     }
 
     pub fn header(&self) -> &Header {
@@ -282,12 +315,9 @@ impl<'a> DexFile<'a> {
 
     /// Bytes of item `idx` of a section, or `None` if `idx` is outside the
     /// declared count or the buffer.
+    #[inline]
     fn item(&self, off: u32, count: u32, item_size: usize, idx: u32) -> Option<&'a [u8]> {
-        if idx >= count {
-            return None;
-        }
-        let start = (off as usize).checked_add((idx as usize).checked_mul(item_size)?)?;
-        self.data.get(start..start.checked_add(item_size)?)
+        item(self.data, off, count, item_size, idx)
     }
 
     /// Raw MUTF-8 bytes of string `idx` (without the terminating NUL), or
@@ -346,8 +376,7 @@ impl<'a> DexFile<'a> {
     }
 
     pub fn try_method(&self, idx: u32) -> Option<MethodId> {
-        let h = &self.layout.header;
-        MethodId::read(self.item(h.method_ids_off, h.method_ids_size, MethodId::SIZE, idx)?)
+        self.layout.method(self.data, idx)
     }
 
     /// Proto `idx`; [`ProtoId::INVALID`] (all fields `NO_INDEX`) when out of range.

@@ -280,9 +280,9 @@ impl<'q> Cx<'q> {
 }
 
 impl Scope<'_> {
-    /// The package filter on the declaring type `desc`.
-    fn packages_ok(&self, desc: &[u8]) -> bool {
-        self.cx.packages.accepts(desc)
+    /// The package filter on the declaring type `type_idx` of `item`.
+    fn packages_ok(&self, item: &DexItem, type_idx: u32) -> bool {
+        !self.cx.has_packages() || self.cx.packages.accepts(item.type_name(type_idx))
     }
 
     fn class_ok(&self, type_idx: u32) -> bool {
@@ -358,21 +358,16 @@ fn declares_all(item: &DexItem, names: &[String]) -> bool {
     })
 }
 
-/// The candidates of the root string plan and the context matching with them.
-fn root_context<'q>(
-    base: MatchCtx<'q>,
+/// What the candidates of the root string plan prove, if anything.
+fn root_strings<'q>(
     item: &'q DexItem,
     matchers: Option<Vector<'q, ForwardsUOffset<StringMatcher<'q>>>>,
     classes: bool,
     plan: &QueryPlan,
     candidates: Option<&'q crate::index::inverted_string::Bits>,
-) -> MatchCtx<'q> {
-    match (candidates, matchers) {
-        (Some(hits), Some(matchers)) if plan.proves_all_strings => {
-            base.with_root_strings(RootStrings::new(item, matchers, classes, hits))
-        }
-        _ => base,
-    }
+) -> Option<RootStrings<'q>> {
+    let proven = candidates.filter(|_| plan.proves_all_strings)?;
+    Some(RootStrings::new(item, matchers?, classes, proven))
 }
 
 // ---- classes ---------------------------------------------------------------------------------
@@ -392,7 +387,7 @@ fn class_batch(
     let cx = s.cx;
     let defs = item.dex().class_defs();
     let type_of = |i: usize| defs.get(i).map(|d| d.class_idx);
-    let in_scope = |t: u32| s.class_ok(t) && s.packages_ok(item.type_name(t));
+    let in_scope = |t: u32| s.class_ok(t) && s.packages_ok(item, t);
     let using_strings = m.and_then(|m| m.using_strings());
 
     let filter_strings =
@@ -431,9 +426,12 @@ fn class_batch(
         _ => None,
     };
 
+    let proven = root_strings(item, using_strings, true, &plan, candidates.as_ref());
     with_worker_cache(cx.query_id, cx.buf, |cache| {
-        let base = MatchCtx::new(cx.dexes, item, cache);
-        let ctx = root_context(base, item, using_strings, true, &plan, candidates.as_ref());
+        let mut ctx = MatchCtx::new(cx.dexes, item, cache);
+        if let Some(proven) = &proven {
+            ctx = ctx.with_root_strings(proven);
+        }
         let mut found = Vec::new();
         let mut try_match = |i: u32| -> Result<bool, MatchError> {
             let Some(t) = type_of(i as usize) else {
@@ -484,7 +482,7 @@ fn class_declared(
 ) -> Result<Vec<u32>, MatchError> {
     let cx = s.cx;
     if !s.class_ok(type_idx)
-        || !s.packages_ok(item.type_name(type_idx))
+        || !s.packages_ok(item, type_idx)
         || !cx.strings_may_match(|p| p.may_match_class(item, type_idx))
     {
         return Ok(Vec::new());
@@ -503,13 +501,13 @@ fn class_declared(
 /// The `in_scope` of `DexItem::FindMethod`: declared here, in the class and method sets and
 /// in the packages.
 fn method_in_scope(s: &Scope<'_>, item: &DexItem, idx: u32) -> bool {
-    let Some(method) = item.dex().try_method(idx) else {
+    let Some(method) = item.method_id(idx) else {
         return false;
     };
     let class = u32::from(method.class_idx);
     item.is_type_defined(class)
         && s.class_ok(class)
-        && s.packages_ok(item.type_name(class))
+        && s.packages_ok(item, class)
         && s.member_ok(idx)
 }
 
@@ -574,9 +572,12 @@ fn method_batch(
         _ => None,
     };
 
+    let proven = root_strings(item, using_strings, false, &plan, candidates.as_ref());
     with_worker_cache(cx.query_id, cx.buf, |cache| {
-        let base = MatchCtx::new(cx.dexes, item, cache);
-        let ctx = root_context(base, item, using_strings, false, &plan, candidates.as_ref());
+        let mut ctx = MatchCtx::new(cx.dexes, item, cache);
+        if let Some(proven) = &proven {
+            ctx = ctx.with_root_strings(proven);
+        }
         let mut found = Vec::new();
         let mut try_match = |id: u32| -> Result<bool, MatchError> {
             if !method_in_scope(&s, item, id)
@@ -629,7 +630,7 @@ fn method_declared(
             let Some(method) = dex.try_method(id) else {
                 return Ok(false);
             };
-            if !s.packages_ok(item.type_name(u32::from(method.class_idx)))
+            if !s.packages_ok(item, u32::from(method.class_idx))
                 || !cx.strings_may_match(|p| p.may_match_method(item, id))
                 || !method_matches(&ctx, id, m)?
             {
@@ -649,7 +650,7 @@ fn method_declared(
 /// The scope checks of `DexItem::FindField` before `in_fields`: declared here, in the class
 /// set and in the packages.
 fn field_owner_ok(s: &Scope<'_>, item: &DexItem, class: u32) -> bool {
-    item.is_type_defined(class) && s.class_ok(class) && s.packages_ok(item.type_name(class))
+    item.is_type_defined(class) && s.class_ok(class) && s.packages_ok(item, class)
 }
 
 /// `DexItem::FindField(..., start, end, ...)`: the field ids `start..end`.
@@ -705,9 +706,7 @@ fn field_declared(
             let Some(field) = dex.try_field(id) else {
                 return Ok(false);
             };
-            if !s.packages_ok(item.type_name(u32::from(field.class_idx)))
-                || !field_matches(&ctx, id, m)?
-            {
+            if !s.packages_ok(item, u32::from(field.class_idx)) || !field_matches(&ctx, id, m)? {
                 return Ok(false);
             }
             found.push(id);

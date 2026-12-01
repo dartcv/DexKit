@@ -37,7 +37,7 @@ use crate::schema::{
     MatchType, MethodMatcher, MethodsMatcher, StringMatchType, StringMatcher, UsingFieldMatcher,
     UsingType,
 };
-use crate::string_match::{normalize_similar_regex, StringPredicate};
+use crate::string_match::{normalize_similar_regex, StringPredicate, StringTest};
 use crate::DexItem;
 
 // ---- using_strings -----------------------------------------------------------------------
@@ -265,9 +265,13 @@ pub fn invokes_match(
         .item
         .method_invokings()
         .map_or(&[][..], |t| t.get(method_idx as usize));
-    methods_list_match(invoking.len(), &m, |j, matcher| {
-        method_matches(ctx, u32::from(invoking[j]), Some(matcher))
-    })
+    methods_list_match(
+        ctx,
+        invoking.len(),
+        &m,
+        |j, name| ctx.item.method_name_matches(u32::from(invoking[j]), name),
+        |j, matcher| method_matches(ctx, u32::from(invoking[j]), Some(matcher)),
+    )
 }
 
 /// `IsCallMethodsMatched`: over the `(dex, method)` callers of the method (the aggregated
@@ -294,7 +298,11 @@ pub(crate) fn method_refs_match(
     refs: &[MethodReference],
     m: MethodsMatcher<'_>,
 ) -> MatchResult {
-    methods_list_match(refs.len(), &m, |j, matcher| {
+    let named = |j: usize, name: &StringTest<'_>| {
+        let item = ctx.dexes.dex_item(refs[j].dex);
+        item.is_some_and(|item| item.method_name_matches(refs[j].idx, name))
+    };
+    methods_list_match(ctx, refs.len(), &m, named, |j, matcher| {
         method_ref_matches(ctx, refs[j], matcher)
     })
 }
@@ -314,10 +322,14 @@ fn method_ref_matches(ctx: &MatchCtx<'_>, r: MethodReference, m: MethodMatcher<'
 /// The `MethodsMatcher` body the four method lists share: the size must be in
 /// `method_count`, and every method matcher needs a distinct target it accepts (all of them
 /// for `Equal`). A single matcher takes the first target it accepts (the C++ one-row fast
-/// path, which `IsFieldGet/PutMethodsMatched` lack but which gives the solver's answer).
+/// path, which `IsFieldGet/PutMethodsMatched` lack but which gives the solver's answer), and
+/// its name is read once for all of them: `named` is the check of the name that `judge` begins
+/// with.
 fn methods_list_match(
+    ctx: &MatchCtx<'_>,
     targets: usize,
     m: &MethodsMatcher<'_>,
+    named: impl Fn(usize, &StringTest<'_>) -> bool,
     mut judge: impl FnMut(usize, MethodMatcher<'_>) -> MatchResult,
 ) -> MatchResult {
     if !in_count_range(targets, m.method_count()) {
@@ -329,8 +341,11 @@ fn methods_list_match(
         }
         if matchers.len() == 1 {
             let required = matchers.get(0);
+            let name = StringTest::new(required.method_name().as_ref());
+            // At the depth limit `judge` fails, whatever the name.
+            ctx.nested()?;
             for j in 0..targets {
-                if judge(j, required)? {
+                if named(j, &name) && judge(j, required)? {
                     return Ok(m.match_type() != MatchType::Equal || targets == 1);
                 }
             }

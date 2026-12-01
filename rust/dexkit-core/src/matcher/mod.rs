@@ -88,7 +88,7 @@ pub struct MatchCtx<'q> {
     /// Nesting level of the matcher being evaluated.
     depth: u32,
     /// The proven root `using_strings` outcome of the find task running, if any.
-    root_strings: Option<RootStrings<'q>>,
+    root_strings: Option<&'q RootStrings<'q>>,
 }
 
 /// `inverted_string::MatchScope` with its `hits`: a find task proved, through the inverted
@@ -138,7 +138,7 @@ impl<'q> MatchCtx<'q> {
     }
 
     /// This context with the root `using_strings` outcome `scope` (a `MatchScope` with hits).
-    pub fn with_root_strings(self, scope: RootStrings<'q>) -> Self {
+    pub fn with_root_strings(self, scope: &'q RootStrings<'q>) -> Self {
         MatchCtx {
             root_strings: Some(scope),
             ..self
@@ -271,6 +271,15 @@ pub(crate) fn hungarian(
     mut judge: impl FnMut(usize, usize) -> MatchResult,
 ) -> Result<usize, MatchError> {
     if matchers > targets || matchers == 0 || targets == 0 {
+        return Ok(0);
+    }
+    // The search below for one matcher, which takes the first target it accepts.
+    if matchers == 1 {
+        for j in 0..targets {
+            if judge(j, 0)? {
+                return Ok(1);
+            }
+        }
         return Ok(0);
     }
     let mut memo = Memo::new(matchers, targets);
@@ -485,6 +494,32 @@ mod hungarian_tests {
         dense.set(3, 2, false);
         assert_eq!(dense.get(3, 2), Some(false));
         assert_eq!(dense.get(2, 3), None);
+    }
+
+    /// Every way up to three matchers can accept four targets: a matching is found if there is
+    /// one, and no pair is judged twice.
+    #[test]
+    fn finds_every_matching() {
+        fn exists(rows: &[u32], taken: u32) -> bool {
+            let Some((row, rest)) = rows.split_first() else {
+                return true;
+            };
+            (0..4).any(|j| (row & !taken) >> j & 1 != 0 && exists(rest, taken | 1 << j))
+        }
+        for matchers in 1..=3 {
+            for bits in 0..1u32 << (4 * matchers) {
+                let rows: Vec<u32> = (0..matchers).map(|i| bits >> (4 * i) & 15).collect();
+                for targets in [4, 5] {
+                    let mut judged = std::collections::HashSet::new();
+                    let count = hungarian(targets, matchers, |j, i| {
+                        assert!(judged.insert((j, i)), "judged twice");
+                        Ok(j < 4 && rows[i] >> j & 1 != 0)
+                    });
+                    let want = if exists(&rows, 0) { matchers } else { 0 };
+                    assert_eq!(count.unwrap(), want, "{rows:?} of {targets}");
+                }
+            }
+        }
     }
 
     #[test]

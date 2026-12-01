@@ -33,7 +33,7 @@ use super::MatchResult;
 use super::{has_non_empty, match_all_of, match_any_of, match_none_of, MatchCtx};
 use crate::results::java_method_modifiers;
 use crate::schema::{AnnotationsMatcher, MethodMatcher};
-use crate::string_match::string_matches_opt;
+use crate::string_match::StringTest;
 use crate::DexItem;
 
 /// `HasLogicalGroups(MethodMatcher)`.
@@ -52,6 +52,12 @@ pub fn method_matches(
         return Ok(true);
     };
     let ctx = ctx.nested()?;
+    // The name first, as C++: it rejects most methods. A method is only bound to a definition
+    // of its own name (`HasSameMethodIdentity`), so the dex at hand can tell.
+    let name = StringTest::new(m.method_name().as_ref());
+    if !ctx.item.method_name_matches(method_idx, &name) {
+        return Ok(false);
+    }
     if let Some((dex_id, idx)) = ctx.item.method_cross_info(method_idx) {
         if let Some(declared) = ctx.dexes.dex_item(dex_id) {
             // The definition is not bound again there; the redirect takes no extra level.
@@ -61,16 +67,12 @@ pub fn method_matches(
     method_matches_here(&ctx, method_idx, m)
 }
 
-/// The body of `IsMethodMatched` after the cross-dex redirect.
+/// The body of `IsMethodMatched` after the name and the cross-dex redirect.
 fn method_matches_here(ctx: &MatchCtx<'_>, method_idx: u32, m: MethodMatcher<'_>) -> MatchResult {
     let item = ctx.item;
-    let dex = item.dex();
-    let Some(method) = dex.try_method(method_idx) else {
+    let Some(method) = item.method_id(method_idx) else {
         return Ok(false);
     };
-    if !string_matches_opt(item.string(method.name_idx), m.method_name().as_ref()) {
-        return Ok(false);
-    }
     let access_flags = item.method_access_flags(method_idx);
     if !access_matches(java_method_modifiers(access_flags), m.modifiers())
         || !access_matches(access_flags, m.access_flags())
@@ -89,7 +91,7 @@ fn method_matches_here(ctx: &MatchCtx<'_>, method_idx: u32, m: MethodMatcher<'_>
     if !method_annotation_matches(ctx, method_idx, m.annotations())? {
         return Ok(false);
     }
-    let Some(proto) = dex.try_proto(u32::from(method.proto_idx)) else {
+    let Some(proto) = item.dex().try_proto(u32::from(method.proto_idx)) else {
         return Ok(false);
     };
     if !proto_shorty_matches(item, proto.shorty_idx, m.proto_shorty()) {

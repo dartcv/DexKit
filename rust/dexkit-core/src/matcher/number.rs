@@ -146,6 +146,11 @@ pub fn using_numbers_match(
     if numbers.len() > using_numbers.len() {
         return Ok(false);
     }
+    // Nearly every method ends here: it has no literal at all for some query number.
+    let has = |m: QueryNumber| using_numbers.iter().any(|n| number_matches(n, m));
+    if !numbers.iter().all(|&m| has(m)) {
+        return Ok(false);
+    }
     let count = hungarian(using_numbers.len(), numbers.len(), |j, i| {
         Ok(number_matches(&using_numbers[j], numbers[i]))
     })?;

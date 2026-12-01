@@ -56,6 +56,7 @@ use crate::index::{
 };
 use crate::mmap::Image;
 use crate::schema::{RetentionPolicyType, TargetElementType};
+use crate::string_match::StringTest;
 
 mod strings;
 pub use strings::InvertedStrings;
@@ -307,6 +308,7 @@ impl DexItem {
     }
 
     /// The parsed dex, borrowing this item's image.
+    #[inline]
     pub fn dex(&self) -> DexFile<'_> {
         DexFile::from_layout(self.image.bytes(), self.layout)
     }
@@ -357,10 +359,10 @@ impl DexItem {
 
     // ---- base tables -----------------------------------------------------
 
+    #[inline]
     fn span(&self, s: StrSpan) -> &[u8] {
         let start = s.off as usize;
-        self.dex()
-            .bytes()
+        self.data()
             .get(start..start + s.len as usize)
             .unwrap_or(&[])
     }
@@ -575,6 +577,28 @@ impl DexItem {
             .get(idx as usize)
             .copied()
             .unwrap_or(0)
+    }
+
+    /// Whether the name of method `idx` passes `test`; a test that accepts every name is not
+    /// asked whether there is such a method.
+    #[inline]
+    pub(crate) fn method_name_matches(&self, idx: u32, test: &StringTest<'_>) -> bool {
+        test.is_any()
+            || self
+                .method_id(idx)
+                .is_some_and(|m| test.matches(self.string(m.name_idx)))
+    }
+
+    /// `method_ids[idx]`.
+    #[inline]
+    pub(crate) fn method_id(&self, idx: u32) -> Option<MethodId> {
+        self.layout.method(self.data(), idx)
+    }
+
+    /// The dex view: what [`DexItem::dex`] makes a `DexFile` of.
+    #[inline]
+    fn data(&self) -> &[u8] {
+        self.layout.view(self.image.bytes())
     }
 
     /// The code of method `idx`, if it has one that fits the file.

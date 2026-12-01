@@ -145,6 +145,7 @@ fn equals(hay: &[u8], pat: &[u8], ignore_case: bool) -> bool {
 }
 
 /// Matches one haystack against an already normalized pattern.
+#[inline]
 fn matches_kind(hay: &[u8], pat: &[u8], kind: Kind, ignore_case: bool) -> bool {
     match kind {
         Kind::Always => true,
@@ -159,17 +160,54 @@ fn matches_kind(hay: &[u8], pat: &[u8], kind: Kind, ignore_case: bool) -> bool {
 
 /// `IsStringMatchedAtomic`: whether `hay` satisfies `m`. A matcher without a value accepts
 /// every string; a match type outside the schema enum accepts none.
+#[inline]
 pub fn string_matches(hay: &[u8], m: &StringMatcher<'_>) -> bool {
-    let Some(value) = m.value() else {
-        return true;
-    };
-    let (pattern, ty) = normalize_similar_regex(value.as_bytes(), m.match_type());
-    matches_kind(hay, pattern, kind_of(ty), m.ignore_case())
+    StringTest::new(Some(m)).matches(hay)
 }
 
 /// `DexItem::IsStringMatched`: a null matcher accepts every string.
 pub fn string_matches_opt(hay: &[u8], m: Option<&StringMatcher<'_>>) -> bool {
     m.is_none_or(|m| string_matches(hay, m))
+}
+
+/// A `StringMatcher` read from the query, to match a few haystacks: cheaper to make than a
+/// [`StringPredicate`].
+#[derive(Clone, Copy)]
+pub(crate) struct StringTest<'a> {
+    pattern: &'a [u8],
+    kind: Kind,
+    ignore_case: bool,
+}
+
+impl<'a> StringTest<'a> {
+    /// The semantics of [`string_matches_opt`].
+    #[inline]
+    pub(crate) fn new(m: Option<&StringMatcher<'a>>) -> Self {
+        let Some((m, value)) = m.and_then(|m| Some((m, m.value()?))) else {
+            return StringTest {
+                pattern: &[],
+                kind: Kind::Always,
+                ignore_case: false,
+            };
+        };
+        let (pattern, ty) = normalize_similar_regex(value.as_bytes(), m.match_type());
+        StringTest {
+            pattern,
+            kind: kind_of(ty),
+            ignore_case: m.ignore_case(),
+        }
+    }
+
+    /// Whether it accepts every string, so that there is no need to look at one.
+    #[inline]
+    pub(crate) fn is_any(&self) -> bool {
+        self.kind == Kind::Always
+    }
+
+    #[inline]
+    pub(crate) fn matches(&self, hay: &[u8]) -> bool {
+        matches_kind(hay, self.pattern, self.kind, self.ignore_case)
+    }
 }
 
 /// A matcher prepared once for many haystacks: the pattern is normalized and, for a

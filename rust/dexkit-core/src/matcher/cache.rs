@@ -109,13 +109,63 @@ struct Binding {
     end: usize,
 }
 
+/// Cached values by scope and table address. A query has few of them, and a matcher asks for
+/// one per candidate: the first ones are found by comparing, without a hash.
+#[derive(Default)]
+struct Entries {
+    few: Vec<(usize, CacheScope, Rc<dyn Any>)>,
+    many: hashbrown::HashMap<(CacheScope, usize), Rc<dyn Any>>,
+}
+
+impl Entries {
+    /// How many are found by comparing.
+    const FEW: usize = 8;
+
+    #[inline]
+    fn get(&self, scope: CacheScope, key: usize) -> Option<&Rc<dyn Any>> {
+        for (k, s, value) in &self.few {
+            if *k == key && *s == scope {
+                return Some(value);
+            }
+        }
+        match self.many.is_empty() {
+            true => None,
+            false => self.many.get(&(scope, key)),
+        }
+    }
+
+    /// Inserts or replaces.
+    fn insert(&mut self, scope: CacheScope, key: usize, value: Rc<dyn Any>) {
+        let known = self
+            .few
+            .iter_mut()
+            .find(|(k, s, _)| (*k, *s) == (key, scope));
+        if let Some(entry) = known {
+            entry.2 = value;
+        } else if self.few.len() < Self::FEW && !self.many.contains_key(&(scope, key)) {
+            self.few.push((key, scope, value));
+        } else {
+            self.many.insert((scope, key), value);
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.few.len() + self.many.len()
+    }
+
+    fn clear(&mut self) {
+        self.few.clear();
+        self.many.clear();
+    }
+}
+
 /// Per-worker matcher scratch space; see the module docs. Not `Sync`: each worker owns one.
 #[derive(Default)]
 pub struct WorkerCache {
     binding: Cell<Binding>,
     /// Bumped on every reset; a [`BoundCache`] of another generation bypasses the entries.
     generation: Cell<u64>,
-    entries: RefCell<hashbrown::HashMap<(CacheScope, usize), Rc<dyn Any>>>,
+    entries: RefCell<Entries>,
 }
 
 impl std::fmt::Debug for WorkerCache {
@@ -148,8 +198,6 @@ impl WorkerCache {
         BoundCache {
             cache: Some(self),
             generation: self.generation.get(),
-            begin: binding.begin,
-            end: binding.end,
         }
     }
 
@@ -175,8 +223,6 @@ impl WorkerCache {
 pub struct BoundCache<'b> {
     cache: Option<&'b WorkerCache>,
     generation: u64,
-    begin: usize,
-    end: usize,
 }
 
 impl std::fmt::Debug for BoundCache<'_> {
@@ -194,8 +240,6 @@ impl BoundCache<'static> {
         BoundCache {
             cache: None,
             generation: 0,
-            begin: 0,
-            end: 0,
         }
     }
 }
@@ -205,8 +249,9 @@ impl BoundCache<'_> {
     /// bound buffer.
     fn usable(&self, key: usize) -> Option<&WorkerCache> {
         let cache = self.cache?;
-        (cache.generation.get() == self.generation && (self.begin..self.end).contains(&key))
-            .then_some(cache)
+        // Every binding is of a generation of its own, so this is the binding `self` is of.
+        let Binding { begin, end, .. } = cache.binding.get();
+        (cache.generation.get() == self.generation && (begin..end).contains(&key)).then_some(cache)
     }
 
     /// The value cached under `(scope, key)`, built by `build` on a miss. An error of `build`
@@ -220,7 +265,7 @@ impl BoundCache<'_> {
         let Some(cache) = self.usable(key) else {
             return build().map(Rc::new);
         };
-        let hit = cache.entries.borrow().get(&(scope, key)).cloned();
+        let hit = cache.entries.borrow().get(scope, key).cloned();
         if let Some(value) = hit.and_then(|v| v.downcast::<T>().ok()) {
             return Ok(value);
         }
@@ -230,7 +275,7 @@ impl BoundCache<'_> {
             cache
                 .entries
                 .borrow_mut()
-                .insert((scope, key), value.clone() as Rc<dyn Any>);
+                .insert(scope, key, value.clone() as Rc<dyn Any>);
         }
         Ok(value)
     }

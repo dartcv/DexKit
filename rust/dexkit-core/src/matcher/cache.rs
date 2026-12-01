@@ -53,7 +53,7 @@
 //! 1. Take one id per find or batch call: `let id = next_query_id();`.
 //! 2. Inside each job (on whatever thread runs it), get the thread's cache bound to that id
 //!    and the call's query buffer: `with_worker_cache(id, query_bytes, |cache| { let ctx =
-//!    MatchCtx::new(kit, item, cache); ... })`.
+//!    MatchCtx::new(dexes, item, cache); ... })`.
 //! 3. On the caller thread, hold a [`WorkerCacheGuard`] (`let _g = WorkerCacheGuard::new();`)
 //!    for the call, so the caller's entries are dropped when it returns or unwinds.
 //!

@@ -1145,13 +1145,14 @@ fn run(name: &str, path: std::path::PathBuf) {
     let mut stats: BTreeMap<&str, (usize, usize, usize, usize)> = BTreeMap::new();
     let mut examples = Vec::new();
     let mut oracle_checked = 0usize;
+    let dexes = kit.dexes();
     for m in &matchers {
         let query_id = next_query_id();
         let root = flatbuffers::root::<FindClass>(&m.query).expect("verifies");
         let am = root.matcher().unwrap().annotations();
         for (&(dex, owner), idxs) in &by_owner {
             let item = &items[dex];
-            let ctx = MatchCtx::new(kit, item, cache.bind(query_id, &m.query));
+            let ctx = MatchCtx::new(&dexes, item, cache.bind(query_id, &m.query));
             let want = cpp_match_annotations(&cpp, dex, owner, idxs, &m.query).unwrap();
             let entry = stats.entry(m.category).or_default();
             for (k, &idx) in idxs.iter().enumerate() {

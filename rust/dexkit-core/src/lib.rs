@@ -46,4 +46,4 @@ pub mod zip;
 
 pub use admission::AdmissionState;
 pub use dex_item::DexItem;
-pub use dexkit::{DexKit, QueryGuard, WarmUpHook};
+pub use dexkit::{DexKit, Dexes, QueryGuard, WarmUpHook};

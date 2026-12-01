@@ -305,8 +305,8 @@ fn method_ref_matches(ctx: &MatchCtx<'_>, r: MethodReference, m: MethodMatcher<'
     if r.dex == ctx.item.id() {
         return method_matches(ctx, r.idx, Some(m));
     }
-    match ctx.kit.dex_item(r.dex) {
-        Some(item) => method_matches(&ctx.on(&item), r.idx, Some(m)),
+    match ctx.dexes.dex_item(r.dex) {
+        Some(item) => method_matches(&ctx.on(item), r.idx, Some(m)),
         None => Ok(false),
     }
 }

@@ -41,7 +41,7 @@ use crate::dex::annotations::AnnotationSetRefList;
 use crate::dex::leb::read_uleb128;
 use crate::dex::{AnnotationSet, NO_INDEX};
 use crate::dex_item::DexItem;
-use crate::dexkit::{DexKit, QueryGuard};
+use crate::dexkit::{DexKit, Dexes, QueryGuard};
 use crate::flags::{K_FIELD_IDENTITY, K_METHOD_USING_FIELD};
 use crate::index::{decode_field_use, parse_field_descriptor, parse_method_descriptor};
 use crate::index::{try_decode_id, FieldDescriptorView, MethodDescriptorView};
@@ -197,14 +197,14 @@ pub(crate) fn parameter_annotation_sets(
 /// An `AnnotationMetaArrayHolder` of the annotations of `set`.
 fn annotation_holder<'a>(
     b: &mut FlatBufferBuilder<'a>,
-    kit: &DexKit,
+    dexes: &Dexes,
     item: &DexItem,
     set: Option<AnnotationSet<'_>>,
 ) -> WIPOffset<AnnotationMetaArrayHolder<'a>> {
     let metas: Vec<_> = set
         .into_iter()
         .flat_map(|set| set.iter())
-        .map(|(visibility, annotation)| annotation_meta(b, kit, item, visibility, &annotation))
+        .map(|(visibility, annotation)| annotation_meta(b, dexes, item, visibility, &annotation))
         .collect();
     let metas = b.create_vector(&metas);
     AnnotationMetaArrayHolder::create(
@@ -219,20 +219,20 @@ impl DexKit {
     /// `GetClassData`: the `ClassMeta` of the class `descriptor` names, or
     /// `None` when no dex defines it.
     pub fn get_class_data(&self, descriptor: &[u8]) -> Option<Vec<u8>> {
-        let _guard = self.enter_query(0);
-        let (dex_id, type_idx) = self.class_decl(descriptor)?;
-        let item = self.dex_item(dex_id)?;
+        let guard = self.enter_query(0);
+        let (dex_id, type_idx) = guard.dexes().class_decl(descriptor)?;
+        let item = guard.dexes().dex_item(dex_id)?;
         let mut b = FlatBufferBuilder::new();
-        let root = class_meta(&mut b, self, &item, type_idx);
+        let root = class_meta(&mut b, guard.dexes(), item, type_idx);
         Some(finish(b, root))
     }
 
     /// `GetMethodData`: the `MethodMeta` of `Lcls;->name(params)ret`, or
     /// `None` when the class or the method is not found.
     pub fn get_method_data(&self, descriptor: &[u8]) -> Option<Vec<u8>> {
-        let _guard = self.enter_query(0);
-        let (dex_id, type_idx) = self.class_decl(class_part(descriptor))?;
-        let item = self.dex_item(dex_id)?;
+        let guard = self.enter_query(0);
+        let (dex_id, type_idx) = guard.dexes().class_decl(class_part(descriptor))?;
+        let item = guard.dexes().dex_item(dex_id)?;
         let view = parse_method_descriptor(descriptor)?;
         if view.declaring_type != item.type_name(type_idx) {
             return None;
@@ -241,18 +241,18 @@ impl DexKit {
             .class_method_ids(type_idx)
             .iter()
             .copied()
-            .find(|&m| matches_method(&item, m, &view))?;
+            .find(|&m| matches_method(item, m, &view))?;
         let mut b = FlatBufferBuilder::new();
-        let root = method_meta(&mut b, self, &item, method_idx);
+        let root = method_meta(&mut b, guard.dexes(), item, method_idx);
         Some(finish(b, root))
     }
 
     /// `GetFieldData`: the `FieldMeta` of `Lcls;->name:type`, or `None` when
     /// the class or the field is not found.
     pub fn get_field_data(&self, descriptor: &[u8]) -> Option<Vec<u8>> {
-        let _guard = self.enter_query(0);
-        let (dex_id, type_idx) = self.class_decl(class_part(descriptor))?;
-        let item = self.dex_item(dex_id)?;
+        let guard = self.enter_query(0);
+        let (dex_id, type_idx) = guard.dexes().class_decl(class_part(descriptor))?;
+        let item = guard.dexes().dex_item(dex_id)?;
         let view = parse_field_descriptor(descriptor)?;
         if view.declaring_type != item.type_name(type_idx) {
             return None;
@@ -260,9 +260,9 @@ impl DexKit {
         let field_idx = item
             .class_field_ids(type_idx)
             .iter()
-            .find(|&f| matches_field(&item, f, &view))?;
+            .find(|&f| matches_field(item, f, &view))?;
         let mut b = FlatBufferBuilder::new();
-        let root = field_meta(&mut b, self, &item, field_idx);
+        let root = field_meta(&mut b, guard.dexes(), item, field_idx);
         Some(finish(b, root))
     }
 
@@ -273,7 +273,7 @@ impl DexKit {
         let rows: Vec<_> = ids
             .iter()
             .map(|&id| match dex_of(&guard, id) {
-                Some((item, idx)) => class_meta(&mut b, self, item, idx),
+                Some((item, idx)) => class_meta(&mut b, guard.dexes(), item, idx),
                 None => default_class_meta(&mut b),
             })
             .collect();
@@ -294,7 +294,7 @@ impl DexKit {
         let rows: Vec<_> = ids
             .iter()
             .map(|&id| match dex_of(&guard, id) {
-                Some((item, idx)) => method_meta(&mut b, self, item, idx),
+                Some((item, idx)) => method_meta(&mut b, guard.dexes(), item, idx),
                 None => default_method_meta(&mut b),
             })
             .collect();
@@ -315,7 +315,7 @@ impl DexKit {
         let rows: Vec<_> = ids
             .iter()
             .map(|&id| match dex_of(&guard, id) {
-                Some((item, idx)) => field_meta(&mut b, self, item, idx),
+                Some((item, idx)) => field_meta(&mut b, guard.dexes(), item, idx),
                 None => default_field_meta(&mut b),
             })
             .collect();
@@ -340,7 +340,7 @@ impl DexKit {
         let root = match dex_of(&guard, id) {
             Some((item, idx)) => {
                 let set = set_of(item, idx);
-                annotation_holder(&mut b, self, item, set)
+                annotation_holder(&mut b, guard.dexes(), item, set)
             }
             None => {
                 let empty = b.create_vector::<WIPOffset<AnnotationMeta>>(&[]);
@@ -378,7 +378,7 @@ impl DexKit {
         let holders: Vec<_> = match dex_of(&guard, id) {
             Some((item, idx)) => parameter_annotation_sets(item, idx)
                 .into_iter()
-                .map(|set| annotation_holder(&mut b, self, item, set))
+                .map(|set| annotation_holder(&mut b, guard.dexes(), item, set))
                 .collect(),
             None => Vec::new(),
         };
@@ -471,7 +471,7 @@ impl DexKit {
                 .iter()
                 .map(|&field_use| {
                     let (field, is_getting) = decode_field_use(field_use);
-                    using_field_meta(&mut b, self, item, field, is_getting)
+                    using_field_meta(&mut b, guard.dexes(), item, field, is_getting)
                 })
                 .collect(),
             None => Vec::new(),

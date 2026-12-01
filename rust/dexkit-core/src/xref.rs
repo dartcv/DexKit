@@ -48,7 +48,7 @@ use std::sync::Arc;
 use flatbuffers::{FlatBufferBuilder, WIPOffset};
 
 use crate::dex_item::{AggregateWork, CrossBindings, DexItem};
-use crate::dexkit::DexKit;
+use crate::dexkit::{DexKit, Dexes};
 use crate::exec::{run_all, ScopedExecutor};
 use crate::flags::*;
 use crate::index::{decode_field_use, try_decode_id, CompactMethodIndex, MethodReference};
@@ -129,8 +129,7 @@ fn bind_members(
 /// `DexItem::PutCrossRef(flags)` for `item`, `flags` a subset of
 /// `K_CROSS_REF_IDENTITY_FLAGS`. Returns the method and field bindings it computed.
 fn put_cross_ref(
-    items: &[Arc<DexItem>],
-    class_decl: impl Fn(&[u8]) -> Option<(u16, u32)>,
+    dexes: &Dexes,
     item: &DexItem,
     flags: u32,
 ) -> (Option<CrossBindings>, Option<CrossBindings>) {
@@ -167,10 +166,10 @@ fn put_cross_ref(
             continue;
         }
         // Not declared in any dex.
-        let Some((origin_dex, origin_type)) = class_decl(item.type_name(t)) else {
+        let Some((origin_dex, origin_type)) = dexes.class_decl(item.type_name(t)) else {
             continue;
         };
-        let Some(origin) = items.get(usize::from(origin_dex)) else {
+        let Some(origin) = dexes.dex_item(origin_dex) else {
             continue;
         };
         if let Some((info, work)) = methods.as_mut() {
@@ -331,7 +330,8 @@ impl DexKit {
     }
 
     /// The cross-ref phase of `InitDexCache` for the normalized init flags `required`.
-    pub(crate) fn ensure_cross_ref(&self, items: &[Arc<DexItem>], required: u32) {
+    pub(crate) fn ensure_cross_ref(&self, dexes: &Dexes, required: u32) {
+        let items = dexes.items();
         let cross_flags = required & K_CROSS_REF_IDENTITY_FLAGS;
         if cross_flags == 0 {
             return;
@@ -353,8 +353,7 @@ impl DexKit {
                 .into_iter()
                 .map(|(item, claim)| {
                     move || {
-                        let (methods, fields) =
-                            put_cross_ref(items, |desc| self.class_decl(desc), item, claim.flags());
+                        let (methods, fields) = put_cross_ref(dexes, item, claim.flags());
                         item.publish_cross_ref(methods, fields);
                         claim.finish();
                     }
@@ -487,13 +486,13 @@ impl DexKit {
     }
 
     /// The `MethodMetaArrayHolder` of the `(dex, method)` rows of `rows`.
-    fn method_rows(&self, items: &[Arc<DexItem>], rows: &[MethodReference]) -> Vec<u8> {
+    fn method_rows(&self, dexes: &Dexes, rows: &[MethodReference]) -> Vec<u8> {
         let mut b = FlatBufferBuilder::new();
         let metas: Vec<WIPOffset<MethodMeta>> = rows
             .iter()
             .filter_map(|r| {
-                let item = items.get(usize::from(r.dex))?;
-                Some(method_meta(&mut b, self, item, r.idx))
+                let item = dexes.dex_item(r.dex)?;
+                Some(method_meta(&mut b, dexes, item, r.idx))
             })
             .collect();
         method_holder(b, &metas)
@@ -503,21 +502,20 @@ impl DexKit {
     /// Empty for a method another dex defines: its callers are on the definition.
     pub fn get_call_methods(&self, id: i64) -> Vec<u8> {
         let guard = self.enter_query(K_CALLER_METHOD | K_METHOD_INVOKING);
-        self.reverse_rows(guard.items(), id, DexItem::method_callers)
+        self.reverse_rows(guard.dexes(), id, DexItem::method_callers)
     }
 
     /// `GetInvokeMethods`: every method invoked by method `id` (one row per `invoke-*`).
     pub fn get_invoke_methods(&self, id: i64) -> Vec<u8> {
         let guard = self.enter_query(K_CALLER_METHOD | K_METHOD_INVOKING);
-        let items = guard.items();
+        let dexes = guard.dexes();
         let mut b = FlatBufferBuilder::new();
         let mut metas: Vec<WIPOffset<MethodMeta>> = Vec::new();
-        let target =
-            try_decode_id(id).and_then(|(dex, idx)| Some((items.get(usize::from(dex))?, idx)));
+        let target = try_decode_id(id).and_then(|(dex, idx)| Some((dexes.dex_item(dex)?, idx)));
         if let Some((item, idx)) = target {
             if let Some(invoking) = item.method_invokings() {
                 for &m in invoking.get(idx as usize) {
-                    metas.push(method_meta(&mut b, self, item, u32::from(m)));
+                    metas.push(method_meta(&mut b, dexes, item, u32::from(m)));
                 }
             }
         }
@@ -527,30 +525,30 @@ impl DexKit {
     /// `FieldGetMethods`: every method reading field `id`.
     pub fn field_get_methods(&self, id: i64) -> Vec<u8> {
         let guard = self.enter_query(K_RW_FIELD_METHOD | K_METHOD_USING_FIELD);
-        self.reverse_rows(guard.items(), id, DexItem::field_get_methods)
+        self.reverse_rows(guard.dexes(), id, DexItem::field_get_methods)
     }
 
     /// `FieldPutMethods`: every method writing field `id`.
     pub fn field_put_methods(&self, id: i64) -> Vec<u8> {
         let guard = self.enter_query(K_RW_FIELD_METHOD | K_METHOD_USING_FIELD);
-        self.reverse_rows(guard.items(), id, DexItem::field_put_methods)
+        self.reverse_rows(guard.dexes(), id, DexItem::field_put_methods)
     }
 
     /// The methods of row `id` of an aggregated reverse table. An id naming no dex or no row
     /// gives an empty holder (C++ reads out of bounds).
     fn reverse_rows(
         &self,
-        items: &[Arc<DexItem>],
+        dexes: &Dexes,
         id: i64,
         table: impl Fn(&DexItem) -> Option<&CompactMethodIndex>,
     ) -> Vec<u8> {
         let rows = try_decode_id(id)
             .and_then(|(dex, idx)| {
-                let item = items.get(usize::from(dex))?;
+                let item = dexes.dex_item(dex)?;
                 Some(table(item)?.get(idx as usize).to_vec())
             })
             .unwrap_or_default();
-        self.method_rows(items, &rows)
+        self.method_rows(dexes, &rows)
     }
 }
 

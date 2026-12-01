@@ -148,7 +148,7 @@ fn every_value_kind_is_written() {
     ];
     for (value, ty, tag) in cases {
         let mut b = FlatBufferBuilder::new();
-        let root = encode_value_meta(&mut b, &kit, &item, value);
+        let root = encode_value_meta(&mut b, &kit.dexes(), &item, value);
         b.finish(root, None);
         let meta =
             flatbuffers::root::<AnnotationEncodeValueMeta>(b.finished_data()).expect("verifies");

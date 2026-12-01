@@ -46,6 +46,7 @@
 //! of 64 nested tables, and every matcher level is at least one table. The chains here are
 //! verified with raised limits, as an in-process caller could.
 
+use crate::DexKit;
 use std::sync::Arc;
 
 use flatbuffers::WIPOffset;
@@ -580,7 +581,8 @@ fn verified(query: &[u8], class: bool) -> Root<'_> {
 
 fn run(kit: &DexKit, item: &DexItem, idx: u32, query: &[u8], root: Root<'_>) -> MatchResult {
     let cache = WorkerCache::default();
-    let ctx = MatchCtx::new(kit, item, cache.bind(next_query_id(), query));
+    let dexes = kit.dexes();
+    let ctx = MatchCtx::new(&dexes, item, cache.bind(next_query_id(), query));
     match root {
         Root::Class(m) => class_matches(&ctx, idx, Some(m)),
         Root::Method(m) => method_matches(&ctx, idx, Some(m)),

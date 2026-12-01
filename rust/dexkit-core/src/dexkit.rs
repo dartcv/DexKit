@@ -54,8 +54,14 @@ const HEADER_ALIGN: usize = 4;
 /// Byte offset of `file_size` inside a dex header.
 const FILE_SIZE_OFF: usize = 32;
 
-#[derive(Default)]
-struct State {
+/// The dex files of an engine at some moment, and which of them defines a class.
+///
+/// A query looks at the ones it entered with ([`QueryGuard::dexes`]), so its tasks, which look
+/// up dex files and classes for every cross-dex reference, share nothing that they would write
+/// to: no lock, no reference count. Adding dex files replaces the engine's `Dexes`, or changes
+/// them in place if nobody looks at them.
+#[derive(Clone, Default)]
+pub struct Dexes {
     /// Every image ever added, in order, including those without any dex.
     images: Vec<Arc<Image>>,
     /// All dex files; `items[i].id() == i`.
@@ -65,9 +71,20 @@ struct State {
     class_decl: ClassDeclMap,
 }
 
-impl State {
-    /// `GetClassDeclaredPair` without the item lookup.
-    fn class_decl(&self, desc: &[u8]) -> Option<(u16, u32)> {
+impl Dexes {
+    /// Every dex file, ordered by id.
+    pub fn items(&self) -> &[Arc<DexItem>] {
+        &self.items
+    }
+
+    /// The dex with the given id (`GetDexItem`).
+    #[inline]
+    pub fn dex_item(&self, id: u16) -> Option<&DexItem> {
+        self.items.get(usize::from(id)).map(|item| &**item)
+    }
+
+    /// See [`DexKit::class_decl`].
+    pub fn class_decl(&self, desc: &[u8]) -> Option<(u16, u32)> {
         let items = &self.items;
         self.class_decl.get(desc, |(d, t)| {
             items
@@ -86,7 +103,7 @@ impl State {
     /// The rule is applied by comparing dex ids at insert time, so the
     /// result does not depend on the order or parallelism of the builds.
     fn put_declared_classes(&mut self, from: usize) {
-        let State {
+        let Dexes {
             items, class_decl, ..
         } = self;
         for item in &items[from..] {
@@ -115,7 +132,7 @@ impl State {
 #[must_use = "the query runs while the guard is alive"]
 pub struct QueryGuard<'k> {
     kit: &'k DexKit,
-    items: Vec<Arc<DexItem>>,
+    dexes: Arc<Dexes>,
     test_executor: Option<Arc<dyn Executor + Send + Sync>>,
 }
 
@@ -128,7 +145,12 @@ impl Drop for QueryGuard<'_> {
 impl QueryGuard<'_> {
     /// Every dex file, ordered by id, as of entering.
     pub fn items(&self) -> &[Arc<DexItem>] {
-        &self.items
+        self.dexes.items()
+    }
+
+    /// The dex files, as of entering.
+    pub fn dexes(&self) -> &Dexes {
+        &self.dexes
     }
 
     /// `CreateQueryExecutor`: attaches query `query_id` to the engine's pool, which is created
@@ -165,17 +187,17 @@ pub type WarmUpHook = Arc<dyn Fn(u32) + Send + Sync>;
 struct Entering<'k> {
     kit: &'k DexKit,
     required: u32,
-    items: Vec<Arc<DexItem>>,
+    dexes: Arc<Dexes>,
     version: u64,
 }
 
 impl<'k> Entering<'k> {
     fn new(kit: &'k DexKit, required: u32) -> Self {
-        let (items, version) = kit.versioned_items();
+        let (dexes, version) = kit.versioned_dexes();
         Entering {
             kit,
             required,
-            items,
+            dexes,
             version,
         }
     }
@@ -187,26 +209,27 @@ impl Entrant for Entering<'_> {
     }
 
     fn refresh(&mut self) {
-        (self.items, self.version) = self.kit.versioned_items();
+        (self.dexes, self.version) = self.kit.versioned_dexes();
     }
 
     /// `NeedWarmUp`: reads the flags of what is built, and takes no lock.
     fn needs_warm_up(&self) -> bool {
         let cache_flags = self.required & !K_FIELD_IDENTITY;
-        self.items.iter().any(|item| item.need_init(cache_flags))
-            || self.kit.needs_cross_ref(&self.items, self.required)
+        let items = self.dexes.items();
+        items.iter().any(|item| item.need_init(cache_flags))
+            || self.kit.needs_cross_ref(items, self.required)
     }
 
     fn warm_up(&mut self, flags: u32) {
         self.refresh();
-        self.kit.warm_up(&self.items, flags);
+        self.kit.warm_up(&self.dexes, flags);
     }
 }
 
 /// A set of loaded dex files. Shared between threads behind an `Arc`.
 pub struct DexKit {
-    state: RwLock<State>,
-    /// How often `State::items` changed. Written under the lock of `state`.
+    state: RwLock<Arc<Dexes>>,
+    /// How often `state` changed. Written under the lock of `state`.
     items_version: AtomicU64,
     thread_num: AtomicU32,
     admission: Admission,
@@ -245,7 +268,7 @@ impl DexKit {
     pub fn new() -> Self {
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
         DexKit {
-            state: RwLock::new(State::default()),
+            state: RwLock::default(),
             items_version: AtomicU64::new(0),
             thread_num: AtomicU32::new(u32::try_from(threads).unwrap_or(u32::MAX)),
             admission: Admission::default(),
@@ -307,11 +330,11 @@ impl DexKit {
         Ok(kit)
     }
 
-    fn read(&self) -> RwLockReadGuard<'_, State> {
+    fn read(&self) -> RwLockReadGuard<'_, Arc<Dexes>> {
         self.state.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn write(&self) -> RwLockWriteGuard<'_, State> {
+    fn write(&self) -> RwLockWriteGuard<'_, Arc<Dexes>> {
         self.state.write().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -348,7 +371,7 @@ impl DexKit {
         self.admission.enter(required, &mut entering);
         QueryGuard {
             kit: self,
-            items: entering.items,
+            dexes: entering.dexes,
             test_executor,
         }
     }
@@ -376,10 +399,15 @@ impl DexKit {
             .unwrap_or_else(PoisonError::into_inner) = hook;
     }
 
-    fn versioned_items(&self) -> (Vec<Arc<DexItem>>, u64) {
+    /// The dex files loaded now.
+    pub fn dexes(&self) -> Arc<Dexes> {
+        self.read().clone()
+    }
+
+    fn versioned_dexes(&self) -> (Arc<Dexes>, u64) {
         let state = self.read();
         let version = self.items_version.load(Ordering::Acquire);
-        (state.items.clone(), version)
+        (state.clone(), version)
     }
 
     /// `GetOrCreateSharedQueryScheduler`: the pool for `threads` threads, made anew if the
@@ -426,7 +454,7 @@ impl DexKit {
     /// `InitDexCache`. Dex files are warmed in parallel on up to `thread_num` threads. The
     /// per-dex caches come first (`flags` minus `K_FIELD_IDENTITY`), then the cross-ref phase
     /// (`xref`), which splits the flags into per-dex bindings and cross-dex aggregates.
-    fn warm_up(&self, items: &[Arc<DexItem>], flags: u32) {
+    fn warm_up(&self, dexes: &Dexes, flags: u32) {
         let hook = self
             .test_warm_up
             .read()
@@ -436,7 +464,8 @@ impl DexKit {
             hook(flags);
         }
         let cache_flags = flags & !K_FIELD_IDENTITY;
-        let pending: Vec<_> = items
+        let pending: Vec<_> = dexes
+            .items()
             .iter()
             .filter(|item| item.need_init(cache_flags))
             .map(|item| move || item.ensure_init(cache_flags))
@@ -444,7 +473,7 @@ impl DexKit {
         if !pending.is_empty() {
             run_all(&ScopedExecutor::new(self.thread_num() as usize), pending);
         }
-        self.ensure_cross_ref(items, flags);
+        self.ensure_cross_ref(dexes, flags);
     }
 
     /// The dex with the given id (`GetDexItem`).
@@ -602,9 +631,10 @@ impl DexKit {
         let items = run_all(&exec, tasks)
             .into_iter()
             .collect::<Result<Vec<_>>>()?;
-        state.images.extend(imgs);
-        state.items.extend(items);
-        state.put_declared_classes(base);
+        let dexes = Arc::make_mut(&mut *state);
+        dexes.images.extend(imgs);
+        dexes.items.extend(items);
+        dexes.put_declared_classes(base);
         self.items_version.fetch_add(1, Ordering::Release);
         Ok(())
     }

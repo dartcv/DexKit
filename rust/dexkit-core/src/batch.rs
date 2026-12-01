@@ -454,7 +454,7 @@ impl DexKit {
         for (key, rows) in plan.keys.iter().zip(found) {
             let rows: Vec<_> = rows
                 .into_iter()
-                .map(|(dex, id)| class_meta(&mut b, self, &guard.items()[dex], id))
+                .map(|(dex, id)| class_meta(&mut b, guard.dexes(), &guard.items()[dex], id))
                 .collect();
             let args = BatchClassMetaArgs {
                 union_key: Some(b.create_string(key)),
@@ -496,7 +496,7 @@ impl DexKit {
         for (key, rows) in plan.keys.iter().zip(found) {
             let rows: Vec<_> = rows
                 .into_iter()
-                .map(|(dex, id)| method_meta(&mut b, self, &guard.items()[dex], id))
+                .map(|(dex, id)| method_meta(&mut b, guard.dexes(), &guard.items()[dex], id))
                 .collect();
             let args = BatchMethodMetaArgs {
                 union_key: Some(b.create_string(key)),

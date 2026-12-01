@@ -56,7 +56,7 @@ use thiserror::Error;
 
 use crate::analyze::{analyze_find_class, analyze_find_field, analyze_find_method, AnalyzeError};
 use crate::dex_item::DexItem;
-use crate::dexkit::DexKit;
+use crate::dexkit::{DexKit, Dexes};
 use crate::exec::{run_all, Executor};
 use crate::find_prefilter::StringsPrefilter;
 use crate::index::inverted_string::{QueryPlan, Route};
@@ -212,7 +212,7 @@ impl EarlyExit {
 
 /// What every task of one query shares.
 struct Cx<'q> {
-    kit: &'q DexKit,
+    dexes: &'q Dexes,
     /// The query buffer the worker caches are bound to.
     buf: &'q [u8],
     query_id: u64,
@@ -428,7 +428,7 @@ fn class_batch(
     };
 
     with_worker_cache(cx.query_id, cx.buf, |cache| {
-        let base = MatchCtx::new(cx.kit, item, cache);
+        let base = MatchCtx::new(cx.dexes, item, cache);
         let ctx = root_context(base, item, using_strings, true, &plan, candidates.as_ref());
         let mut found = Vec::new();
         let mut try_match = |i: u32| -> Result<bool, MatchError> {
@@ -486,7 +486,7 @@ fn class_declared(
         return Ok(Vec::new());
     }
     with_worker_cache(cx.query_id, cx.buf, |cache| {
-        let ctx = MatchCtx::new(cx.kit, item, cache);
+        let ctx = MatchCtx::new(cx.dexes, item, cache);
         if !class_matches(&ctx, type_idx, m)? {
             return Ok(Vec::new());
         }
@@ -571,7 +571,7 @@ fn method_batch(
     };
 
     with_worker_cache(cx.query_id, cx.buf, |cache| {
-        let base = MatchCtx::new(cx.kit, item, cache);
+        let base = MatchCtx::new(cx.dexes, item, cache);
         let ctx = root_context(base, item, using_strings, false, &plan, candidates.as_ref());
         let mut found = Vec::new();
         let mut try_match = |id: u32| -> Result<bool, MatchError> {
@@ -616,7 +616,7 @@ fn method_declared(
     }
     let dex = item.dex();
     with_worker_cache(cx.query_id, cx.buf, |cache| {
-        let ctx = MatchCtx::new(cx.kit, item, cache);
+        let ctx = MatchCtx::new(cx.dexes, item, cache);
         let mut found = Vec::new();
         let try_match = |id: u32| -> Result<bool, MatchError> {
             if !s.member_ok(id) {
@@ -659,7 +659,7 @@ fn field_batch(
     let cx = s.cx;
     let dex = item.dex();
     with_worker_cache(cx.query_id, cx.buf, |cache| {
-        let ctx = MatchCtx::new(cx.kit, item, cache);
+        let ctx = MatchCtx::new(cx.dexes, item, cache);
         let mut found = Vec::new();
         let try_match = |id: u32| -> Result<bool, MatchError> {
             let Some(field) = dex.try_field(id) else {
@@ -692,7 +692,7 @@ fn field_declared(
     }
     let dex = item.dex();
     with_worker_cache(cx.query_id, cx.buf, |cache| {
-        let ctx = MatchCtx::new(cx.kit, item, cache);
+        let ctx = MatchCtx::new(cx.dexes, item, cache);
         let mut found = Vec::new();
         let try_match = |id: u32| -> Result<bool, MatchError> {
             if !s.member_ok(id) {
@@ -718,19 +718,15 @@ fn field_declared(
 
 /// The declared class a root class name pins down (`GetClassDeclaredPair` of an `Equal`,
 /// case-sensitive class name), as `(position in items, type_idx)`.
-fn declared_class(
-    kit: &DexKit,
-    items: &[std::sync::Arc<DexItem>],
-    name: Option<StringMatcher<'_>>,
-) -> Option<(usize, u32)> {
+fn declared_class(dexes: &Dexes, name: Option<StringMatcher<'_>>) -> Option<(usize, u32)> {
     let name = name?;
     if name.match_type() != StringMatchType::Equal || name.ignore_case() {
         return None;
     }
     let value = name.value().map_or(&b""[..], |v| v.as_bytes());
-    let (dex_id, type_idx) = kit.class_decl(&declared_lookup_name(value))?;
+    let (dex_id, type_idx) = dexes.class_decl(&declared_lookup_name(value))?;
     let position = usize::from(dex_id);
-    (position < items.len()).then_some((position, type_idx))
+    (position < dexes.items().len()).then_some((position, type_idx))
 }
 
 pub(crate) fn finish<T>(mut b: FlatBufferBuilder<'_>, root: flatbuffers::WIPOffset<T>) -> Vec<u8> {
@@ -742,7 +738,8 @@ impl DexKit {
     /// The state every find query shares; `in_members` is `in_methods` / `in_fields`.
     #[allow(clippy::too_many_arguments)]
     fn find_cx<'q>(
-        &'q self,
+        &self,
+        dexes: &'q Dexes,
         buf: &'q [u8],
         search: Packages<'_>,
         exclude: Packages<'_>,
@@ -752,7 +749,7 @@ impl DexKit {
         find_first: bool,
     ) -> Cx<'q> {
         Cx {
-            kit: self,
+            dexes,
             buf,
             query_id: next_query_id(),
             early: EarlyExit::new(find_first),
@@ -772,6 +769,7 @@ impl DexKit {
         let items = guard.items();
         let _cache = WorkerCacheGuard::new();
         let mut cx = self.find_cx(
+            guard.dexes(),
             q._tab.buf(),
             q.search_packages(),
             q.exclude_packages(),
@@ -788,7 +786,7 @@ impl DexKit {
         let mut found = Found { rows: Vec::new() };
         let fast = m
             .filter(|_| !ret.composite)
-            .and_then(|m| declared_class(self, items, m.class_name()));
+            .and_then(|m| declared_class(guard.dexes(), m.class_name()));
         if let Some((dex, type_idx)) = fast {
             let item = &items[dex];
             let ids = class_declared(cx.scope(item), item, m, type_idx)?;
@@ -827,7 +825,7 @@ impl DexKit {
         let rows: Vec<_> = found
             .rows
             .iter()
-            .map(|&(dex, idx)| class_meta(&mut b, self, &items[dex], idx))
+            .map(|&(dex, idx)| class_meta(&mut b, guard.dexes(), &items[dex], idx))
             .collect();
         let classes = b.create_vector(&rows);
         let root = ClassMetaArrayHolder::create(
@@ -849,6 +847,7 @@ impl DexKit {
         let items = guard.items();
         let _cache = WorkerCacheGuard::new();
         let mut cx = self.find_cx(
+            guard.dexes(),
             q._tab.buf(),
             q.search_packages(),
             q.exclude_packages(),
@@ -866,7 +865,7 @@ impl DexKit {
         let fast = m
             .filter(|_| !ret.composite)
             .and_then(|m| m.declaring_class())
-            .and_then(|c| declared_class(self, items, c.class_name()));
+            .and_then(|c| declared_class(guard.dexes(), c.class_name()));
         if let Some((dex, type_idx)) = fast {
             let item = &items[dex];
             let ids = method_declared(cx.scope(item), item, m, type_idx)?;
@@ -909,7 +908,7 @@ impl DexKit {
             if !seen.insert(method_descriptor(item, idx).unwrap_or_default()) {
                 continue;
             }
-            rows.push(method_meta(&mut b, self, item, idx));
+            rows.push(method_meta(&mut b, guard.dexes(), item, idx));
         }
         let methods = b.create_vector(&rows);
         let root = MethodMetaArrayHolder::create(
@@ -931,6 +930,7 @@ impl DexKit {
         let items = guard.items();
         let _cache = WorkerCacheGuard::new();
         let cx = self.find_cx(
+            guard.dexes(),
             q._tab.buf(),
             q.search_packages(),
             q.exclude_packages(),
@@ -944,7 +944,7 @@ impl DexKit {
         let fast = m
             .filter(|_| !ret.composite)
             .and_then(|m| m.declaring_class())
-            .and_then(|c| declared_class(self, items, c.class_name()));
+            .and_then(|c| declared_class(guard.dexes(), c.class_name()));
         if let Some((dex, type_idx)) = fast {
             let item = &items[dex];
             let ids = field_declared(cx.scope(item), item, m, type_idx)?;
@@ -981,7 +981,7 @@ impl DexKit {
             if !seen.insert(field_descriptor(item, idx).unwrap_or_default()) {
                 continue;
             }
-            rows.push(field_meta(&mut b, self, item, idx));
+            rows.push(field_meta(&mut b, guard.dexes(), item, idx));
         }
         let fields = b.create_vector(&rows);
         let root = FieldMetaArrayHolder::create(
@@ -1036,7 +1036,8 @@ mod tests {
         tasks: Vec<(TryMatch<'t>, Box<dyn FnOnce() + Send + 't>)>,
     ) -> Vec<(usize, u32)> {
         let kit = DexKit::new();
-        let cx = kit.find_cx(&[], None, None, false, None, None, true);
+        let dexes = kit.dexes();
+        let cx = kit.find_cx(&dexes, &[], None, None, false, None, None, true);
         let cx = &cx;
         let tasks: Vec<_> = tasks
             .into_iter()
@@ -1127,7 +1128,8 @@ mod tests {
     fn a_failed_batch_fails_the_query() {
         let kit = DexKit::new();
         for (find_first, ok) in [(false, false), (true, true)] {
-            let cx = kit.find_cx(&[], None, None, false, None, None, find_first);
+            let dexes = kit.dexes();
+            let cx = kit.find_cx(&dexes, &[], None, None, false, None, None, find_first);
             type Task<'t> = Box<dyn FnOnce(usize) -> Batch + Send + 't>;
             let tasks: Vec<(usize, Task)> = vec![
                 (
@@ -1161,7 +1163,8 @@ mod tests {
             &pool(2),
             &Reversed,
         ] {
-            let cx = kit.find_cx(&[], None, None, false, None, None, true);
+            let dexes = kit.dexes();
+            let cx = kit.find_cx(&dexes, &[], None, None, false, None, None, true);
             let tasks: Vec<_> = [false, true]
                 .into_iter()
                 .map(|hit| {
@@ -1186,7 +1189,8 @@ mod tests {
     #[test]
     fn scan_stops_at_the_first_match() {
         let kit = DexKit::new();
-        let cx = kit.find_cx(&[], None, None, false, None, None, true);
+        let dexes = kit.dexes();
+        let cx = kit.find_cx(&dexes, &[], None, None, false, None, None, true);
         let mut seen = Vec::new();
         cx.scan(5, 0..10, |id| {
             seen.push(id);
@@ -1223,7 +1227,8 @@ mod tests {
         .expect("no task fails");
 
         // Without find_first nothing stops.
-        let cx = kit.find_cx(&[], None, None, false, None, None, false);
+        let dexes = kit.dexes();
+        let cx = kit.find_cx(&dexes, &[], None, None, false, None, None, false);
         let mut n = 0;
         for task in [0, 1] {
             cx.scan(task, 0..10, |_| {

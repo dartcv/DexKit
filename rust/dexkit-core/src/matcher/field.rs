@@ -50,9 +50,9 @@ pub fn field_matches(
     };
     let ctx = ctx.nested()?;
     if let Some((dex_id, idx)) = ctx.item.field_cross_info(field_idx) {
-        if let Some(declared) = ctx.kit.dex_item(dex_id) {
+        if let Some(declared) = ctx.dexes.dex_item(dex_id) {
             // The definition is not bound again there; the redirect takes no extra level.
-            return field_matches_here(&ctx.on(&declared), idx, m);
+            return field_matches_here(&ctx.on(declared), idx, m);
         }
     }
     field_matches_here(&ctx, field_idx, m)

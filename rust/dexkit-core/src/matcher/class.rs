@@ -71,11 +71,11 @@ pub fn class_matches(
         return Ok(false);
     }
     if !item.is_type_defined(type_idx) {
-        if let Some((dex_id, idx)) = ctx.kit.class_decl(item.type_name(type_idx)) {
-            if let Some(declared) = ctx.kit.dex_item(dex_id) {
+        if let Some((dex_id, idx)) = ctx.dexes.class_decl(item.type_name(type_idx)) {
+            if let Some(declared) = ctx.dexes.dex_item(dex_id) {
                 // The declaring dex defines it, so C++ does not redirect again there; the
                 // redirect takes no extra level.
-                return class_matches_here(&ctx.on(&declared), idx, m);
+                return class_matches_here(&ctx.on(declared), idx, m);
             }
         }
     }
@@ -525,6 +525,7 @@ mod tests {
         use crate::matcher::cache::table_key;
         use crate::matcher::{next_query_id, MatchCtx, WorkerCache};
         let kit = multidex();
+        let dexes = kit.dexes();
         let (main, main_idx) = class_in(kit, "Lp1/Main;");
         let (base, base_idx) = class_in(kit, "Lp2/Base;");
         // Two queries of the same layout: their class name matchers sit at the same offset.
@@ -534,7 +535,7 @@ mod tests {
         let name_key = |buf: &[u8]| table_key(&class_of(buf).class_name().unwrap()._tab);
         let cache = WorkerCache::new();
         let hit = |query_id, buf: &[u8], item: &crate::DexItem, idx| {
-            let ctx = MatchCtx::new(kit, item, cache.bind(query_id, buf));
+            let ctx = MatchCtx::new(&dexes, item, cache.bind(query_id, buf));
             super::class_matches(&ctx, idx, Some(class_of(buf))).unwrap()
         };
         let mut buf = Vec::with_capacity(query_a.len());

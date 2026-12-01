@@ -127,7 +127,12 @@ pub(crate) fn with_ctx<R>(
     f: impl FnOnce(&MatchCtx<'_>) -> R,
 ) -> R {
     let cache = WorkerCache::default();
-    f(&MatchCtx::new(kit, item, cache.bind(next_query_id(), buf)))
+    let dexes = kit.dexes();
+    f(&MatchCtx::new(
+        &dexes,
+        item,
+        cache.bind(next_query_id(), buf),
+    ))
 }
 
 pub(crate) fn string<'a>(

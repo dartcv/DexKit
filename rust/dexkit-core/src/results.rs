@@ -37,13 +37,11 @@
 //! defining dex (`GetMethodBean` / `GetFieldBean`). Before the binding exists,
 //! or when it did not match, the referencing dex describes it.
 
-use std::sync::Arc;
-
 use flatbuffers::{FlatBufferBuilder, UnionWIPOffset, WIPOffset};
 
 use crate::dex::encoded::{EncodedAnnotation, EncodedValue};
 use crate::dex_item::DexItem;
-use crate::dexkit::DexKit;
+use crate::dexkit::Dexes;
 use crate::index::EncodeNumber;
 use crate::index::NumberLiteral;
 use crate::schema::*;
@@ -184,7 +182,7 @@ pub fn default_class_meta<'a>(b: &mut FlatBufferBuilder<'a>) -> WIPOffset<ClassM
 /// dex defines (and this one only references) is described by that dex.
 pub fn class_meta<'a>(
     b: &mut FlatBufferBuilder<'a>,
-    kit: &DexKit,
+    dexes: &Dexes,
     item: &DexItem,
     type_idx: u32,
 ) -> WIPOffset<ClassMeta<'a>> {
@@ -192,9 +190,9 @@ pub fn class_meta<'a>(
         return default_class_meta(b);
     }
     if !item.is_type_defined(type_idx) {
-        if let Some((dex_id, idx)) = kit.class_decl(item.type_name(type_idx)) {
-            if let Some(origin) = kit.dex_item(dex_id) {
-                return class_meta_here(b, &origin, idx);
+        if let Some((dex_id, idx)) = dexes.class_decl(item.type_name(type_idx)) {
+            if let Some(origin) = dexes.dex_item(dex_id) {
+                return class_meta_here(b, origin, idx);
             }
         }
     }
@@ -270,7 +268,7 @@ pub fn default_method_meta<'a>(b: &mut FlatBufferBuilder<'a>) -> WIPOffset<Metho
 /// phase (`method_cross_info`), is described by the defining dex (dex_item.cpp:720-728).
 pub fn method_meta<'a>(
     b: &mut FlatBufferBuilder<'a>,
-    kit: &DexKit,
+    dexes: &Dexes,
     item: &DexItem,
     method_idx: u32,
 ) -> WIPOffset<MethodMeta<'a>> {
@@ -279,16 +277,16 @@ pub fn method_meta<'a>(
         .try_method(method_idx)
         .filter(|m| !item.is_type_defined(u32::from(m.class_idx)))
         .and_then(|_| item.method_cross_info(method_idx));
-    if let Some((origin, idx)) = origin_of(kit, binding) {
-        return method_meta_here(b, &origin, idx);
+    if let Some((origin, idx)) = origin_of(dexes, binding) {
+        return method_meta_here(b, origin, idx);
     }
     method_meta_here(b, item, method_idx)
 }
 
 /// The defining dex and idx a cross-ref binding names (`GetDexItem(dex)`).
-fn origin_of(kit: &DexKit, binding: Option<(u16, u32)>) -> Option<(Arc<DexItem>, u32)> {
+fn origin_of(dexes: &Dexes, binding: Option<(u16, u32)>) -> Option<(&DexItem, u32)> {
     let (dex_id, idx) = binding?;
-    Some((kit.dex_item(dex_id)?, idx))
+    Some((dexes.dex_item(dex_id)?, idx))
 }
 
 /// `GetMethodBean` without the cross-dex redirect.
@@ -351,7 +349,7 @@ pub fn default_field_meta<'a>(b: &mut FlatBufferBuilder<'a>) -> WIPOffset<FieldM
 /// (`field_cross_info`), is described by the defining dex (dex_item.cpp:750-758).
 pub fn field_meta<'a>(
     b: &mut FlatBufferBuilder<'a>,
-    kit: &DexKit,
+    dexes: &Dexes,
     item: &DexItem,
     field_idx: u32,
 ) -> WIPOffset<FieldMeta<'a>> {
@@ -360,8 +358,8 @@ pub fn field_meta<'a>(
         .try_field(field_idx)
         .filter(|f| !item.is_type_defined(u32::from(f.class_idx)))
         .and_then(|_| item.field_cross_info(field_idx));
-    if let Some((origin, idx)) = origin_of(kit, binding) {
-        return field_meta_here(b, &origin, idx);
+    if let Some((origin, idx)) = origin_of(dexes, binding) {
+        return field_meta_here(b, origin, idx);
     }
     field_meta_here(b, item, field_idx)
 }
@@ -397,12 +395,12 @@ fn field_meta_here<'a>(
 /// `UsingFieldBean::CreateUsingFieldMeta`.
 pub fn using_field_meta<'a>(
     b: &mut FlatBufferBuilder<'a>,
-    kit: &DexKit,
+    dexes: &Dexes,
     item: &DexItem,
     field_idx: u32,
     is_getting: bool,
 ) -> WIPOffset<UsingFieldMeta<'a>> {
-    let field = field_meta(b, kit, item, field_idx);
+    let field = field_meta(b, dexes, item, field_idx);
     UsingFieldMeta::create(
         b,
         &UsingFieldMetaArgs {
@@ -438,7 +436,7 @@ pub fn using_number_meta(number: &EncodeNumber) -> UsingNumberMeta {
 /// written as `NullValue` here (ruling R27).
 pub fn encode_value_meta<'a>(
     b: &mut FlatBufferBuilder<'a>,
-    kit: &DexKit,
+    dexes: &Dexes,
     item: &DexItem,
     value: EncodedValue<'_>,
 ) -> WIPOffset<AnnotationEncodeValueMeta<'a>> {
@@ -481,20 +479,20 @@ pub fn encode_value_meta<'a>(
         }
         EncodedValue::Type(idx) => (
             AnnotationEncodeValueType::TypeValue,
-            class_meta(b, kit, item, idx).as_union_value(),
+            class_meta(b, dexes, item, idx).as_union_value(),
         ),
         EncodedValue::Method(idx) => (
             AnnotationEncodeValueType::MethodValue,
-            method_meta(b, kit, item, idx).as_union_value(),
+            method_meta(b, dexes, item, idx).as_union_value(),
         ),
         EncodedValue::Enum(idx) => (
             AnnotationEncodeValueType::EnumValue,
-            field_meta(b, kit, item, idx).as_union_value(),
+            field_meta(b, dexes, item, idx).as_union_value(),
         ),
         EncodedValue::Array(array) => {
             let values: Vec<_> = array
                 .iter()
-                .map(|v| encode_value_meta(b, kit, item, v))
+                .map(|v| encode_value_meta(b, dexes, item, v))
                 .collect();
             let values = b.create_vector(&values);
             (
@@ -510,7 +508,7 @@ pub fn encode_value_meta<'a>(
         }
         EncodedValue::Annotation(annotation) => (
             AnnotationEncodeValueType::AnnotationValue,
-            annotation_meta(b, kit, item, NO_VISIBILITY, &annotation).as_union_value(),
+            annotation_meta(b, dexes, item, NO_VISIBILITY, &annotation).as_union_value(),
         ),
         EncodedValue::Boolean(v) => (
             AnnotationEncodeValueType::BoolValue,
@@ -541,7 +539,7 @@ pub const NO_VISIBILITY: u8 = 0xff;
 /// `AnnotationBean::CreateAnnotationMeta`.
 pub fn annotation_meta<'a>(
     b: &mut FlatBufferBuilder<'a>,
-    kit: &DexKit,
+    dexes: &Dexes,
     item: &DexItem,
     visibility: u8,
     annotation: &EncodedAnnotation<'_>,
@@ -551,7 +549,7 @@ pub fn annotation_meta<'a>(
         .elements()
         .map(|element| {
             let name = byte_string(b, item.string(element.name_idx));
-            let value = encode_value_meta(b, kit, item, element.value);
+            let value = encode_value_meta(b, dexes, item, element.value);
             AnnotationElementMeta::create(
                 b,
                 &AnnotationElementMetaArgs {

@@ -75,14 +75,14 @@ use thiserror::Error;
 pub use crate::analyze::MAX_MATCHER_DEPTH;
 use crate::index::inverted_string::Bits;
 use crate::schema::{IntRange, InvalidUnionVector, StringMatcher, UnknownUnionTag};
-use crate::{DexItem, DexKit};
+use crate::{DexItem, Dexes};
 
 /// What a matcher runs against: the dex it is evaluated in (`this` of `DexItem::Is*Matched`),
 /// the engine for cross-dex lookups and the worker's cache, bound to the query buffer (see
 /// [`cache`](self::cache) for the protocol).
 #[derive(Clone, Copy)]
 pub struct MatchCtx<'q> {
-    pub kit: &'q DexKit,
+    pub dexes: &'q Dexes,
     pub item: &'q DexItem,
     pub(crate) cache: BoundCache<'q>,
     /// Nesting level of the matcher being evaluated.
@@ -127,9 +127,9 @@ fn vector_key<T>(v: &Vector<'_, T>) -> usize {
 }
 
 impl<'q> MatchCtx<'q> {
-    pub fn new(kit: &'q DexKit, item: &'q DexItem, cache: BoundCache<'q>) -> Self {
+    pub fn new(dexes: &'q Dexes, item: &'q DexItem, cache: BoundCache<'q>) -> Self {
         MatchCtx {
-            kit,
+            dexes,
             item,
             cache,
             depth: 0,
@@ -183,7 +183,7 @@ impl<'q> MatchCtx<'q> {
         'q: 'a,
     {
         MatchCtx {
-            kit: self.kit,
+            dexes: self.dexes,
             item,
             cache: self.cache,
             depth: self.depth,

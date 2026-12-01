@@ -2589,7 +2589,8 @@ fn rust_match(
     query: &[u8],
     cache: BoundCache<'_>,
 ) -> bool {
-    let ctx = MatchCtx::new(kit, item, cache);
+    let dexes = kit.dexes();
+    let ctx = MatchCtx::new(&dexes, item, cache);
     let r = match kind {
         MemberKind::Class => class_matches(
             &ctx,

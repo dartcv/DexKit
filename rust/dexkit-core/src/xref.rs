@@ -321,6 +321,15 @@ fn write_edge(
 }
 
 impl DexKit {
+    /// The cross-ref part of `NeedWarmUp`: whether [`ensure_cross_ref`](Self::ensure_cross_ref)
+    /// has something to build. Takes no lock.
+    pub(crate) fn needs_cross_ref(&self, items: &[Arc<DexItem>], required: u32) -> bool {
+        let cross_flags = required & K_CROSS_REF_IDENTITY_FLAGS;
+        let aggregate_flags = required & K_CROSS_REF_AGGREGATE_FLAGS;
+        items.iter().any(|i| i.cross_gate().need(cross_flags))
+            || self.aggregate_gate().need(aggregate_flags)
+    }
+
     /// The cross-ref phase of `InitDexCache` for the normalized init flags `required`.
     pub(crate) fn ensure_cross_ref(&self, items: &[Arc<DexItem>], required: u32) {
         let cross_flags = required & K_CROSS_REF_IDENTITY_FLAGS;
@@ -328,9 +337,7 @@ impl DexKit {
             return;
         }
         let aggregate_flags = required & K_CROSS_REF_AGGREGATE_FLAGS;
-        if items.iter().all(|i| !i.cross_gate().need(cross_flags))
-            && !self.aggregate_gate().need(aggregate_flags)
-        {
+        if !self.needs_cross_ref(items, required) {
             return;
         }
 

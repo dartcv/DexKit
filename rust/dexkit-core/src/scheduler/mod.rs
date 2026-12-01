@@ -58,6 +58,7 @@ use std::thread::JoinHandle;
 use parking_lot::{Condvar, Mutex, MutexGuard};
 
 pub use executor::{QueryExecutor, ShouldSkip};
+pub(crate) use task::discard;
 pub use task::{Task, TaskHandle};
 
 use crate::exec::WORKER_STACK_SIZE;

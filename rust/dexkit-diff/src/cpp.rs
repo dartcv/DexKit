@@ -68,6 +68,7 @@ extern "C" {
     ) -> c_int;
     fn dk_free(buf: *mut DkBuf);
     fn dk_set_thread_num(dk: *mut c_void, num: c_int);
+    fn dk_init_full_cache(dk: *mut c_void) -> c_int;
     fn dk_threads(dk: *mut c_void, thread_num: *mut u32, pool_threads: *mut u32);
     fn dk_verify(kind: c_int, input: *const u8, len: usize) -> c_int;
     fn dk_analyze(kind: c_int, input: *const u8, len: usize, declared: *mut DkBuf) -> u32;
@@ -241,6 +242,12 @@ impl Backend for CppBackend {
         // SAFETY: `handle` is live; `SetThreadNum` stores an atomic and resets the shared scheduler
         // under the core's own executor lock, which queries also take.
         unsafe { dk_set_thread_num(self.handle, n) };
+    }
+
+    fn init_full_cache(&self) {
+        // SAFETY: `handle` is live; `InitFullCache` runs as a query does, under the core's locks.
+        let status = unsafe { dk_init_full_cache(self.handle) };
+        assert_eq!(status, 0, "InitFullCache");
     }
 
     fn dex_num(&self) -> usize {

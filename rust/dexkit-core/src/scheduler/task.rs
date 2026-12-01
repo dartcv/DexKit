@@ -49,7 +49,7 @@ impl Task {
 }
 
 /// Drops a panic payload. One whose drop panics too is leaked.
-pub(super) fn discard(panic: Box<dyn Any + Send>) {
+pub(crate) fn discard(panic: Box<dyn Any + Send>) {
     if let Err(panic) = catch_unwind(AssertUnwindSafe(|| drop(panic))) {
         std::mem::forget(panic);
     }

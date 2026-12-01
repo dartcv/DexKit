@@ -21,9 +21,7 @@
 //! `DexKitBridge` JNI entry points.
 //!
 //! Every symbol and Java signature mirrors `dexkit/src/main/cpp/native-bridge.cpp`
-//! and the `external fun` declarations in `DexKitBridge.kt`. The loading,
-//! lifecycle, class-loader, configuration, find, batch find, data getter and cross-reference getter
-//! entry points are implemented; the rest still throw `IllegalStateException("not implemented")`.
+//! and the `external fun` declarations in `DexKitBridge.kt`.
 
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -156,6 +154,14 @@ fn set_max_concurrent_queries(ptr: jlong, max_concurrent_queries: jint) -> Resul
     let n = u32::try_from(max_concurrent_queries)
         .map_err(|_| JniFail::State("maxConcurrentQueries must be >= 0"))?;
     kit.set_max_concurrent_queries(n);
+    Ok(())
+}
+
+/// `nativeInitFullCache`: nothing happens for the zero token.
+fn init_full_cache(ptr: jlong) -> Result<(), JniFail> {
+    if let Some(kit) = handle_or_null(ptr)? {
+        kit.init_full_cache()?;
+    }
     Ok(())
 }
 
@@ -362,17 +368,12 @@ fn malformed(e: FindError) -> JniFail {
     JniFail::Arg(format!("invalid query: {e}"))
 }
 
-fn not_implemented<R>() -> Result<R, JniFail> {
-    Err(JniFail::State("not implemented"))
-}
-
 /// Defines each entry point and the `EXPORTED_JNI` table from one list.
 /// `val` entries return a plain value, `obj` entries a raw object reference
-/// (null once an exception is pending). An entry with `=> |env| body` runs
-/// `body` under [`guard`]/[`guard_obj`]; the others throw "not implemented".
+/// (null once an exception is pending). The body runs under [`guard`]/[`guard_obj`].
 macro_rules! jni_exports {
-    ($( $kind:ident fn $name:ident($($arg:ident : $ty:ty),*) -> $ret:ty $(=> $body:expr)?; )*) => {
-        $( jni_exports!(@one $kind $name ($($arg : $ty),*) $ret [$($body)?]); )*
+    ($( $kind:ident fn $name:ident($($arg:ident : $ty:ty),*) -> $ret:ty => $body:expr; )*) => {
+        $( jni_exports!(@one $kind $name ($($arg : $ty),*) $ret [$body]); )*
 
         /// Every JNI symbol exported for `DexKitBridge`.
         pub const EXPORTED_JNI: &[&str] = &[$( stringify!($name) ),*];
@@ -388,13 +389,6 @@ macro_rules! jni_exports {
                 $name as *const (),
             )
         ),*];
-    };
-    (@one val $name:ident ($($arg:ident : $ty:ty),*) $ret:ty []) => {
-        #[no_mangle]
-        #[allow(non_snake_case, unused_variables, clippy::unused_unit)]
-        pub extern "system" fn $name(mut env: JNIEnv, _class: JClass, $($arg: $ty),*) -> $ret {
-            guard(&mut env, |_| not_implemented())
-        }
     };
     (@one val $name:ident ($($arg:ident : $ty:ty),*) $ret:ty [$body:expr]) => {
         #[no_mangle]
@@ -412,13 +406,6 @@ macro_rules! jni_exports {
             guard_obj(&mut env, $body)
         }
     };
-    (@one obj $name:ident ($($arg:ident : $ty:ty),*) $ret:ty []) => {
-        #[no_mangle]
-        #[allow(non_snake_case, unused_variables)]
-        pub extern "system" fn $name(mut env: JNIEnv, _class: JClass, $($arg: $ty),*) -> $ret {
-            guard_obj(&mut env, |_| not_implemented())
-        }
-    };
 }
 
 jni_exports! {
@@ -432,7 +419,8 @@ jni_exports! {
         => |_| set_thread_num(ptr, thread_num);
     val fn Java_org_luckypray_dexkit_DexKitBridge_nativeSetMaxConcurrentQueries(ptr: jlong, max_concurrent_queries: jint) -> ()
         => |_| set_max_concurrent_queries(ptr, max_concurrent_queries);
-    val fn Java_org_luckypray_dexkit_DexKitBridge_nativeInitFullCache(_ptr: jlong) -> ();
+    val fn Java_org_luckypray_dexkit_DexKitBridge_nativeInitFullCache(ptr: jlong) -> ()
+        => |_| init_full_cache(ptr);
     val fn Java_org_luckypray_dexkit_DexKitBridge_nativeGetDexNum(ptr: jlong) -> jint
         => |_| get_dex_num(ptr);
     val fn Java_org_luckypray_dexkit_DexKitBridge_nativeRelease(ptr: jlong) -> ()
@@ -569,6 +557,12 @@ mod tests {
             Err(JniFail::State("maxConcurrentQueries must be >= 0"))
         ));
         assert!(matches!(get_dex_num(token), Ok(0)));
+        assert!(init_full_cache(token).is_ok());
+        assert!(init_full_cache(0).is_ok(), "C++ returns for a null pointer");
+        assert!(matches!(
+            init_full_cache(i64::MAX),
+            Err(JniFail::State("Invalid DexKit handle"))
+        ));
 
         release(token);
         assert!(matches!(

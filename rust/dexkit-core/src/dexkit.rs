@@ -28,11 +28,12 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use parking_lot::Mutex;
 
+use crate::admission::{Admission, AdmissionState, Entrant};
 use crate::dex::header::{HEADER_V40_SIZE, HEADER_V41_SIZE, VERSION_41};
 use crate::dex::{check_dex_magic, Header};
 use crate::dex_item::DexItem;
@@ -107,12 +108,20 @@ impl State {
 /// An entered query (`QueryExecutionGuard`): the dex files it runs on, warm
 /// with the flags it asked for, and the source of the executor for its tasks.
 ///
-/// Entering never waits for other queries (no admission control, Task 21).
+/// The query leaves when the guard is dropped, also by a panic. A thread that has a guard must
+/// not enter again on the same engine: it would wait for itself if the limit of concurrent
+/// queries is reached or a warm-up is needed. No query or getter does.
 #[must_use = "the query runs while the guard is alive"]
 pub struct QueryGuard<'k> {
     kit: &'k DexKit,
     items: Vec<Arc<DexItem>>,
     test_executor: Option<Arc<dyn Executor + Send + Sync>>,
+}
+
+impl Drop for QueryGuard<'_> {
+    fn drop(&mut self) {
+        self.kit.admission.leave();
+    }
 }
 
 impl QueryGuard<'_> {
@@ -137,11 +146,58 @@ impl QueryGuard<'_> {
     }
 }
 
+/// What a warm-up calls before it builds, with its flags (tests only).
+pub type WarmUpHook = Arc<dyn Fn(u32) + Send + Sync>;
+
+/// A query about to enter: the dex files as of `version`.
+struct Entering<'k> {
+    kit: &'k DexKit,
+    required: u32,
+    items: Vec<Arc<DexItem>>,
+    version: u64,
+}
+
+impl<'k> Entering<'k> {
+    fn new(kit: &'k DexKit, required: u32) -> Self {
+        let (items, version) = kit.versioned_items();
+        Entering {
+            kit,
+            required,
+            items,
+            version,
+        }
+    }
+}
+
+impl Entrant for Entering<'_> {
+    fn is_current(&self) -> bool {
+        self.version == self.kit.items_version.load(Ordering::Acquire)
+    }
+
+    fn refresh(&mut self) {
+        (self.items, self.version) = self.kit.versioned_items();
+    }
+
+    /// `NeedWarmUp`: reads the flags of what is built, and takes no lock.
+    fn needs_warm_up(&self) -> bool {
+        let cache_flags = self.required & !K_FIELD_IDENTITY;
+        self.items.iter().any(|item| item.need_init(cache_flags))
+            || self.kit.needs_cross_ref(&self.items, self.required)
+    }
+
+    fn warm_up(&mut self, flags: u32) {
+        self.refresh();
+        self.kit.warm_up(&self.items, flags);
+    }
+}
+
 /// A set of loaded dex files. Shared between threads behind an `Arc`.
 pub struct DexKit {
     state: RwLock<State>,
+    /// How often `State::items` changed. Written under the lock of `state`.
+    items_version: AtomicU64,
     thread_num: AtomicU32,
-    max_concurrent_queries: AtomicU32,
+    admission: Admission,
     /// The pool every query runs on and the thread count it was made for
     /// (`shared_query_scheduler_`, `shared_query_pool_thread_num_`). `None` until a query needs
     /// it. A query holds its own handle to the pool, and no task takes this lock.
@@ -153,6 +209,8 @@ pub struct DexKit {
     root_string_prefilter: AtomicBool,
     /// Runs the tasks of every query instead of the default executor, if set (tests only).
     test_executor: RwLock<Option<Arc<dyn Executor + Send + Sync>>>,
+    /// Called by every warm-up, if set (tests only).
+    test_warm_up: RwLock<Option<WarmUpHook>>,
     /// Aggregate builds per flag bit, to prove each is built once.
     #[cfg(test)]
     aggregate_builds: [AtomicU32; 32],
@@ -174,12 +232,14 @@ impl DexKit {
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
         DexKit {
             state: RwLock::new(State::default()),
+            items_version: AtomicU64::new(0),
             thread_num: AtomicU32::new(u32::try_from(threads).unwrap_or(u32::MAX)),
-            max_concurrent_queries: AtomicU32::new(0),
+            admission: Admission::default(),
             query_pool: Mutex::new(None),
             aggregate_gate: FlagGate::default(),
             root_string_prefilter: AtomicBool::new(true),
             test_executor: RwLock::new(None),
+            test_warm_up: RwLock::new(None),
             #[cfg(test)]
             aggregate_builds: Default::default(),
             #[cfg(test)]
@@ -256,34 +316,54 @@ impl DexKit {
         self.read().class_decl(desc)
     }
 
-    /// `EnterQueryExecution`: warms every dex with the tables `required`
-    /// (init flags) needs and returns the guard the query runs under.
+    /// `EnterQueryExecution`: waits until the query may run, with every dex warm with the tables
+    /// `required` (init flags) needs, and returns the guard it runs under. See
+    /// [`crate::admission`] for what it waits for.
     ///
-    /// The items are snapshotted under the read lock, which is released
-    /// before any table is built. Dex files are warmed in parallel on up to
-    /// `thread_num` threads, like the `ThreadPool` of `InitDexCache`;
-    /// concurrent queries needing the same table wait for its one build.
-    ///
-    /// As in `InitDexCache`, the per-dex caches come first (`required` minus
-    /// `K_FIELD_IDENTITY`), then the cross-ref phase (`xref`), which splits
-    /// the normalized flags into per-dex bindings and cross-dex aggregates.
+    /// A warm-up that panics re-raises the panic here, if it was for this query.
     pub fn enter_query(&self, required: u32) -> QueryGuard<'_> {
         let required = normalize_init_flags(required);
-        let items = self.dex_items();
-        let cache_flags = required & !K_FIELD_IDENTITY;
-        if cache_flags != 0 {
-            self.warm_up(&items, cache_flags);
-        }
-        self.ensure_cross_ref(&items, required);
+        let test_executor = self
+            .test_executor
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let mut entering = Entering::new(self, required);
+        self.admission.enter(required, &mut entering);
         QueryGuard {
             kit: self,
-            items,
-            test_executor: self
-                .test_executor
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone(),
+            items: entering.items,
+            test_executor,
         }
+    }
+
+    /// `InitFullCache`: builds every table. Adding dex files afterwards is allowed, as in C++
+    /// (ruling R25); their tables are built when a query needs them.
+    pub fn init_full_cache(&self) -> Result<()> {
+        drop(self.enter_query(u32::MAX));
+        Ok(())
+    }
+
+    /// Who is entered and who waits. For tests.
+    #[doc(hidden)]
+    pub fn admission(&self) -> AdmissionState {
+        self.admission.state()
+    }
+
+    /// Calls `hook` at the start of every later warm-up (`None`: no longer). For tests that
+    /// hold a warm-up or make it fail.
+    #[doc(hidden)]
+    pub fn set_test_warm_up(&self, hook: Option<WarmUpHook>) {
+        *self
+            .test_warm_up
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    fn versioned_items(&self) -> (Vec<Arc<DexItem>>, u64) {
+        let state = self.read();
+        let version = self.items_version.load(Ordering::Acquire);
+        (state.items.clone(), version)
     }
 
     /// `GetOrCreateSharedQueryScheduler`: the pool for `threads` threads, made anew if the
@@ -313,17 +393,28 @@ impl DexKit {
         pool.as_ref().map_or(0, |(_, pool)| pool.worker_count())
     }
 
-    /// The cache phase of `InitDexCache`: `ensure_init` on every dex that
-    /// misses some of `flags`.
+    /// `InitDexCache`. Dex files are warmed in parallel on up to `thread_num` threads. The
+    /// per-dex caches come first (`flags` minus `K_FIELD_IDENTITY`), then the cross-ref phase
+    /// (`xref`), which splits the flags into per-dex bindings and cross-dex aggregates.
     fn warm_up(&self, items: &[Arc<DexItem>], flags: u32) {
+        let hook = self
+            .test_warm_up
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook(flags);
+        }
+        let cache_flags = flags & !K_FIELD_IDENTITY;
         let pending: Vec<_> = items
             .iter()
-            .filter(|item| item.need_init(flags))
-            .map(|item| move || item.ensure_init(flags))
+            .filter(|item| item.need_init(cache_flags))
+            .map(|item| move || item.ensure_init(cache_flags))
             .collect();
         if !pending.is_empty() {
             run_all(&ScopedExecutor::new(self.thread_num() as usize), pending);
         }
+        self.ensure_cross_ref(items, flags);
     }
 
     /// The dex with the given id (`GetDexItem`).
@@ -369,11 +460,13 @@ impl DexKit {
 
     /// Maximum number of queries running at once; 0 means unlimited.
     pub fn max_concurrent_queries(&self) -> u32 {
-        self.max_concurrent_queries.load(Ordering::Acquire)
+        self.admission.max_concurrent()
     }
 
+    /// `SetMaxConcurrentQueries`: 0 is no limit. Queries that wait see the change at once; a
+    /// lower limit does not stop queries that run.
     pub fn set_max_concurrent_queries(&self, n: u32) {
-        self.max_concurrent_queries.store(n, Ordering::Release);
+        self.admission.set_max_concurrent(n);
     }
 
     /// Loads a file the way `AddDexPath` does. A file that does not start
@@ -482,6 +575,7 @@ impl DexKit {
         state.images.extend(imgs);
         state.items.extend(items);
         state.put_declared_classes(base);
+        self.items_version.fetch_add(1, Ordering::Release);
         Ok(())
     }
 

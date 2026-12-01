@@ -118,6 +118,10 @@ impl Backend for RustBackend {
         self.kit.set_thread_num(n);
     }
 
+    fn init_full_cache(&self) {
+        self.kit.init_full_cache().expect("init_full_cache");
+    }
+
     /// Runs `op` like the JNI bridge does and encodes the result like the C++ shim: a
     /// FlatBuffers buffer, the length-prefixed records of `cpp/shim.h`, or empty for null.
     fn query(&self, op: Op, input: &[u8]) -> Vec<u8> {

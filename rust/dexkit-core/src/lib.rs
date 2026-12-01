@@ -18,6 +18,7 @@
 // <https://www.gnu.org/licenses/>.
 // <https://github.com/LuckyPray/DexKit/blob/master/LICENSE>.
 
+mod admission;
 pub mod analyze;
 pub mod batch;
 pub mod dex;
@@ -40,5 +41,6 @@ pub mod string_match;
 pub mod xref;
 pub mod zip;
 
+pub use admission::AdmissionState;
 pub use dex_item::DexItem;
-pub use dexkit::{DexKit, QueryGuard};
+pub use dexkit::{DexKit, QueryGuard, WarmUpHook};

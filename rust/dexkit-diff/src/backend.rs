@@ -30,6 +30,9 @@ pub trait Backend {
     /// Sets the number of worker threads used by queries; `n` must be > 0.
     fn set_thread_num(&self, n: u32);
 
+    /// Builds every table (`nativeInitFullCache`).
+    fn init_full_cache(&self);
+
     /// Runs `op` on `input` (see [`InputKind`]) and returns the raw result bytes, or an empty
     /// vector when the operation yields a null result (a FlatBuffers buffer is never empty).
     fn query(&self, op: Op, input: &[u8]) -> Vec<u8>;
@@ -153,14 +156,16 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    /// Operations of `DexKitBridge.kt` that are not queries or getters.
+    /// Operations of `DexKitBridge.kt` that a [`Backend`] runs and that are not an [`Op`], as
+    /// they take no input and answer nothing.
+    const CONTROL_EXTERNALS: &[&str] = &["nativeSetThreadNum", "nativeInitFullCache"];
+
+    /// Operations of `DexKitBridge.kt` that are neither, so that no backend runs.
     const NON_QUERY_EXTERNALS: &[&str] = &[
         "nativeInitDexKit",
         "nativeInitDexKitByBytesArray",
         "nativeInitDexKitByClassLoader",
-        "nativeSetThreadNum",
         "nativeSetMaxConcurrentQueries",
-        "nativeInitFullCache",
         "nativeGetDexNum",
         "nativeRelease",
         "nativeExportDexFile",
@@ -179,7 +184,10 @@ mod tests {
                 let name = &rest[..rest.find('(')?];
                 Some(name.to_owned())
             })
-            .filter(|name| !NON_QUERY_EXTERNALS.contains(&name.as_str()))
+            .filter(|name| {
+                !NON_QUERY_EXTERNALS.contains(&name.as_str())
+                    && !CONTROL_EXTERNALS.contains(&name.as_str())
+            })
             .collect()
     }
 

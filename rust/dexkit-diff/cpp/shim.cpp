@@ -394,6 +394,14 @@ void dk_set_thread_num(void *dk, int num) {
     }
 }
 
+int dk_init_full_cache(void *dk) {
+    try {
+        return static_cast<int>(static_cast<dexkit::DexKit *>(dk)->InitFullCache());
+    } catch (...) {
+        return -1;
+    }
+}
+
 void dk_threads(void *dk, uint32_t *thread_num, uint32_t *pool_threads) {
     auto *kit = static_cast<dexkit::DexKit *>(dk);
     std::lock_guard lock(kit->query_executor_mutex);

@@ -128,6 +128,9 @@ void dk_free(dk_buf *buf);
 // rejects 0 and negatives before it gets here).
 void dk_set_thread_num(void *dk, int num);
 
+// DexKit::InitFullCache. Returns 0, the dexkit::Error code of a failure, or -1 when the core threw.
+int dk_init_full_cache(void *dk);
+
 // Thread number set on the engine, and the workers of its shared query pool (0 until a query
 // created one).
 void dk_threads(void *dk, uint32_t *thread_num, uint32_t *pool_threads);

@@ -150,9 +150,34 @@ pub(crate) struct AggregateWork {
     pub target: u32,
 }
 
+/// An entry of `method_cross_info` / `field_cross_info`: the definition of a member in another
+/// dex, if it is bound to one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Binding {
+    dex: u16,
+    /// `u32::MAX` if unbound: a dex view has at most 4 GiB, and an id takes 8 bytes.
+    idx: u32,
+}
+
+impl Binding {
+    pub(crate) const NONE: Binding = Binding {
+        dex: 0,
+        idx: u32::MAX,
+    };
+
+    pub(crate) fn to(dex: u16, idx: u32) -> Self {
+        Binding { dex, idx }
+    }
+
+    #[inline]
+    fn get(self) -> Option<(u16, u32)> {
+        (self.idx != u32::MAX).then_some((self.dex, self.idx))
+    }
+}
+
 /// What `PutCrossRef` computes for one member kind: the binding of every member id
 /// (`*_cross_info`) and the pending work items.
-pub(crate) type CrossBindings = (Vec<Option<(u16, u32)>>, Vec<AggregateWork>);
+pub(crate) type CrossBindings = (Vec<Binding>, Vec<AggregateWork>);
 
 /// The cross-dex tables: the bindings of `PutCrossRef` and the aggregated reverse rows of
 /// `BuildCrossRefAggregates`, built by `DexKit` (see `xref`).
@@ -162,9 +187,9 @@ struct Cross {
     gate: FlagGate,
     /// K_CALLER_METHOD: `method_cross_info`, the definition of each method of a type another
     /// dex defines.
-    method_cross_info: OnceLock<Vec<Option<(u16, u32)>>>,
+    method_cross_info: OnceLock<Vec<Binding>>,
     /// K_FIELD_IDENTITY: `field_cross_info`.
-    field_cross_info: OnceLock<Vec<Option<(u16, u32)>>>,
+    field_cross_info: OnceLock<Vec<Binding>>,
     /// `pending_aggregate_method_work_items`, consumed by the caller aggregation.
     pending_method_work: Mutex<Vec<AggregateWork>>,
     /// `pending_aggregate_field_work_items`, consumed by the field aggregation.
@@ -683,14 +708,14 @@ impl DexItem {
     /// built, for a method of a type defined here, and for one the binding did not match.
     #[inline]
     pub fn method_cross_info(&self, idx: u32) -> Option<(u16, u32)> {
-        *self.cross.method_cross_info.get()?.get(idx as usize)?
+        self.cross.method_cross_info.get()?.get(idx as usize)?.get()
     }
 
     /// `field_cross_info[idx]`, like [`DexItem::method_cross_info`] for the
     /// `K_FIELD_IDENTITY` bindings.
     #[inline]
     pub fn field_cross_info(&self, idx: u32) -> Option<(u16, u32)> {
-        *self.cross.field_cross_info.get()?.get(idx as usize)?
+        self.cross.field_cross_info.get()?.get(idx as usize)?.get()
     }
 
     /// Publishes what `PutCrossRef` computed for this dex.

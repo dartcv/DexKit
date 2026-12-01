@@ -45,7 +45,7 @@
 
 use std::sync::Arc;
 
-use crate::dex_item::{AggregateWork, CrossBindings, DexItem};
+use crate::dex_item::{AggregateWork, Binding, CrossBindings, DexItem};
 use crate::dexkit::{DexKit, Dexes};
 use crate::exec::{run_all, ScopedExecutor};
 use crate::flags::*;
@@ -104,22 +104,21 @@ fn same_field_identity(item: &DexItem, idx: u32, other: &DexItem, other_idx: u32
 /// does not define (say, an inherited method referenced through a subclass) leaves it and every
 /// later one unbound, exactly like C++.
 fn bind_members(
-    current: impl ExactSizeIterator<Item = u32> + Clone,
+    mut current: impl Iterator<Item = u32>,
     origin: impl Iterator<Item = u32>,
     mut same: impl FnMut(u32, u32) -> bool,
     mut bind: impl FnMut(u32, u32),
 ) {
-    let current: Vec<u32> = current.collect();
-    let mut cur = 0usize;
+    let mut next = current.next();
     for origin_idx in origin {
-        let Some(&curr_idx) = current.get(cur) else {
+        let Some(curr_idx) = next else {
             break;
         };
         if !same(curr_idx, origin_idx) {
             continue;
         }
         bind(curr_idx, origin_idx);
-        cur += 1;
+        next = current.next();
     }
 }
 
@@ -137,8 +136,8 @@ fn put_cross_ref(
     let keep_empty_field_bindings = item.ready_flags() & K_RW_FIELD_METHOD == 0;
     let dex = item.dex();
     let method_count = dex.method_count();
-    let mut methods = need_caller.then(|| (vec![None; method_count], Vec::new()));
-    let mut fields = need_field.then(|| (vec![None; dex.field_count()], Vec::new()));
+    let mut methods = need_caller.then(|| (vec![Binding::NONE; method_count], Vec::new()));
+    let mut fields = need_field.then(|| (vec![Binding::NONE; dex.field_count()], Vec::new()));
     let callers = item.method_caller_counts();
     let local_callers = |m: u32| callers.map_or(0, |c| c.local_count(m));
     let (gets, puts) = (item.field_get_counts(), item.field_put_counts());
@@ -175,7 +174,7 @@ fn put_cross_ref(
                 origin.class_method_ids(origin_type).iter().copied(),
                 |cur, ori| same_method_identity(item, cur, origin, ori),
                 |cur, ori| {
-                    info[cur as usize] = Some((origin_dex, ori));
+                    info[cur as usize] = Binding::to(origin_dex, ori);
                     if local_callers(cur) != 0 {
                         work.push(AggregateWork {
                             source: cur,
@@ -193,7 +192,7 @@ fn put_cross_ref(
                 |cur, ori| same_field_identity(item, cur, origin, ori),
                 |cur, ori| {
                     if let Some(slot) = info.get_mut(cur as usize) {
-                        *slot = Some((origin_dex, ori));
+                        *slot = Binding::to(origin_dex, ori);
                     }
                     if keep_empty_field_bindings || local_rw(cur) {
                         work.push(AggregateWork {

@@ -45,15 +45,12 @@
 
 use std::sync::Arc;
 
-use flatbuffers::{FlatBufferBuilder, WIPOffset};
-
 use crate::dex_item::{AggregateWork, CrossBindings, DexItem};
 use crate::dexkit::{DexKit, Dexes};
 use crate::exec::{run_all, ScopedExecutor};
 use crate::flags::*;
 use crate::index::{decode_field_use, try_decode_id, CompactMethodIndex, MethodReference};
-use crate::results::method_meta;
-use crate::schema::{MethodMeta, MethodMetaArrayHolder, MethodMetaArrayHolderArgs};
+use crate::method_rows::MethodRows;
 
 /// The aggregate flags of `BuildCrossRefAggregates`.
 pub const K_CROSS_REF_AGGREGATE_FLAGS: u32 = K_CALLER_METHOD | K_RW_FIELD_METHOD;
@@ -485,19 +482,6 @@ impl DexKit {
         }
     }
 
-    /// The `MethodMetaArrayHolder` of the `(dex, method)` rows of `rows`.
-    fn method_rows(&self, dexes: &Dexes, rows: &[MethodReference]) -> Vec<u8> {
-        let mut b = FlatBufferBuilder::new();
-        let metas: Vec<WIPOffset<MethodMeta>> = rows
-            .iter()
-            .filter_map(|r| {
-                let item = dexes.dex_item(r.dex)?;
-                Some(method_meta(&mut b, dexes, item, r.idx))
-            })
-            .collect();
-        method_holder(b, &metas)
-    }
-
     /// `GetCallMethods`: every method invoking method `id`, as a `MethodMetaArrayHolder`.
     /// Empty for a method another dex defines: its callers are on the definition.
     pub fn get_call_methods(&self, id: i64) -> Vec<u8> {
@@ -509,17 +493,17 @@ impl DexKit {
     pub fn get_invoke_methods(&self, id: i64) -> Vec<u8> {
         let guard = self.enter_query(K_CALLER_METHOD | K_METHOD_INVOKING);
         let dexes = guard.dexes();
-        let mut b = FlatBufferBuilder::new();
-        let mut metas: Vec<WIPOffset<MethodMeta>> = Vec::new();
-        let target = try_decode_id(id).and_then(|(dex, idx)| Some((dexes.dex_item(dex)?, idx)));
-        if let Some((item, idx)) = target {
-            if let Some(invoking) = item.method_invokings() {
-                for &m in invoking.get(idx as usize) {
-                    metas.push(method_meta(&mut b, dexes, item, u32::from(m)));
-                }
-            }
+        let invoked = try_decode_id(id)
+            .and_then(|(dex, idx)| Some((dexes.dex_item(dex)?, idx)))
+            .and_then(|(item, idx)| Some((item, item.method_invokings()?.get(idx as usize))));
+        let Some((item, invoked)) = invoked else {
+            return MethodRows::new(0).finish();
+        };
+        let mut rows = MethodRows::new(invoked.len());
+        for &m in invoked {
+            rows.push(dexes, item, u32::from(m));
         }
-        method_holder(b, &metas)
+        rows.finish()
     }
 
     /// `FieldGetMethods`: every method reading field `id`.
@@ -540,28 +524,19 @@ impl DexKit {
         &self,
         dexes: &Dexes,
         id: i64,
-        table: impl Fn(&DexItem) -> Option<&CompactMethodIndex>,
+        table: impl for<'d> Fn(&'d DexItem) -> Option<&'d CompactMethodIndex>,
     ) -> Vec<u8> {
-        let rows = try_decode_id(id)
-            .and_then(|(dex, idx)| {
-                let item = dexes.dex_item(dex)?;
-                Some(table(item)?.get(idx as usize).to_vec())
-            })
+        let references = try_decode_id(id)
+            .and_then(|(dex, idx)| Some(table(dexes.dex_item(dex)?)?.get(idx as usize)))
             .unwrap_or_default();
-        self.method_rows(dexes, &rows)
+        let mut rows = MethodRows::new(references.len());
+        for r in references {
+            if let Some(item) = dexes.dex_item(r.dex) {
+                rows.push(dexes, item, r.idx);
+            }
+        }
+        rows.finish()
     }
-}
-
-fn method_holder<'a>(mut b: FlatBufferBuilder<'a>, metas: &[WIPOffset<MethodMeta<'a>>]) -> Vec<u8> {
-    let methods = b.create_vector(metas);
-    let root = MethodMetaArrayHolder::create(
-        &mut b,
-        &MethodMetaArrayHolderArgs {
-            methods: Some(methods),
-        },
-    );
-    b.finish(root, None);
-    b.finished_data().to_vec()
 }
 
 #[cfg(test)]

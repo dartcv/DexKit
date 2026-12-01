@@ -91,15 +91,9 @@ pub fn method_descriptor(item: &DexItem, idx: u32) -> Option<Vec<u8>> {
     let dex = item.dex();
     let method = dex.try_method(idx)?;
     let proto = dex.try_proto(u32::from(method.proto_idx))?;
-    let mut d = item.type_name(u32::from(method.class_idx)).to_vec();
-    d.extend_from_slice(b"->");
-    d.extend_from_slice(item.string(method.name_idx));
-    d.push(b'(');
-    for t in item.proto_parameters(u32::from(method.proto_idx)).iter() {
-        d.extend_from_slice(item.type_name(u32::from(t)));
-    }
-    d.push(b')');
-    d.extend_from_slice(item.type_name(proto.return_type_idx));
+    let parameters = item.proto_parameters(u32::from(method.proto_idx));
+    let mut d = Vec::new();
+    item.put_method_descriptor(&mut d, &method, &proto, parameters);
     Some(d)
 }
 
@@ -272,15 +266,24 @@ pub fn method_meta<'a>(
     item: &DexItem,
     method_idx: u32,
 ) -> WIPOffset<MethodMeta<'a>> {
-    let binding = item
-        .dex()
-        .try_method(method_idx)
-        .filter(|m| !item.is_type_defined(u32::from(m.class_idx)))
-        .and_then(|_| item.method_cross_info(method_idx));
-    if let Some((origin, idx)) = origin_of(dexes, binding) {
-        return method_meta_here(b, origin, idx);
-    }
-    method_meta_here(b, item, method_idx)
+    let (item, idx) = method_origin(dexes, item, method_idx);
+    method_meta_here(b, item, idx)
+}
+
+/// The method `GetMethodBean(method_idx)` describes: the definition of a method of a type
+/// another dex defines, if it is bound to it.
+pub(crate) fn method_origin<'d>(
+    dexes: &'d Dexes,
+    item: &'d DexItem,
+    method_idx: u32,
+) -> (&'d DexItem, u32) {
+    item.method_cross_info(method_idx)
+        .filter(|_| {
+            let method = item.dex().try_method(method_idx);
+            method.is_some_and(|m| !item.is_type_defined(u32::from(m.class_idx)))
+        })
+        .and_then(|binding| origin_of(dexes, Some(binding)))
+        .unwrap_or((item, method_idx))
 }
 
 /// The defining dex and idx a cross-ref binding names (`GetDexItem(dex)`).

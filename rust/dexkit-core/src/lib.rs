@@ -33,6 +33,7 @@ mod gate;
 pub mod getters;
 pub mod index;
 pub mod matcher;
+mod method_rows;
 #[cfg(feature = "internal-metrics")]
 pub mod metrics;
 pub mod mmap;

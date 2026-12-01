@@ -46,7 +46,7 @@ use parking_lot::Mutex;
 use crate::dex::code::Units;
 use crate::dex::header::u32_at;
 use crate::dex::opcodes::{format_of, Format};
-use crate::dex::{ClassDef, CodeItem, DexFile, DexLayout, NO_INDEX};
+use crate::dex::{ClassDef, CodeItem, DexFile, DexLayout, MethodId, ProtoId, NO_INDEX};
 use crate::error::Result;
 use crate::flags::*;
 use crate::gate::FlagGate;
@@ -372,6 +372,26 @@ impl DexItem {
             .strings
             .get(idx as usize)
             .map_or(&[], |&s| self.span(s))
+    }
+
+    /// Appends the descriptor `Lcls;->name(params)ret` of a method of this dex with prototype
+    /// `proto` and `parameters` (`GetMethodDescriptor`).
+    pub(crate) fn put_method_descriptor(
+        &self,
+        out: &mut Vec<u8>,
+        method: &MethodId,
+        proto: &ProtoId,
+        parameters: Units<'_>,
+    ) {
+        out.extend_from_slice(self.type_name(u32::from(method.class_idx)));
+        out.extend_from_slice(b"->");
+        out.extend_from_slice(self.string(method.name_idx));
+        out.push(b'(');
+        for t in parameters.iter() {
+            out.extend_from_slice(self.type_name(u32::from(t)));
+        }
+        out.push(b')');
+        out.extend_from_slice(self.type_name(proto.return_type_idx));
     }
 
     /// Number of type ids.

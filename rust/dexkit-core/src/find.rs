@@ -49,9 +49,12 @@
 //! without the index and `find_first`.
 
 use flatbuffers::{FlatBufferBuilder, ForwardsUOffset, Vector};
-use hashbrown::{HashMap, HashSet};
+use hashbrown::hash_table::Entry;
+use hashbrown::{DefaultHashBuilder, HashMap, HashSet, HashTable};
+use std::hash::BuildHasher;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use thiserror::Error;
 
 use crate::analyze::{analyze_find_class, analyze_find_field, analyze_find_method, AnalyzeError};
@@ -67,7 +70,8 @@ use crate::matcher::method::method_matches;
 use crate::matcher::{
     next_query_id, with_worker_cache, MatchCtx, MatchError, RootStrings, WorkerCacheGuard,
 };
-use crate::results::{class_meta, field_descriptor, field_meta, method_descriptor, method_meta};
+use crate::method_rows::{MethodRows, Row};
+use crate::results::{class_meta, field_descriptor, field_meta};
 use crate::scheduler::QueryPriority;
 use crate::schema::*;
 use crate::string_match::string_matches;
@@ -734,6 +738,30 @@ pub(crate) fn finish<T>(mut b: FlatBufferBuilder<'_>, root: flatbuffers::WIPOffs
     b.finished_data().to_vec()
 }
 
+/// The `MethodMetaArrayHolder` of `found`, without the rows whose descriptor an earlier one has.
+fn unique_methods(dexes: &Dexes, items: &[Arc<DexItem>], found: &[(usize, u32)]) -> Vec<u8> {
+    let mut rows = MethodRows::new(found.len());
+    let hasher = DefaultHashBuilder::default();
+    let mut seen: HashTable<Row> = HashTable::with_capacity(found.len());
+    for &(dex, idx) in found {
+        // A method is found in the dex that defines it, so this is its descriptor there.
+        let Some(row) = rows.push(dexes, &items[dex], idx) else {
+            continue;
+        };
+        let descriptor = rows.descriptor(row);
+        let entry = seen.entry(
+            hasher.hash_one(descriptor),
+            |&other| rows.descriptor(other) == descriptor,
+            |&other| hasher.hash_one(rows.descriptor(other)),
+        );
+        match entry {
+            Entry::Vacant(slot) => drop(slot.insert(row)),
+            Entry::Occupied(_) => rows.pop(row),
+        }
+    }
+    rows.finish()
+}
+
 impl DexKit {
     /// The state every find query shares; `in_members` is `in_methods` / `in_fields`.
     #[allow(clippy::too_many_arguments)]
@@ -900,24 +928,7 @@ impl DexKit {
         }
         trace.workers_completed();
 
-        let mut b = FlatBufferBuilder::new();
-        let mut seen: HashSet<Vec<u8>> = HashSet::new();
-        let mut rows = Vec::with_capacity(found.rows.len());
-        for &(dex, idx) in &found.rows {
-            let item = &items[dex];
-            if !seen.insert(method_descriptor(item, idx).unwrap_or_default()) {
-                continue;
-            }
-            rows.push(method_meta(&mut b, guard.dexes(), item, idx));
-        }
-        let methods = b.create_vector(&rows);
-        let root = MethodMetaArrayHolder::create(
-            &mut b,
-            &MethodMetaArrayHolderArgs {
-                methods: Some(methods),
-            },
-        );
-        let bytes = finish(b, root);
+        let bytes = unique_methods(guard.dexes(), items, &found.rows);
         trace.complete(self, QueryKind::FindMethod, cx.early.priority());
         Ok(bytes)
     }

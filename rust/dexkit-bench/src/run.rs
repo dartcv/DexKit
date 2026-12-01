@@ -33,7 +33,7 @@ use crate::queries::{decode_discovered, encode, Case, Discovered, CASES};
 use crate::report::{CaseResult, Stats};
 
 /// How often the memory is looked at while a child runs.
-const WATCH: Duration = Duration::from_millis(50);
+const WATCH: Duration = Duration::from_millis(5);
 
 pub fn bench(args: &Args) -> Result<(Discovered, Vec<CaseResult>), String> {
     let size = match std::fs::metadata(&args.apk) {
@@ -73,7 +73,7 @@ enum Need {
 }
 
 /// The memory that a child needs, in kB: the peak of an earlier child with the same side and case,
-/// else that of any earlier child of the side, else a guess.
+/// else the highest of the earlier children of the side, else that of both sides, else a guess.
 struct Needs {
     guess: u64,
     of_side: Vec<(Side, u64)>,
@@ -94,11 +94,14 @@ impl Needs {
             .of_case
             .iter()
             .filter(|x| x.0 == side && Some(x.1) == case);
-        let any = self.of_side.iter().filter(|x| x.0 == side);
-        match same.map(|x| x.2).max().or(any.map(|x| x.1).max()) {
-            Some(kb) => Need::Measured(kb),
-            None => Need::Guess(self.guess),
+        let any = self.of_side.iter().filter(|x| x.0 == side).map(|x| x.1);
+        if let Some(kb) = same.map(|x| x.2).max().or(any.max()) {
+            return Need::Measured(kb);
         }
+        // Nothing of this side yet: never expect less than the other side needed.
+        let of_sides = self.of_side.iter().map(|x| x.1);
+        let of_cases = self.of_case.iter().map(|x| x.2);
+        Need::Guess(of_sides.chain(of_cases).fold(self.guess, u64::max))
     }
 
     fn measured(&mut self, side: Side, case: Option<&'static str>, kb: u64) {
@@ -438,9 +441,10 @@ mod tests {
             needs.of(Side::Cpp, Some("init_path")),
             Need::Measured(100)
         ));
+        // The other side's peak counts until this one has its own.
         assert!(matches!(
             needs.of(Side::Rust, Some("init_path")),
-            Need::Guess(5)
+            Need::Guess(100)
         ));
         needs.measured(Side::Cpp, Some("init_path"), 30);
         assert!(matches!(

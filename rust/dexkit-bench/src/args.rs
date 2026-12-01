@@ -61,6 +61,11 @@ iteration asks all queries of the case.
 A sample loops over an iteration that is faster than 20 ms, and times are per iteration. `spread`
 is (max - min) / median. The peak RSS (VmHWM) of a side is that of its largest process.
 
+A child starts only if its need fits into the memory, and is stopped when the memory runs out. The
+need is a guess until something was measured: on a large APK, also set a hard limit, for example
+  systemd-run --user --scope -p MemoryMax=8G -p MemorySwapMax=0 dexkit-bench --apk <path>
+A run with --case or --side is no verdict on the gate, whatever its exit code.
+
 exit code: 0, 1 if a Rust median exceeds 1.10 times the C++ one, 2 for errors: a bad APK, answers
 that differ or are empty, not enough memory.";
 

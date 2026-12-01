@@ -36,9 +36,10 @@ pub fn available_kb() -> Option<u64> {
     )
 }
 
-/// Before anything of a side is measured: the dex files, and about twice their size in tables.
+/// Before anything is measured: the dex files, and about seven times their size in tables and
+/// results. On demo.apk the peaks are 11 to 16 times the size, most of it independent of the size.
 pub fn guess_kb(dex_bytes: u64) -> u64 {
-    3 * dex_bytes / 1024
+    8 * dex_bytes / 1024
 }
 
 /// Whether a process whose peak was `need_kb` (or is guessed to be) may start.

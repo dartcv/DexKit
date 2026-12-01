@@ -43,7 +43,7 @@ use std::sync::{Arc, OnceLock};
 use hashbrown::HashMap;
 use parking_lot::Mutex;
 
-use crate::dex::code::Units;
+use crate::dex::code::{each_insn, Operand, Units};
 use crate::dex::header::u32_at;
 use crate::dex::opcodes::{format_of, Format};
 use crate::dex::{ClassDef, CodeItem, DexFile, DexLayout, MethodId, ProtoId, NO_INDEX};
@@ -209,13 +209,9 @@ impl std::fmt::Debug for DexItem {
     }
 }
 
-/// `invoke-kind` and `invoke-kind/range`.
-fn is_invoke(op: u8) -> bool {
-    matches!(op, 0x6e..=0x72 | 0x74..=0x78)
-}
-
 /// `PushEncodeNumber`: the literal operand of `op`, if it has one. Narrow
 /// constants sign-extend; high16 constants fill the low bits with zero.
+#[inline]
 fn encode_number(op: u8, insn: Units<'_>) -> Option<EncodeNumber> {
     const OP_CONST_16: u8 = 0x13;
     const OP_CONST: u8 = 0x14;
@@ -862,27 +858,30 @@ impl DexItem {
                 let mut fld_row = using_field.as_mut().map(|i| i.begin_row(m));
                 let mut num_row = using_number.as_mut().map(|i| i.begin_row(m));
                 if let Some(code) = self.method_code(m) {
-                    for (_, op, insn) in code.iter() {
+                    each_insn(code.insns(), |op, operand, insn| {
                         if let Some(r) = op_row.as_deref_mut() {
                             r.push(op);
                         }
-                        if let Some(r) = str_row.as_deref_mut() {
-                            let idx = match op {
-                                0x1a => insn.get(1).map(u32::from), // const-string
-                                0x1b => insn.get_u32(1),            // const-string/jumbo
-                                _ => None,
-                            };
-                            r.extend(idx);
-                        }
-                        if let Some(r) = fld_row.as_deref_mut() {
-                            if (0x52..=0x6d).contains(&op) {
-                                let getter =
-                                    (0x52..=0x58).contains(&op) || (0x60..=0x66).contains(&op);
-                                r.extend(insn.get(1).map(|f| encode_field_use(f, getter)));
+                        match operand {
+                            Operand::None => {}
+                            Operand::String | Operand::StringJumbo => {
+                                let idx = match operand {
+                                    Operand::String => insn.get(1).map(u32::from),
+                                    _ => insn.get_u32(1),
+                                };
+                                if let (Some(r), Some(idx)) = (str_row.as_deref_mut(), idx) {
+                                    r.push(idx);
+                                }
                             }
-                        }
-                        if is_invoke(op) {
-                            if let Some(target) = insn.get(1) {
+                            Operand::FieldGet | Operand::FieldPut => {
+                                if let (Some(r), Some(f)) = (fld_row.as_deref_mut(), insn.get(1)) {
+                                    r.push(encode_field_use(f, operand == Operand::FieldGet));
+                                }
+                            }
+                            Operand::Invoke => {
+                                let Some(target) = insn.get(1) else {
+                                    return;
+                                };
                                 if let Some(r) = inv_row.as_deref_mut() {
                                     r.push(target);
                                 }
@@ -892,11 +891,15 @@ impl DexItem {
                                     }
                                 }
                             }
+                            Operand::Number => {
+                                if let Some(r) = num_row.as_deref_mut() {
+                                    if let Some(number) = encode_number(op, insn) {
+                                        r.push(number);
+                                    }
+                                }
+                            }
                         }
-                        if let Some(r) = num_row.as_deref_mut() {
-                            r.extend(encode_number(op, insn));
-                        }
-                    }
+                    });
                 }
                 if let Some(i) = op_seq.as_mut() {
                     i.end_row(m);

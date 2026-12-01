@@ -21,7 +21,7 @@
 //! `code_item`, the 16-bit code unit view and the instruction iterator.
 
 use super::header::{u16_at, u32_at};
-use super::opcodes::{payload_kind, width_of, Payload};
+use super::opcodes::{format_of, payload_kind, width_of, Format, Payload};
 
 /// A run of little-endian 16-bit code units borrowed from the dex bytes.
 ///
@@ -49,6 +49,7 @@ impl<'a> Units<'a> {
         self.bytes.is_empty()
     }
 
+    #[inline]
     pub fn get(&self, idx: usize) -> Option<u16> {
         u16_at(self.bytes, idx.checked_mul(2)?)
     }
@@ -180,6 +181,79 @@ pub fn insn_width(units: Units<'_>, pc: usize) -> Option<usize> {
     }
 }
 
+/// What an instruction has that the tables of a dex collect, and its width, by opcode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Operand {
+    None,
+    /// The string idx of a `const-string`: unit 1.
+    String,
+    /// The string idx of a `const-string/jumbo`: units 1 and 2.
+    StringJumbo,
+    /// The field idx of an `iget*` or `sget*`: unit 1.
+    FieldGet,
+    /// The field idx of an `iput*` or `sput*`: unit 1.
+    FieldPut,
+    /// The method idx of an `invoke-kind` or `invoke-kind/range`: unit 1.
+    Invoke,
+    /// A literal.
+    Number,
+}
+
+impl Operand {
+    const fn of(op: u8) -> Self {
+        match op {
+            0x1a => Operand::String,
+            0x1b => Operand::StringJumbo,
+            0x52..=0x58 | 0x60..=0x66 => Operand::FieldGet,
+            0x59..=0x5f | 0x67..=0x6d => Operand::FieldPut,
+            0x6e..=0x72 | 0x74..=0x78 => Operand::Invoke,
+            _ => match format_of(op) {
+                Format::F11n
+                | Format::F21s
+                | Format::F21h
+                | Format::F31i
+                | Format::F51l
+                | Format::F22s
+                | Format::F22b => Operand::Number,
+                _ => Operand::None,
+            },
+        }
+    }
+}
+
+/// [`Operand`] and width of every opcode.
+static OPERANDS: [(Operand, u8); 256] = {
+    let mut all = [(Operand::None, 0); 256];
+    let mut op = 0;
+    while op < 256 {
+        all[op] = (Operand::of(op as u8), width_of(op as u8) as u8);
+        op += 1;
+    }
+    all
+};
+
+/// Calls `visit` with the opcode of every instruction, its operand and the units from its first
+/// one on: [`InsnIter`], for a pass that only reads operands. As there, an instruction that
+/// overruns the end is the last one.
+#[inline]
+pub(crate) fn each_insn<'a>(units: Units<'a>, mut visit: impl FnMut(u8, Operand, Units<'a>)) {
+    let mut rest = units.bytes;
+    while let Some(&[op, high]) = rest.first_chunk::<2>() {
+        let (operand, width) = OPERANDS[usize::from(op)];
+        visit(op, operand, Units { bytes: rest });
+        let bytes = if op == 0 && high != 0 {
+            // `nop`, or the signature of a payload.
+            insn_width(Units { bytes: rest }, 0).and_then(|w| w.checked_mul(2))
+        } else {
+            Some(2 * usize::from(width))
+        };
+        match bytes.and_then(|n| rest.get(n..)) {
+            Some(after) => rest = after,
+            None => return,
+        }
+    }
+}
+
 /// Iterator over the instructions of a code item, yielding
 /// `(pc, opcode, units)`. For payload pseudo-ops the opcode is `0` (NOP) and
 /// `units` holds the whole table, whose first unit is the signature.
@@ -231,5 +305,57 @@ impl<'a> Iterator for InsnIter<'a> {
                 Some((pc, first as u8, rest))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `each_insn` sees what `InsnIter` yields, also in code that is no code: payloads that
+    /// overrun the end, truncated instructions.
+    #[test]
+    fn each_insn_is_the_iterator() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut payloads, mut truncated) = (0, 0);
+        for _ in 0..20_000 {
+            let units = (random() % 40) as usize;
+            let bytes: Vec<u8> = (0..units)
+                .flat_map(|_| match random() % 8 {
+                    // A signature or a small number, to get payloads that fit.
+                    0 => [0, (random() % 4) as u8],
+                    1 => [(random() % 6) as u8, 0],
+                    _ => (random() as u16).to_le_bytes(),
+                })
+                .collect();
+            let code = Units::new(&bytes);
+            let mut got = vec![];
+            each_insn(code, |op, operand, rest| got.push((op, operand, rest)));
+            let mut iter = InsnIter::new(code);
+            let want: Vec<_> = iter.by_ref().collect();
+            truncated += usize::from(iter.is_malformed());
+            assert_eq!(got.len(), want.len(), "{bytes:?}");
+            for (&(op, operand, rest), &(_, want_op, insn)) in got.iter().zip(&want) {
+                assert_eq!((op, operand), (want_op, Operand::of(op)), "{bytes:?}");
+                assert!(rest.as_bytes().starts_with(insn.as_bytes()), "{bytes:?}");
+                let payload = payload_kind(insn.get(0).unwrap()).is_some();
+                payloads += usize::from(payload);
+                // Operands are read inside the instruction, if it is whole.
+                let read = match operand {
+                    Operand::None => 1,
+                    Operand::StringJumbo => 3,
+                    Operand::Number => width_of(op),
+                    _ => 2,
+                };
+                assert!(payload || read <= width_of(op));
+            }
+        }
+        assert!(payloads > 1000 && truncated > 1000);
     }
 }

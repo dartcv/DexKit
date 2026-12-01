@@ -150,34 +150,43 @@ pub(crate) struct AggregateWork {
     pub target: u32,
 }
 
-/// An entry of `method_cross_info` / `field_cross_info`: the definition of a member in another
-/// dex, if it is bound to one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Binding {
-    dex: u16,
-    /// `u32::MAX` if unbound: a dex view has at most 4 GiB, and an id takes 8 bytes.
-    idx: u32,
+/// `method_cross_info` or `field_cross_info`: the definition in another dex of each member of
+/// this one, if it is bound to one.
+#[derive(Debug, Clone)]
+pub(crate) struct Bindings {
+    /// The dex and, from bit 16 on, the idx plus 1; 0 if unbound, so that a new table is memory
+    /// as it comes from the system. An idx is below `u32::MAX`: a dex view has at most 4 GiB,
+    /// and an id takes 8 bytes.
+    all: Vec<u64>,
 }
 
-impl Binding {
-    pub(crate) const NONE: Binding = Binding {
-        dex: 0,
-        idx: u32::MAX,
-    };
-
-    pub(crate) fn to(dex: u16, idx: u32) -> Self {
-        Binding { dex, idx }
+impl Bindings {
+    pub(crate) fn new(members: usize) -> Self {
+        Bindings {
+            all: vec![0; members],
+        }
     }
 
+    /// Binds `member`, if there is one.
+    pub(crate) fn set(&mut self, member: u32, dex: u16, idx: u32) {
+        if let Some(slot) = self.all.get_mut(member as usize) {
+            *slot = (u64::from(idx) + 1) << 16 | u64::from(dex);
+        }
+    }
+
+    /// `(dex_id, idx)` of the definition.
     #[inline]
-    fn get(self) -> Option<(u16, u32)> {
-        (self.idx != u32::MAX).then_some((self.dex, self.idx))
+    pub(crate) fn get(&self, member: u32) -> Option<(u16, u32)> {
+        match self.all.get(member as usize) {
+            None | Some(0) => None,
+            Some(&b) => Some((b as u16, ((b >> 16) - 1) as u32)),
+        }
     }
 }
 
 /// What `PutCrossRef` computes for one member kind: the binding of every member id
 /// (`*_cross_info`) and the pending work items.
-pub(crate) type CrossBindings = (Vec<Binding>, Vec<AggregateWork>);
+pub(crate) type CrossBindings = (Bindings, Vec<AggregateWork>);
 
 /// The cross-dex tables: the bindings of `PutCrossRef` and the aggregated reverse rows of
 /// `BuildCrossRefAggregates`, built by `DexKit` (see `xref`).
@@ -187,9 +196,9 @@ struct Cross {
     gate: FlagGate,
     /// K_CALLER_METHOD: `method_cross_info`, the definition of each method of a type another
     /// dex defines.
-    method_cross_info: OnceLock<Vec<Binding>>,
+    method_cross_info: OnceLock<Bindings>,
     /// K_FIELD_IDENTITY: `field_cross_info`.
-    field_cross_info: OnceLock<Vec<Binding>>,
+    field_cross_info: OnceLock<Bindings>,
     /// `pending_aggregate_method_work_items`, consumed by the caller aggregation.
     pending_method_work: Mutex<Vec<AggregateWork>>,
     /// `pending_aggregate_field_work_items`, consumed by the field aggregation.
@@ -709,19 +718,29 @@ impl DexItem {
         self.cross.gate.ready()
     }
 
+    /// `method_cross_info`, once built.
+    pub(crate) fn method_bindings(&self) -> Option<&Bindings> {
+        self.cross.method_cross_info.get()
+    }
+
+    /// `field_cross_info`, once built.
+    pub(crate) fn field_bindings(&self) -> Option<&Bindings> {
+        self.cross.field_cross_info.get()
+    }
+
     /// `method_cross_info[idx]`: `(dex_id, method_idx)` of the definition of method `idx`, a
     /// method of a type another dex defines. `None` until the `K_CALLER_METHOD` bindings are
     /// built, for a method of a type defined here, and for one the binding did not match.
     #[inline]
     pub fn method_cross_info(&self, idx: u32) -> Option<(u16, u32)> {
-        self.cross.method_cross_info.get()?.get(idx as usize)?.get()
+        self.cross.method_cross_info.get()?.get(idx)
     }
 
     /// `field_cross_info[idx]`, like [`DexItem::method_cross_info`] for the
     /// `K_FIELD_IDENTITY` bindings.
     #[inline]
     pub fn field_cross_info(&self, idx: u32) -> Option<(u16, u32)> {
-        self.cross.field_cross_info.get()?.get(idx as usize)?.get()
+        self.cross.field_cross_info.get()?.get(idx)
     }
 
     /// Publishes what `PutCrossRef` computed for this dex.

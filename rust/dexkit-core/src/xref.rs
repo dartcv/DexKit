@@ -45,7 +45,7 @@
 
 use std::sync::Arc;
 
-use crate::dex_item::{AggregateWork, Binding, CrossBindings, DexItem};
+use crate::dex_item::{AggregateWork, Bindings, CrossBindings, DexItem};
 use crate::dexkit::{DexKit, Dexes};
 use crate::exec::{run_all, ScopedExecutor};
 use crate::flags::*;
@@ -136,8 +136,8 @@ fn put_cross_ref(
     let keep_empty_field_bindings = item.ready_flags() & K_RW_FIELD_METHOD == 0;
     let dex = item.dex();
     let method_count = dex.method_count();
-    let mut methods = need_caller.then(|| (vec![Binding::NONE; method_count], Vec::new()));
-    let mut fields = need_field.then(|| (vec![Binding::NONE; dex.field_count()], Vec::new()));
+    let mut methods = need_caller.then(|| (Bindings::new(method_count), Vec::new()));
+    let mut fields = need_field.then(|| (Bindings::new(dex.field_count()), Vec::new()));
     let callers = item.method_caller_counts();
     let local_callers = |m: u32| callers.map_or(0, |c| c.local_count(m));
     let (gets, puts) = (item.field_get_counts(), item.field_put_counts());
@@ -174,7 +174,7 @@ fn put_cross_ref(
                 origin.class_method_ids(origin_type).iter().copied(),
                 |cur, ori| same_method_identity(item, cur, origin, ori),
                 |cur, ori| {
-                    info[cur as usize] = Binding::to(origin_dex, ori);
+                    info.set(cur, origin_dex, ori);
                     if local_callers(cur) != 0 {
                         work.push(AggregateWork {
                             source: cur,
@@ -191,9 +191,7 @@ fn put_cross_ref(
                 origin.class_field_ids(origin_type).iter(),
                 |cur, ori| same_field_identity(item, cur, origin, ori),
                 |cur, ori| {
-                    if let Some(slot) = info.get_mut(cur as usize) {
-                        *slot = Binding::to(origin_dex, ori);
-                    }
+                    info.set(cur, origin_dex, ori);
                     if keep_empty_field_bindings || local_rw(cur) {
                         work.push(AggregateWork {
                             source: cur,
@@ -222,7 +220,7 @@ fn for_each<T: Send, R: Send>(
 /// `PrepareCompactMethodIndex`: lays out the final rows of one reverse table across all dex
 /// files. `indexes[i]` holds dex `i`'s local counts as row sizes
 /// ([`layout_of`](CompactMethodIndex::layout_of)); `work[i]` its pending work items;
-/// `bound(i, row)` whether row `row` of dex `i` is bound to another dex.
+/// `bound(i)` which rows of dex `i` are bound to another dex.
 ///
 /// Afterwards every bound row's cursor is at the slot its edges take in the definition's row.
 /// Those of the unbound rows are still to be set, by [`source_cursors`].
@@ -231,11 +229,11 @@ fn for_each<T: Send, R: Send>(
 /// where C++ `CompactMethodIndex::Allocate` calls `std::abort()`. See [`empty_rows`].
 ///
 /// What concerns one dex runs in parallel; the imports, which concern two, do not.
-fn prepare_layout(
+fn prepare_layout<'b>(
     exec: &ScopedExecutor,
     indexes: &mut [CompactMethodIndex],
     work: &[Vec<AggregateWork>],
-    bound: impl Fn(usize, u32) -> bool + Sync,
+    bound: impl Fn(usize) -> Option<&'b Bindings> + Sync,
 ) -> bool {
     for (owner, items) in work.iter().enumerate() {
         for w in items {
@@ -253,8 +251,9 @@ fn prepare_layout(
         if !index.allocate() {
             return false;
         }
+        let bound = bound(owner);
         for row in 0..index.rows() as u32 {
-            if !bound(owner, row) {
+            if !is_bound(bound, row) {
                 index.reserve_local(row);
             }
         }
@@ -283,15 +282,21 @@ fn prepare_layout(
     true
 }
 
+/// Whether a row is bound to another dex.
+#[inline]
+fn is_bound(bindings: Option<&Bindings>, row: u32) -> bool {
+    bindings.is_some_and(|b| b.get(row).is_some())
+}
+
 /// The cursors the edges of dex `owner` are written with: `cursors`, those of
 /// [`prepare_layout`], with the ones of unbound rows at their begin.
 fn source_cursors(
     index: &CompactMethodIndex,
     mut cursors: Vec<u32>,
-    bound: impl Fn(u32) -> bool,
+    bound: Option<&Bindings>,
 ) -> Vec<u32> {
     for (row, cursor) in cursors.iter_mut().enumerate() {
-        if !bound(row as u32) {
+        if !is_bound(bound, row as u32) {
             *cursor = index.row_begin(row as u32);
         }
     }
@@ -428,7 +433,7 @@ impl DexKit {
         let rows = |i: &DexItem| i.dex().method_count();
         let mut callers = Self::local_counts(exec, items, DexItem::method_caller_counts, rows);
         let work: Vec<_> = items.iter().map(|i| i.pending_work(false)).collect();
-        let bound = |d: usize, row| items[d].method_cross_info(row).is_some();
+        let bound = |d: usize| items[d].method_bindings();
         if !prepare_layout(exec, &mut callers, &work, bound) {
             for item in items {
                 item.publish_callers(empty_rows(item.dex().method_count()));
@@ -441,13 +446,14 @@ impl DexKit {
             let Some(invoking) = source.method_invokings() else {
                 return;
             };
-            let mut cursors = source_cursors(&callers[s], cursors, |row| bound(s, row));
+            let bindings = bound(s);
+            let mut cursors = source_cursors(&callers[s], cursors, bindings);
             for t in source.class_def_types() {
                 for &caller in source.class_method_ids(t) {
                     for &invoked in invoking.get(caller as usize) {
                         let invoked = u32::from(invoked);
-                        let target = source
-                            .method_cross_info(invoked)
+                        let target = bindings
+                            .and_then(|b| b.get(invoked))
                             .map_or(s, |(d, _)| usize::from(d));
                         let edge = MethodReference {
                             dex: source.id(),
@@ -470,7 +476,7 @@ impl DexKit {
         let mut gets = Self::local_counts(exec, items, DexItem::field_get_counts, rows);
         let mut puts = Self::local_counts(exec, items, DexItem::field_put_counts, rows);
         let work: Vec<_> = items.iter().map(|i| i.pending_work(true)).collect();
-        let bound = |d: usize, row| items[d].field_cross_info(row).is_some();
+        let bound = |d: usize| items[d].field_bindings();
         if !prepare_layout(exec, &mut gets, &work, bound)
             || !prepare_layout(exec, &mut puts, &work, bound)
         {
@@ -490,14 +496,15 @@ impl DexKit {
             let Some(uses) = source.method_using_fields() else {
                 return;
             };
-            let mut get_cursors = source_cursors(&gets[s], get_cursors, |row| bound(s, row));
-            let mut put_cursors = source_cursors(&puts[s], put_cursors, |row| bound(s, row));
+            let bindings = bound(s);
+            let mut get_cursors = source_cursors(&gets[s], get_cursors, bindings);
+            let mut put_cursors = source_cursors(&puts[s], put_cursors, bindings);
             for t in source.class_def_types() {
                 for &method in source.class_method_ids(t) {
                     for &field_use in uses.get(method as usize) {
                         let (field, is_getter) = decode_field_use(field_use);
-                        let target = source
-                            .field_cross_info(field)
+                        let target = bindings
+                            .and_then(|b| b.get(field))
                             .map_or(s, |(d, _)| usize::from(d));
                         let edge = MethodReference {
                             dex: source.id(),
@@ -693,7 +700,10 @@ mod tests {
         ];
         let exec = ScopedExecutor::new(1);
         indexes.iter_mut().for_each(|i| i.begin_layout());
-        assert!(!prepare_layout(&exec, &mut indexes, &work, |d, _| d == 0));
+        let mut bindings = Bindings::new(1);
+        bindings.set(0, 1, 0);
+        let bound = |d: usize| (d == 0).then_some(&bindings);
+        assert!(!prepare_layout(&exec, &mut indexes, &work, bound));
 
         let empty = empty_rows(3);
         assert_eq!(empty.rows(), 3);

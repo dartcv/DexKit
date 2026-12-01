@@ -28,17 +28,23 @@
 //!    `allocate`, cursors and `write`, then `finish`. The slots are written through a shared
 //!    reference, so the rows of one dex can be filled by the jobs of several.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 
 /// `MethodReference`: a method of some dex.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[repr(C)]
 pub struct MethodReference {
     pub dex: u16,
     pub idx: u32,
 }
 
-/// A `MethodReference` while the payload is written: its dex and its idx.
-type Slot = [AtomicU32; 2];
+/// A `MethodReference` while the payload is written.
+#[derive(Debug, Default)]
+#[repr(C)]
+struct Slot {
+    dex: AtomicU16,
+    idx: AtomicU32,
+}
 
 #[derive(Debug, Default)]
 pub struct CompactMethodIndex {
@@ -208,21 +214,22 @@ impl CompactMethodIndex {
     /// ordering.
     #[inline]
     pub fn write(&self, position: usize, dex: u16, idx: u32) {
-        if let Some([d, i]) = self.slots.get(position) {
-            d.store(u32::from(dex), Ordering::Relaxed);
-            i.store(idx, Ordering::Relaxed);
+        if let Some(slot) = self.slots.get(position) {
+            slot.dex.store(dex, Ordering::Relaxed);
+            slot.idx.store(idx, Ordering::Relaxed);
         }
     }
 
     /// `ReleaseBuild`: drops the counts / cursors; from now on the rows can be read.
     pub fn finish(&mut self) {
         self.build = Vec::new();
-        // In place: a slot has the size and alignment of a reference.
+        // In place, as a slot has the size and alignment of a reference, and nothing to do, as
+        // it has the same layout.
         self.values = std::mem::take(&mut self.slots)
             .into_iter()
-            .map(|[dex, idx]| MethodReference {
-                dex: dex.into_inner() as u16,
-                idx: idx.into_inner(),
+            .map(|slot| MethodReference {
+                dex: slot.dex.into_inner(),
+                idx: slot.idx.into_inner(),
             })
             .collect();
     }

@@ -183,7 +183,7 @@ fn export_dex_file(env: &mut JNIEnv, ptr: jlong, out_dir: &JString) -> Result<()
 
 /// The engine behind `token`, or `None` for the zero token, for which every
 /// getter of `native-bridge.cpp` returns null without throwing.
-fn handle_or_null(token: jlong) -> Result<Option<Arc<DexKit>>, JniFail> {
+pub(crate) fn handle_or_null(token: jlong) -> Result<Option<Arc<DexKit>>, JniFail> {
     if token == 0 {
         Ok(None)
     } else {

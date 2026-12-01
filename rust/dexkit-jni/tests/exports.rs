@@ -89,3 +89,29 @@ fn native_reflect_exports_match_kotlin() {
     assert_eq!(kotlin.len(), 2, "unexpected Kotlin external count");
     assert_eq!(exported, kotlin);
 }
+
+/// Every `static native` of `InternalMetricsBridge.java` is exported, under its JNI name, with
+/// the feature and only with it.
+#[cfg(feature = "internal-metrics")]
+#[test]
+fn metrics_exports_match_java() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "../../dexkit/src/internalMetrics/java/org/luckypray/dexkit/InternalMetricsBridge.java",
+    );
+    let src = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let java: BTreeSet<String> = src
+        .split("static native ")
+        .skip(1)
+        .map(|rest| {
+            let (head, _) = rest.split_once('(').expect("a method");
+            let name = head.split_whitespace().last().expect("a name");
+            format!("Java_org_luckypray_dexkit_InternalMetricsBridge_{name}")
+        })
+        .collect();
+    let exported: BTreeSet<String> = dexkit::EXPORTED_METRICS_JNI
+        .iter()
+        .map(|n| (*n).to_owned())
+        .collect();
+    assert_eq!(java.len(), 6, "unexpected Java native count");
+    assert_eq!(exported, java);
+}

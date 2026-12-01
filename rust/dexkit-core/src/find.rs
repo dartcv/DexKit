@@ -71,6 +71,7 @@ use crate::results::{class_meta, field_descriptor, field_meta, method_descriptor
 use crate::scheduler::QueryPriority;
 use crate::schema::*;
 use crate::string_match::string_matches;
+use crate::trace::{QueryKind, QueryTrace};
 
 /// `BATCH_SIZE`: method and field ids per task; classes take half as many class_defs.
 pub const BATCH_SIZE: usize = 1000;
@@ -304,6 +305,7 @@ struct Found {
 fn gather<F>(
     cx: &Cx<'_>,
     exec: &dyn Executor,
+    trace: &QueryTrace,
     tasks: Vec<(usize, F)>,
     found: &mut Found,
 ) -> Result<(), MatchError>
@@ -316,8 +318,9 @@ where
         dexes.push(dex);
         jobs.push(move || match cx.early.should_exit(number) {
             true => Batch(Ok(Vec::new())),
-            false => task(number),
+            false => trace.run_task(|| task(number)),
         });
+        trace.task_submitted();
     }
     for (dex, Batch(batch)) in dexes.into_iter().zip(run_all(exec, jobs)) {
         let ids = batch?;
@@ -763,6 +766,7 @@ impl DexKit {
 
     /// `FindClass`: a `ClassMetaArrayHolder` of every matching class.
     pub fn find_class(&self, q: FindClass<'_>) -> Result<Vec<u8>, FindError> {
+        let trace = QueryTrace::begin(self);
         let ret = analyze_find_class(&q)?;
         let guard = self.enter_query(ret.need_flags);
         let items = guard.items();
@@ -789,8 +793,10 @@ impl DexKit {
             let item = &items[dex];
             let ids = class_declared(cx.scope(item), item, m, type_idx)?;
             found.rows.extend(ids.into_iter().map(|idx| (dex, idx)));
+            trace.preprocess_completed();
         } else {
-            let exec = guard.executor(cx.query_id, cx.early.priority());
+            trace.preprocess_completed();
+            let exec = guard.traced_executor(cx.query_id, cx.early.priority(), &trace);
             let mut tasks = Vec::new();
             for (dex, item) in items.iter().enumerate() {
                 if !declares_all(item, &ret.declare_class) {
@@ -813,8 +819,9 @@ impl DexKit {
                     }));
                 }
             }
-            gather(&cx, &*exec, tasks, &mut found)?;
+            gather(&cx, &*exec, &trace, tasks, &mut found)?;
         }
+        trace.workers_completed();
 
         let mut b = FlatBufferBuilder::new();
         let rows: Vec<_> = found
@@ -829,11 +836,14 @@ impl DexKit {
                 classes: Some(classes),
             },
         );
-        Ok(finish(b, root))
+        let bytes = finish(b, root);
+        trace.complete(self, QueryKind::FindClass, cx.early.priority());
+        Ok(bytes)
     }
 
     /// `FindMethod`: a `MethodMetaArrayHolder` of every matching method, once per descriptor.
     pub fn find_method(&self, q: FindMethod<'_>) -> Result<Vec<u8>, FindError> {
+        let trace = QueryTrace::begin(self);
         let ret = analyze_find_method(&q)?;
         let guard = self.enter_query(ret.need_flags);
         let items = guard.items();
@@ -861,8 +871,10 @@ impl DexKit {
             let item = &items[dex];
             let ids = method_declared(cx.scope(item), item, m, type_idx)?;
             found.rows.extend(ids.into_iter().map(|idx| (dex, idx)));
+            trace.preprocess_completed();
         } else {
-            let exec = guard.executor(cx.query_id, cx.early.priority());
+            trace.preprocess_completed();
+            let exec = guard.traced_executor(cx.query_id, cx.early.priority(), &trace);
             let mut tasks = Vec::new();
             for (dex, item) in items.iter().enumerate() {
                 if !declares_all(item, &ret.declare_class) {
@@ -885,8 +897,9 @@ impl DexKit {
                     }));
                 }
             }
-            gather(&cx, &*exec, tasks, &mut found)?;
+            gather(&cx, &*exec, &trace, tasks, &mut found)?;
         }
+        trace.workers_completed();
 
         let mut b = FlatBufferBuilder::new();
         let mut seen: HashSet<Vec<u8>> = HashSet::new();
@@ -905,11 +918,14 @@ impl DexKit {
                 methods: Some(methods),
             },
         );
-        Ok(finish(b, root))
+        let bytes = finish(b, root);
+        trace.complete(self, QueryKind::FindMethod, cx.early.priority());
+        Ok(bytes)
     }
 
     /// `FindField`: a `FieldMetaArrayHolder` of every matching field, once per descriptor.
     pub fn find_field(&self, q: FindField<'_>) -> Result<Vec<u8>, FindError> {
+        let trace = QueryTrace::begin(self);
         let ret = analyze_find_field(&q)?;
         let guard = self.enter_query(ret.need_flags);
         let items = guard.items();
@@ -933,8 +949,10 @@ impl DexKit {
             let item = &items[dex];
             let ids = field_declared(cx.scope(item), item, m, type_idx)?;
             found.rows.extend(ids.into_iter().map(|idx| (dex, idx)));
+            trace.preprocess_completed();
         } else {
-            let exec = guard.executor(cx.query_id, cx.early.priority());
+            trace.preprocess_completed();
+            let exec = guard.traced_executor(cx.query_id, cx.early.priority(), &trace);
             let mut tasks = Vec::new();
             for (dex, item) in items.iter().enumerate() {
                 if !declares_all(item, &ret.declare_class) {
@@ -951,8 +969,9 @@ impl DexKit {
                     }));
                 }
             }
-            gather(&cx, &*exec, tasks, &mut found)?;
+            gather(&cx, &*exec, &trace, tasks, &mut found)?;
         }
+        trace.workers_completed();
 
         let mut b = FlatBufferBuilder::new();
         let mut seen: HashSet<Vec<u8>> = HashSet::new();
@@ -971,7 +990,9 @@ impl DexKit {
                 fields: Some(fields),
             },
         );
-        Ok(finish(b, root))
+        let bytes = finish(b, root);
+        trace.complete(self, QueryKind::FindField, cx.early.priority());
+        Ok(bytes)
     }
 }
 
@@ -1037,7 +1058,7 @@ mod tests {
             })
             .collect();
         let mut found = Found { rows: Vec::new() };
-        gather(cx, exec, tasks, &mut found).expect("no task fails");
+        gather(cx, exec, &QueryTrace::default(), tasks, &mut found).expect("no task fails");
         found.rows
     }
 
@@ -1119,7 +1140,13 @@ mod tests {
                 (0, Box::new(|_| Batch(Err(MatchError::TooDeep)))),
             ];
             let mut found = Found { rows: Vec::new() };
-            let result = gather(&cx, &SerialExecutor::new(), tasks, &mut found);
+            let result = gather(
+                &cx,
+                &SerialExecutor::new(),
+                &QueryTrace::default(),
+                tasks,
+                &mut found,
+            );
             assert_eq!(result.is_ok(), ok, "find_first={find_first}");
         }
     }
@@ -1150,7 +1177,7 @@ mod tests {
                 })
                 .collect();
             let mut found = Found { rows: Vec::new() };
-            assert!(gather(&cx, exec, tasks, &mut found).is_err());
+            assert!(gather(&cx, exec, &QueryTrace::default(), tasks, &mut found).is_err());
         }
     }
 
@@ -1186,7 +1213,14 @@ mod tests {
             })
             .collect();
         let mut found = Found { rows: Vec::new() };
-        gather(&cx, &SerialExecutor::new(), tasks, &mut found).expect("no task fails");
+        gather(
+            &cx,
+            &SerialExecutor::new(),
+            &QueryTrace::default(),
+            tasks,
+            &mut found,
+        )
+        .expect("no task fails");
 
         // Without find_first nothing stops.
         let cx = kit.find_cx(&[], None, None, false, None, None, false);

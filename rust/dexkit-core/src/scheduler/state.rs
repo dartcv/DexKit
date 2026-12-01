@@ -31,10 +31,14 @@
 //! neither run nor drop a task, so they cannot panic because of one.
 
 use std::collections::VecDeque;
+#[cfg(feature = "internal-metrics")]
+use std::sync::Arc;
 
 use hashbrown::HashMap;
 
 use super::QueryPriority;
+#[cfg(feature = "internal-metrics")]
+use crate::metrics::{QueryMetrics, QuerySchedulerMetricsSnapshot};
 
 /// `DispatchTask`: a task to run now. [`SchedulerState::task_finished`] must follow.
 pub(super) struct DispatchTask<T> {
@@ -56,6 +60,9 @@ struct QuerySlot<T> {
     base_dispatch_budget: usize,
     bonus_dispatch_budget: usize,
     pending_tasks: VecDeque<T>,
+    /// `query_context`, as far as the dispatch uses it.
+    #[cfg(feature = "internal-metrics")]
+    query_metrics: Option<Arc<QueryMetrics>>,
 }
 
 impl<T> Default for QuerySlot<T> {
@@ -73,6 +80,8 @@ impl<T> Default for QuerySlot<T> {
             base_dispatch_budget: 0,
             bonus_dispatch_budget: 0,
             pending_tasks: VecDeque::new(),
+            #[cfg(feature = "internal-metrics")]
+            query_metrics: None,
         }
     }
 }
@@ -135,6 +144,8 @@ pub(super) struct SchedulerState<T> {
     next_dispatch_sequence: u64,
     last_query_share_count: usize,
     total_in_flight: usize,
+    #[cfg(feature = "internal-metrics")]
+    pub(super) metrics: QuerySchedulerMetricsSnapshot,
 }
 
 type Out<T> = VecDeque<DispatchTask<T>>;
@@ -150,6 +161,8 @@ impl<T> SchedulerState<T> {
             next_dispatch_sequence: 1,
             last_query_share_count: 1,
             total_in_flight: 0,
+            #[cfg(feature = "internal-metrics")]
+            metrics: Default::default(),
         }
     }
 
@@ -168,6 +181,23 @@ impl<T> SchedulerState<T> {
         let slot = self.query_slots.entry(query_id).or_default();
         slot.priority = priority;
         slot.attached = true;
+    }
+
+    /// The `query_context` of `AttachQuery`.
+    #[cfg(feature = "internal-metrics")]
+    pub(super) fn measure(&mut self, query_id: u64, metrics: Option<Arc<QueryMetrics>>) {
+        if let Some(slot) = self.query_slots.get_mut(&query_id) {
+            slot.query_metrics = metrics;
+        }
+    }
+
+    /// `UpdateMaxRunnableQueueSizeLocked`.
+    #[cfg(feature = "internal-metrics")]
+    fn update_max_runnable_queue_size(&mut self) {
+        let size =
+            self.base_runnable_queries.len() + self.latency_sensitive_bonus_runnable_queries.len();
+        let max = &mut self.metrics.max_runnable_queue_size;
+        *max = size.max(*max);
     }
 
     /// `ActivateQuery`: the query has submitted its tasks, they may run.
@@ -195,6 +225,10 @@ impl<T> SchedulerState<T> {
             return;
         };
         slot.attached = false;
+        #[cfg(feature = "internal-metrics")]
+        {
+            slot.query_metrics = None;
+        }
         self.sync_query_share_count();
         self.try_erase_slot(query_id);
         self.dispatch_ready_tasks(out);
@@ -246,13 +280,17 @@ impl<T> SchedulerState<T> {
         tasks
     }
 
-    /// `QueryShareCountLocked`.
-    fn query_share_count(&self) -> usize {
+    /// `VisibleQueryShareCountLocked`.
+    fn visible_query_share_count(&self) -> usize {
         self.query_slots
             .values()
             .filter(|slot| slot.is_visible())
             .count()
-            .max(1)
+    }
+
+    /// `QueryShareCountLocked`.
+    fn query_share_count(&self) -> usize {
+        self.visible_query_share_count().max(1)
     }
 
     /// `ComputeDispatchRoundPolicy`.
@@ -276,7 +314,17 @@ impl<T> SchedulerState<T> {
     fn sync_query_share_count(&mut self) -> DispatchRoundPolicy {
         let query_share_count = self.query_share_count();
         let policy = self.policy(query_share_count);
+        #[cfg(feature = "internal-metrics")]
+        {
+            self.metrics.share_count_syncs += 1;
+            let max = &mut self.metrics.max_visible_query_share_count;
+            *max = query_share_count.max(*max);
+        }
         if query_share_count != self.last_query_share_count {
+            #[cfg(feature = "internal-metrics")]
+            {
+                self.metrics.share_count_changes += 1;
+            }
             self.last_query_share_count = query_share_count;
             self.rebalance_dispatch_budgets(policy);
             self.rebuild_runnable_queues(policy);
@@ -285,6 +333,10 @@ impl<T> SchedulerState<T> {
     }
 
     fn rebalance_dispatch_budgets(&mut self, policy: DispatchRoundPolicy) {
+        #[cfg(feature = "internal-metrics")]
+        {
+            self.metrics.budget_rebalances += 1;
+        }
         for slot in self.query_slots.values_mut().filter(|s| s.activated) {
             slot.base_dispatch_budget = slot
                 .base_dispatch_budget
@@ -302,6 +354,10 @@ impl<T> SchedulerState<T> {
             slot.queued = false;
         }
         self.enqueue_candidates(policy.query_in_flight_limit);
+        #[cfg(feature = "internal-metrics")]
+        {
+            self.metrics.runnable_queue_rebuilds += 1;
+        }
     }
 
     /// The order of the queries in a queue (`RunnableQueryLessLocked`).
@@ -340,11 +396,17 @@ impl<T> SchedulerState<T> {
         let any = !base.is_empty() || !bonus.is_empty();
         self.base_runnable_queries.extend(base);
         self.latency_sensitive_bonus_runnable_queries.extend(bonus);
+        #[cfg(feature = "internal-metrics")]
+        self.update_max_runnable_queue_size();
         any
     }
 
     /// `RefillDispatchBudgetsLocked`: a new round. Whether anything can run in it.
     fn refill_dispatch_budgets(&mut self) -> bool {
+        #[cfg(feature = "internal-metrics")]
+        {
+            self.metrics.refill_rounds += 1;
+        }
         let policy = self.sync_query_share_count();
         for slot in self.query_slots.values_mut() {
             if slot.activated
@@ -383,6 +445,8 @@ impl<T> SchedulerState<T> {
             false => &mut self.base_runnable_queries,
         }
         .insert(position, query_id);
+        #[cfg(feature = "internal-metrics")]
+        self.update_max_runnable_queue_size();
     }
 
     fn try_erase_slot(&mut self, query_id: u64) {
@@ -429,6 +493,8 @@ impl<T> SchedulerState<T> {
             };
             let sequence = self.next_dispatch_sequence;
             self.next_dispatch_sequence += 1;
+            #[cfg(feature = "internal-metrics")]
+            let bonus = slot.base_dispatch_budget == 0;
             if slot.base_dispatch_budget != 0 {
                 slot.base_dispatch_budget -= 1;
                 slot.last_base_dispatch_sequence = sequence;
@@ -437,7 +503,28 @@ impl<T> SchedulerState<T> {
                 slot.last_bonus_dispatch_sequence = sequence;
             }
             slot.in_flight += 1;
+            #[cfg(feature = "internal-metrics")]
+            let measured = slot.query_metrics.clone().map(|metrics| {
+                // C++ counts the shares before the task is in flight: a query whose only
+                // task this is takes none.
+                let alone = slot.pending_tasks.is_empty() && slot.in_flight == 1;
+                (metrics, slot.in_flight, usize::from(slot.attached && alone))
+            });
             self.total_in_flight += 1;
+            #[cfg(feature = "internal-metrics")]
+            {
+                self.metrics.dispatched_tasks += 1;
+                match bonus {
+                    true => self.metrics.bonus_dispatched_tasks += 1,
+                    false => self.metrics.base_dispatched_tasks += 1,
+                }
+                let max = &mut self.metrics.max_total_in_flight;
+                *max = self.total_in_flight.max(*max);
+                if let Some((metrics, in_flight, hidden)) = measured {
+                    let visible = self.visible_query_share_count().saturating_sub(hidden);
+                    metrics.mark_task_dispatched(bonus, in_flight, visible.max(1));
+                }
+            }
             self.try_enqueue_runnable(query_id);
             out.push_back(DispatchTask { query_id, task });
         }
@@ -666,5 +753,54 @@ mod tests {
             assert_eq!(submitted, finished + withdrawn);
             assert!(sim.state.query_slots.is_empty());
         }
+    }
+
+    /// The numbers are what the unmodified `query_scheduler.h` counts for the same calls.
+    #[cfg(feature = "internal-metrics")]
+    #[test]
+    fn counters_are_those_of_cpp() {
+        let mut sim = Sim::new(4);
+        let metrics = [Arc::new(QueryMetrics::new()), Arc::new(QueryMetrics::new())];
+        sim.state.attach(1, Normal);
+        sim.state.attach(2, LatencySensitive);
+        for (id, metrics) in [1, 2].into_iter().zip(&metrics) {
+            sim.state.measure(id, Some(metrics.clone()));
+        }
+        for id in [1, 2] {
+            for _ in 0..8 {
+                sim.state.submit(id, "t", &mut sim.running);
+            }
+        }
+        sim.activate(1);
+        sim.activate(2);
+        sim.drain();
+        sim.state.detach(1, &mut sim.running);
+        sim.state.detach(2, &mut sim.running);
+        let want = QuerySchedulerMetricsSnapshot {
+            share_count_syncs: 64,
+            share_count_changes: 2,
+            budget_rebalances: 2,
+            runnable_queue_rebuilds: 2,
+            refill_rounds: 28,
+            dispatched_tasks: 16,
+            base_dispatched_tasks: 14,
+            bonus_dispatched_tasks: 2,
+            max_total_in_flight: 4,
+            max_visible_query_share_count: 2,
+            max_runnable_queue_size: 1,
+        };
+        assert_eq!(sim.state.metrics, want);
+        let counts = metrics.map(|metrics| {
+            let m = metrics.snapshot();
+            assert!(m.first_dispatch_delay_ns >= 0);
+            assert_eq!(
+                m.first_bonus_dispatch_delay_ns >= 0,
+                m.bonus_dispatched_tasks != 0
+            );
+            let (base, bonus) = (m.base_dispatched_tasks, m.bonus_dispatched_tasks);
+            assert_eq!(m.dispatched_tasks, base + bonus);
+            (base, bonus, m.max_in_flight, m.max_query_share_count)
+        });
+        assert_eq!(counts, [(8, 0, 2, 2), (6, 2, 2, 2)]);
     }
 }

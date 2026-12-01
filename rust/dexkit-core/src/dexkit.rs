@@ -44,6 +44,7 @@ use crate::gate::FlagGate;
 use crate::index::ClassDeclMap;
 use crate::mmap::{map_file, Image};
 use crate::scheduler::{QueryExecutor, QueryPriority, SharedScheduler};
+use crate::trace::QueryTrace;
 use crate::zip::extract_dex_images;
 
 /// `sizeof(dex::Header)` in the C++ core: the largest (v41) header.
@@ -136,11 +137,22 @@ impl QueryGuard<'_> {
     ///
     /// Unlike C++ it has no skip hint for `find_first` queries, see [`crate::exec`] (R38).
     pub fn executor(&self, query_id: u64, priority: QueryPriority) -> Box<dyn Executor + '_> {
+        self.traced_executor(query_id, priority, &QueryTrace::default())
+    }
+
+    /// [`executor`](Self::executor) of a query measured by `trace`.
+    pub(crate) fn traced_executor(
+        &self,
+        query_id: u64,
+        priority: QueryPriority,
+        trace: &QueryTrace,
+    ) -> Box<dyn Executor + '_> {
         match &self.test_executor {
             Some(exec) => Box::new(&**exec),
             None => {
                 let pool = self.kit.query_scheduler(self.kit.thread_num());
-                Box::new(QueryExecutor::new(pool, query_id, priority, None))
+                let exec = QueryExecutor::new(pool, query_id, priority, None);
+                Box::new(exec.traced(trace))
             }
         }
     }
@@ -211,6 +223,8 @@ pub struct DexKit {
     test_executor: RwLock<Option<Arc<dyn Executor + Send + Sync>>>,
     /// Called by every warm-up, if set (tests only).
     test_warm_up: RwLock<Option<WarmUpHook>>,
+    #[cfg(feature = "internal-metrics")]
+    metrics: crate::metrics::EngineMetrics,
     /// Aggregate builds per flag bit, to prove each is built once.
     #[cfg(test)]
     aggregate_builds: [AtomicU32; 32],
@@ -240,6 +254,8 @@ impl DexKit {
             root_string_prefilter: AtomicBool::new(true),
             test_executor: RwLock::new(None),
             test_warm_up: RwLock::new(None),
+            #[cfg(feature = "internal-metrics")]
+            metrics: Default::default(),
             #[cfg(test)]
             aggregate_builds: Default::default(),
             #[cfg(test)]
@@ -383,6 +399,20 @@ impl DexKit {
         drop(pool);
         drop(old);
         scheduler
+    }
+
+    #[cfg(feature = "internal-metrics")]
+    pub(crate) fn metrics(&self) -> &crate::metrics::EngineMetrics {
+        &self.metrics
+    }
+
+    /// The current query pool, if a query made one.
+    #[cfg(feature = "internal-metrics")]
+    pub(crate) fn current_query_pool(&self) -> Option<Arc<SharedScheduler>> {
+        self.query_pool
+            .lock()
+            .as_ref()
+            .map(|(_, pool)| pool.clone())
     }
 
     /// The workers of the current query pool, 0 if there is none. For tests that queries run

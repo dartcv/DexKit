@@ -23,6 +23,7 @@
 
 use std::any::Any;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use parking_lot::{Condvar, Mutex};
@@ -30,6 +31,7 @@ use parking_lot::{Condvar, Mutex};
 use super::task::{discard, packaged};
 use super::{QueryPriority, SharedScheduler, Task, TaskHandle};
 use crate::exec::{Executor, Job, SerialExecutor};
+use crate::trace::QueryTrace;
 
 /// `should_skip_task`.
 pub type ShouldSkip = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -43,6 +45,9 @@ pub struct QueryExecutor {
     scheduler: Arc<SharedScheduler>,
     query_id: u64,
     should_skip: Option<ShouldSkip>,
+    /// `submission_completed_`.
+    activated: AtomicBool,
+    trace: QueryTrace,
 }
 
 impl std::fmt::Debug for QueryExecutor {
@@ -66,7 +71,17 @@ impl QueryExecutor {
             scheduler,
             query_id,
             should_skip,
+            activated: AtomicBool::new(false),
+            trace: QueryTrace::default(),
         }
+    }
+
+    /// Has `trace` measure the query. Called before anything is submitted.
+    pub(crate) fn traced(mut self, trace: &QueryTrace) -> Self {
+        #[cfg(feature = "internal-metrics")]
+        self.scheduler.measure(self.query_id, trace.metrics());
+        self.trace = trace.clone();
+        self
     }
 
     pub fn query_id(&self) -> u64 {
@@ -88,15 +103,17 @@ impl QueryExecutor {
         handle
     }
 
-    /// `OnSubmissionComplete`: the submitted tasks may run.
+    /// `OnSubmissionComplete`: the submitted tasks may run, and those submitted later.
     pub fn activate(&self) {
-        self.scheduler.activate(self.query_id);
+        if !self.activated.swap(true, Ordering::AcqRel) {
+            self.scheduler.activate(self.query_id);
+        }
     }
 }
 
 impl Drop for QueryExecutor {
     fn drop(&mut self) {
-        self.scheduler.activate(self.query_id);
+        self.activate();
         self.scheduler.detach(self.query_id);
     }
 }
@@ -238,8 +255,9 @@ impl Executor for QueryExecutor {
             tasks.push(Task::new(move || job.run()));
         }
         self.scheduler.submit_all(self.query_id, tasks);
-        self.scheduler.activate(self.query_id);
+        self.activate();
         wait.activated = true;
+        self.trace.submission_completed();
         drop(wait);
         let panic = latch.state.lock().panic.take();
         if let Some((_, panic)) = panic {
@@ -252,7 +270,7 @@ impl Executor for QueryExecutor {
 mod tests {
     use super::*;
     use crate::matcher::next_query_id;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     /// What `execute` does if it unwinds between two submissions: the queued jobs, which no
     /// activation will start, are taken back and dropped, the others are dropped too, and

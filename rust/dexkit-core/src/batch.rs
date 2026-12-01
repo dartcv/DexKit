@@ -64,6 +64,7 @@ use crate::results::{class_meta, method_meta};
 use crate::scheduler::QueryPriority;
 use crate::schema::*;
 use crate::string_match::normalize_similar_regex;
+use crate::trace::{QueryKind, QueryTrace};
 
 type Matchers<'q> = Option<Vector<'q, ForwardsUOffset<BatchUsingStringsMatcher<'q>>>>;
 
@@ -406,6 +407,7 @@ fn run(
     guard: &QueryGuard<'_>,
     plan: &Plan<'_>,
     filter: &Filter,
+    trace: &QueryTrace,
     search: fn(&Plan<'_>, &DexItem, &Filter, &StringMemoBudget) -> Rows,
 ) -> Vec<Vec<(usize, u32)>> {
     let budget = StringMemoBudget::default();
@@ -413,15 +415,20 @@ fn run(
     let tasks = guard
         .items()
         .iter()
-        .map(|item: &Arc<DexItem>| move || search(plan, item, filter, budget))
+        .map(|item: &Arc<DexItem>| {
+            trace.task_submitted();
+            move || trace.run_task(|| search(plan, item, filter, budget))
+        })
         .collect();
     let mut merged = vec![Vec::new(); plan.keys.len()];
-    let exec = guard.executor(next_query_id(), QueryPriority::Normal);
+    trace.preprocess_completed();
+    let exec = guard.traced_executor(next_query_id(), QueryPriority::Normal, trace);
     for (dex, rows) in run_all(&*exec, tasks).into_iter().enumerate() {
         for (group, ids) in merged.iter_mut().zip(rows) {
             group.extend(ids.into_iter().map(|id| (dex, id)));
         }
     }
+    trace.workers_completed();
     merged
 }
 
@@ -431,6 +438,7 @@ impl DexKit {
         &self,
         q: BatchFindClassUsingStrings<'_>,
     ) -> Result<Vec<u8>, FindError> {
+        let trace = QueryTrace::begin(self);
         let plan = Plan::new(q.matchers())?;
         let filter = Filter::new(
             q.search_packages(),
@@ -440,7 +448,7 @@ impl DexKit {
             None,
         );
         let guard = self.enter_query(K_USING_STRING);
-        let found = run(&guard, &plan, &filter, classes_of_dex);
+        let found = run(&guard, &plan, &filter, &trace, classes_of_dex);
         let mut b = FlatBufferBuilder::new();
         let mut items: Vec<WIPOffset<_>> = Vec::with_capacity(found.len());
         for (key, rows) in plan.keys.iter().zip(found) {
@@ -457,7 +465,13 @@ impl DexKit {
         let items = Some(b.create_vector(&items));
         let root =
             BatchClassMetaArrayHolder::create(&mut b, &BatchClassMetaArrayHolderArgs { items });
-        Ok(finish(b, root))
+        let bytes = finish(b, root);
+        trace.complete(
+            self,
+            QueryKind::BatchFindClassUsingStrings,
+            QueryPriority::Normal,
+        );
+        Ok(bytes)
     }
 
     /// `BatchFindMethodUsingStrings`: a `BatchMethodMetaArrayHolder` with one item per union
@@ -466,6 +480,7 @@ impl DexKit {
         &self,
         q: BatchFindMethodUsingStrings<'_>,
     ) -> Result<Vec<u8>, FindError> {
+        let trace = QueryTrace::begin(self);
         let plan = Plan::new(q.matchers())?;
         let filter = Filter::new(
             q.search_packages(),
@@ -475,7 +490,7 @@ impl DexKit {
             q.in_methods(),
         );
         let guard = self.enter_query(K_USING_STRING);
-        let found = run(&guard, &plan, &filter, methods_of_dex);
+        let found = run(&guard, &plan, &filter, &trace, methods_of_dex);
         let mut b = FlatBufferBuilder::new();
         let mut items: Vec<WIPOffset<_>> = Vec::with_capacity(found.len());
         for (key, rows) in plan.keys.iter().zip(found) {
@@ -492,6 +507,12 @@ impl DexKit {
         let items = Some(b.create_vector(&items));
         let root =
             BatchMethodMetaArrayHolder::create(&mut b, &BatchMethodMetaArrayHolderArgs { items });
-        Ok(finish(b, root))
+        let bytes = finish(b, root);
+        trace.complete(
+            self,
+            QueryKind::BatchFindMethodUsingStrings,
+            QueryPriority::Normal,
+        );
+        Ok(bytes)
     }
 }

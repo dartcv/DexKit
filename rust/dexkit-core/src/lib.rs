@@ -33,11 +33,14 @@ mod gate;
 pub mod getters;
 pub mod index;
 pub mod matcher;
+#[cfg(feature = "internal-metrics")]
+pub mod metrics;
 pub mod mmap;
 pub mod results;
 pub mod scheduler;
 pub mod schema;
 pub mod string_match;
+mod trace;
 pub mod xref;
 pub mod zip;
 

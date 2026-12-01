@@ -267,6 +267,24 @@ impl SharedScheduler {
         self.update(|state, _| state.attach(id, priority));
     }
 
+    /// The `query_context` of `AttachQuery`: the dispatches of query `id` count in `metrics`.
+    #[cfg(feature = "internal-metrics")]
+    fn measure(&self, id: u64, metrics: Option<Arc<crate::metrics::QueryMetrics>>) {
+        self.shared.state.lock().dispatch.measure(id, metrics);
+    }
+
+    /// `GetMetricsSnapshot`.
+    #[cfg(feature = "internal-metrics")]
+    pub fn metrics_snapshot(&self) -> crate::metrics::QuerySchedulerMetricsSnapshot {
+        self.shared.state.lock().dispatch.metrics
+    }
+
+    /// `ResetMetrics`.
+    #[cfg(feature = "internal-metrics")]
+    pub fn reset_metrics(&self) {
+        self.shared.state.lock().dispatch.metrics = Default::default();
+    }
+
     /// `Submit`: queues a task, which starts after [`activate`](Self::activate).
     pub fn submit(&self, id: u64, task: Task) {
         self.update(|state, ready| state.submit(id, task, ready));

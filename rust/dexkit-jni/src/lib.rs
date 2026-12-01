@@ -28,11 +28,15 @@ pub mod bridge;
 mod classloader;
 pub mod exceptions;
 mod logging;
+#[cfg(feature = "internal-metrics")]
+pub mod metrics;
 #[cfg(feature = "record")]
 mod record;
 pub mod reflect;
 
 pub use bridge::EXPORTED_JNI;
+#[cfg(feature = "internal-metrics")]
+pub use metrics::EXPORTED_METRICS_JNI;
 pub use reflect::EXPORTED_REFLECT_JNI;
 
 /// Called by the JVM when the library is loaded; sets up logging once.

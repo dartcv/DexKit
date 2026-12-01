@@ -79,6 +79,10 @@ struct Counts {
     rows: usize,
 }
 
+/// The identity of the `demo.apk` that `EXPECTED` was counted on. Changed by hand, with
+/// `EXPECTED`, when another build is recorded.
+const DEMO_IDENTITY: &str = "2f66ef87b18a3a1d";
+
 /// `(set, op, entries, non-empty)`, exactly as recorded. A demo.apk other than the recorded one
 /// must give at least half of its numbers.
 #[rustfmt::skip]
@@ -123,6 +127,9 @@ const EXPECTED: &[(&str, Op, usize, usize)] = &[
     ("demo", Op::GetCallMethods, 126, 39),
     ("demo", Op::GetInvokeMethods, 126, 122),
     ("demo", Op::GetMethodUsingStrings, 126, 29),
+    ("demo", Op::GetMethodUsingFields, 125, 79),
+    ("demo", Op::FieldGetMethods, 55, 35),
+    ("demo", Op::FieldPutMethods, 55, 31),
 ];
 
 struct SetReport {
@@ -227,10 +234,20 @@ fn sets() -> Vec<PathBuf> {
 }
 
 /// Why the corpus is not the one `MANIFEST` describes, or an image is not the one its set is named
-/// after; empty when it is.
+/// after, or the demo set is not [`DEMO_IDENTITY`]; empty when it is.
 fn corpus_problems() -> Vec<String> {
     let mut found = problems(&corpus_dir());
     found.extend(sets().iter().filter_map(|dir| image_problem(dir)));
+    let demo: Vec<String> = sets()
+        .iter()
+        .map(|dir| dir.file_name().unwrap().to_str().unwrap().to_owned())
+        .filter(|set| set.starts_with("demo"))
+        .collect();
+    if demo != [format!("demo-{DEMO_IDENTITY}")] {
+        found.push(format!(
+            "the demo sets are {demo:?}, EXPECTED is of demo-{DEMO_IDENTITY}"
+        ));
+    }
     found
 }
 

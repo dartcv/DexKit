@@ -23,11 +23,10 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use flate2::read::DeflateDecoder;
+use flate2::{Decompress, FlushDecompress, Status};
 
 use crate::error::{Error, Result};
 use crate::mmap::Image;
@@ -533,15 +532,7 @@ impl<'a> ZipEntry<'a> {
                 if m.uncomp_size > (len as u64).saturating_mul(MAX_DEFLATE_RATIO) {
                     return None;
                 }
-                let want = usize::try_from(m.uncomp_size).ok()?;
-                // `want` comes from the archive; never preallocate more than a
-                // bounded amount and let the buffer grow with real output.
-                let mut out = Vec::with_capacity(want.min(MAX_PREALLOC));
-                // Read one byte past the expected size to detect streams that
-                // are longer than advertised.
-                let mut dec = DeflateDecoder::new(data).take(want as u64 + 1);
-                dec.read_to_end(&mut out).ok()?;
-                (out.len() == want).then_some(Cow::Owned(out))
+                inflate(data, usize::try_from(m.uncomp_size).ok()?).map(Cow::Owned)
             }
             _ => None,
         }
@@ -555,6 +546,36 @@ impl<'a> ZipEntry<'a> {
             return None;
         }
         self.compressed_range()
+    }
+}
+
+/// The deflate stream at the start of `data`, if it ends and is of `want` bytes.
+///
+/// It is written to its place at once. A reader would hand it out in pieces, and keep the last
+/// 32 KiB of every piece to copy from.
+fn inflate(data: &[u8], want: usize) -> Option<Vec<u8>> {
+    // `want` comes from the archive; never preallocate more than a bounded amount and let the
+    // buffer grow with real output. One byte more than expected detects streams that are longer
+    // than advertised.
+    let limit = want.checked_add(1)?;
+    let mut out = Vec::with_capacity(limit.min(MAX_PREALLOC));
+    let mut dec = Decompress::new(false);
+    loop {
+        let read = usize::try_from(dec.total_in()).ok()?;
+        let written = out.len();
+        let status = dec.decompress_vec(data.get(read..)?, &mut out, FlushDecompress::None);
+        if status.ok()? == Status::StreamEnd {
+            return (out.len() == want).then_some(out);
+        }
+        if out.len() > want {
+            return None;
+        }
+        if out.len() == out.capacity() {
+            out.reserve_exact((limit - out.len()).min(out.len().max(MAX_PREALLOC)));
+        } else if dec.total_in() == read as u64 && out.len() == written {
+            // There is space for output and nothing comes: the stream is cut off.
+            return None;
+        }
     }
 }
 
@@ -637,4 +658,58 @@ pub fn extract_dex_images(img: Arc<Image>, unzip_threads: usize) -> Result<Vec<I
         }
     });
     Ok(results.into_iter().flatten().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::read::DeflateDecoder;
+    use flate2::write::DeflateEncoder;
+    use flate2::Compression;
+    use std::io::{Read, Write};
+
+    /// What a reader makes of a stream, which must be of `want` bytes.
+    fn read_whole(data: &[u8], want: usize) -> Option<Vec<u8>> {
+        let mut out = vec![];
+        let mut reader = DeflateDecoder::new(data).take(want as u64 + 1);
+        reader.read_to_end(&mut out).ok()?;
+        (out.len() == want).then_some(out)
+    }
+
+    /// Streams that are cut off, go on behind their end, are damaged or have another length.
+    #[test]
+    fn inflates_what_a_reader_inflates() {
+        let text: Vec<u8> = (0..3000u32)
+            .flat_map(|i| (i * i % 251).to_le_bytes())
+            .collect();
+        for level in [
+            Compression::none(),
+            Compression::fast(),
+            Compression::best(),
+        ] {
+            let mut encoder = DeflateEncoder::new(vec![], level);
+            encoder.write_all(&text).unwrap();
+            let whole = encoder.finish().unwrap();
+            assert_eq!(inflate(&whole, text.len()).as_deref(), Some(&text[..]));
+            let mut accepted = 0;
+            let mut check = |data: &[u8], want: usize| {
+                let got = inflate(data, want);
+                accepted += usize::from(got.is_some());
+                assert!(got == read_whole(data, want), "{} of {want}", data.len());
+            };
+            for want in [0, 1, text.len() - 1, text.len(), text.len() + 1] {
+                check(&whole, want);
+                check(&[&whole[..], b"more"].concat(), want);
+                check(&[], want);
+            }
+            let step = whole.len() / 300 + 1;
+            for cut in (0..whole.len()).step_by(step).chain([whole.len() - 1]) {
+                check(&whole[..cut], text.len());
+                let mut damaged = whole.clone();
+                damaged[cut] ^= 0x10;
+                check(&damaged, text.len());
+            }
+            assert!(accepted >= 2);
+        }
+    }
 }

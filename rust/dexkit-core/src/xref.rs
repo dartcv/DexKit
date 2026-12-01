@@ -209,23 +209,35 @@ fn put_cross_ref(
     (methods, fields)
 }
 
+/// `f` on every element, in parallel. What it returns, in order.
+fn for_each<T: Send, R: Send>(
+    exec: &ScopedExecutor,
+    all: impl IntoIterator<Item = T>,
+    f: impl Fn(usize, T) -> R + Sync,
+) -> Vec<R> {
+    let f = &f;
+    let jobs = all.into_iter().enumerate();
+    run_all(exec, jobs.map(|(i, x)| move || f(i, x)).collect())
+}
+
 /// `PrepareCompactMethodIndex`: lays out the final rows of one reverse table across all dex
-/// files. `indexes[i]` holds dex `i`'s local counts; `work[i]` its pending work items;
+/// files. `indexes[i]` holds dex `i`'s local counts as row sizes
+/// ([`layout_of`](CompactMethodIndex::layout_of)); `work[i]` its pending work items;
 /// `bound(i, row)` whether row `row` of dex `i` is bound to another dex.
 ///
-/// Afterwards every unbound row's cursor is at its begin and every bound row's cursor at the
-/// slot its edges take in the definition's row.
+/// Afterwards every bound row's cursor is at the slot its edges take in the definition's row.
+/// Those of the unbound rows are still to be set, by [`source_cursors`].
 ///
 /// `false` when some dex's total (local plus imported edges) does not fit a `u32` boundary,
 /// where C++ `CompactMethodIndex::Allocate` calls `std::abort()`. See [`empty_rows`].
+///
+/// What concerns one dex runs in parallel; the imports, which concern two, do not.
 fn prepare_layout(
+    exec: &ScopedExecutor,
     indexes: &mut [CompactMethodIndex],
     work: &[Vec<AggregateWork>],
-    bound: impl Fn(usize, u32) -> bool,
+    bound: impl Fn(usize, u32) -> bool + Sync,
 ) -> bool {
-    for index in indexes.iter_mut() {
-        index.begin_layout();
-    }
     for (owner, items) in work.iter().enumerate() {
         for w in items {
             let count = indexes[owner].local_count(w.source);
@@ -238,7 +250,7 @@ fn prepare_layout(
             }
         }
     }
-    for (owner, index) in indexes.iter_mut().enumerate() {
+    let allocated = for_each(exec, indexes.iter_mut(), |owner, index| {
         if !index.allocate() {
             return false;
         }
@@ -247,6 +259,10 @@ fn prepare_layout(
                 index.reserve_local(row);
             }
         }
+        true
+    });
+    if allocated.contains(&false) {
+        return false;
     }
     for (owner, items) in work.iter().enumerate() {
         for w in items {
@@ -265,17 +281,22 @@ fn prepare_layout(
             indexes[owner].set_import_cursor(w.source, begin);
         }
     }
-    for (owner, index) in indexes.iter_mut().enumerate() {
-        for row in 0..index.rows() as u32 {
-            if !bound(owner, row) {
-                let begin = index.row_begin(row);
-                if let Some(c) = index.cursor(row) {
-                    *c = begin;
-                }
-            }
+    true
+}
+
+/// The cursors the edges of dex `owner` are written with: `cursors`, those of
+/// [`prepare_layout`], with the ones of unbound rows at their begin.
+fn source_cursors(
+    index: &CompactMethodIndex,
+    mut cursors: Vec<u32>,
+    bound: impl Fn(u32) -> bool,
+) -> Vec<u32> {
+    for (row, cursor) in cursors.iter_mut().enumerate() {
+        if !bound(row as u32) {
+            *cursor = index.row_begin(row as u32);
         }
     }
-    true
+    cursors
 }
 
 /// A laid-out index of `rows` empty rows.
@@ -293,25 +314,26 @@ fn empty_rows(rows: usize) -> CompactMethodIndex {
     index.begin_layout();
     let allocated = index.allocate();
     debug_assert!(allocated);
-    index.release_build();
+    index.finish();
     index
 }
 
-/// Writes one edge: takes the next slot of `source_row` in `indexes[source]` and stores the
-/// edge in `indexes[target]` at it (the source's own table for an unbound row).
+/// Writes one edge: takes the next slot of `source_row` in `cursors`, the cursors of the dex
+/// the edge comes from, and stores the edge in `target` at it (the source's own table for an
+/// unbound row).
+#[inline]
 fn write_edge(
-    indexes: &mut [CompactMethodIndex],
-    source: usize,
+    cursors: &mut [u32],
     source_row: u32,
-    target: usize,
+    target: Option<&CompactMethodIndex>,
     edge: MethodReference,
 ) {
-    let Some(cursor) = indexes[source].cursor(source_row) else {
+    let Some(cursor) = cursors.get_mut(source_row as usize) else {
         return;
     };
     let pos = *cursor;
     *cursor = cursor.saturating_add(1);
-    if let Some(t) = indexes.get_mut(target) {
+    if let Some(t) = target {
         t.write(pos as usize, edge.dex, edge.idx);
     }
 }
@@ -374,50 +396,53 @@ impl DexKit {
     fn build_cross_ref_aggregates(&self, items: &[Arc<DexItem>], flags: u32) {
         #[cfg(test)]
         self.count_aggregate_build(flags);
+        let threads = (self.thread_num() as usize).min(items.len());
+        let exec = ScopedExecutor::new(threads);
         if flags & K_CALLER_METHOD != 0 {
-            self.build_compact_callers(items);
+            self.build_compact_callers(&exec, items);
         }
         if flags & K_RW_FIELD_METHOD != 0 {
-            self.build_compact_fields(items);
+            self.build_compact_fields(&exec, items);
         }
     }
 
     /// The local counts of one reverse table of every dex, ready for layout.
     fn local_counts(
+        exec: &ScopedExecutor,
         items: &[Arc<DexItem>],
-        table: impl Fn(&DexItem) -> Option<&CompactMethodIndex>,
-        rows: impl Fn(&DexItem) -> usize,
+        table: impl for<'d> Fn(&'d DexItem) -> Option<&'d CompactMethodIndex> + Sync,
+        rows: impl Fn(&DexItem) -> usize + Sync,
     ) -> Vec<CompactMethodIndex> {
-        items
-            .iter()
-            .map(|item| {
-                table(item).cloned().unwrap_or_else(|| {
-                    let mut empty = CompactMethodIndex::begin_counts(rows(item));
-                    empty.finish_counts(0);
-                    empty
-                })
-            })
-            .collect()
+        for_each(exec, items, |_, item| match table(item) {
+            Some(counted) => CompactMethodIndex::layout_of(counted),
+            None => {
+                let mut empty = CompactMethodIndex::begin_counts(rows(item));
+                empty.finish_counts(0);
+                empty.begin_layout();
+                empty
+            }
+        })
     }
 
     /// `BuildCompactCallers`.
-    fn build_compact_callers(&self, items: &[Arc<DexItem>]) {
-        let mut callers = Self::local_counts(items, DexItem::method_caller_counts, |i| {
-            i.dex().method_count()
-        });
+    fn build_compact_callers(&self, exec: &ScopedExecutor, items: &[Arc<DexItem>]) {
+        let rows = |i: &DexItem| i.dex().method_count();
+        let mut callers = Self::local_counts(exec, items, DexItem::method_caller_counts, rows);
         let work: Vec<_> = items.iter().map(|i| i.pending_work(false)).collect();
-        if !prepare_layout(&mut callers, &work, |d, row| {
-            items[d].method_cross_info(row).is_some()
-        }) {
+        let bound = |d: usize, row| items[d].method_cross_info(row).is_some();
+        if !prepare_layout(exec, &mut callers, &work, bound) {
             for item in items {
                 item.publish_callers(empty_rows(item.dex().method_count()));
             }
             return;
         }
-        for (s, source) in items.iter().enumerate() {
+        let cursors: Vec<_> = callers.iter_mut().map(|c| c.take_cursors()).collect();
+        for_each(exec, cursors, |s, cursors| {
+            let source = &items[s];
             let Some(invoking) = source.method_invokings() else {
-                continue;
+                return;
             };
+            let mut cursors = source_cursors(&callers[s], cursors, |row| bound(s, row));
             for t in source.class_def_types() {
                 for &caller in source.class_method_ids(t) {
                     for &invoked in invoking.get(caller as usize) {
@@ -429,35 +454,45 @@ impl DexKit {
                             dex: source.id(),
                             idx: caller,
                         };
-                        write_edge(&mut callers, s, invoked, target, edge);
+                        write_edge(&mut cursors, invoked, callers.get(target), edge);
                     }
                 }
             }
-        }
-        for (item, mut index) in items.iter().zip(callers) {
-            index.release_build();
+        });
+        for_each(exec, items.iter().zip(callers), |_, (item, mut index)| {
+            index.finish();
             item.publish_callers(index);
-        }
+        });
     }
 
     /// `BuildCompactFields`.
-    fn build_compact_fields(&self, items: &[Arc<DexItem>]) {
+    fn build_compact_fields(&self, exec: &ScopedExecutor, items: &[Arc<DexItem>]) {
         let rows = |i: &DexItem| i.dex().field_count();
-        let mut gets = Self::local_counts(items, DexItem::field_get_counts, rows);
-        let mut puts = Self::local_counts(items, DexItem::field_put_counts, rows);
+        let mut gets = Self::local_counts(exec, items, DexItem::field_get_counts, rows);
+        let mut puts = Self::local_counts(exec, items, DexItem::field_put_counts, rows);
         let work: Vec<_> = items.iter().map(|i| i.pending_work(true)).collect();
         let bound = |d: usize, row| items[d].field_cross_info(row).is_some();
-        if !prepare_layout(&mut gets, &work, bound) || !prepare_layout(&mut puts, &work, bound) {
+        if !prepare_layout(exec, &mut gets, &work, bound)
+            || !prepare_layout(exec, &mut puts, &work, bound)
+        {
             for item in items {
                 let rows = item.dex().field_count();
                 item.publish_field_rw(empty_rows(rows), empty_rows(rows));
             }
             return;
         }
-        for (s, source) in items.iter().enumerate() {
+        let cursors: Vec<_> = gets
+            .iter_mut()
+            .zip(&mut puts)
+            .map(|(g, p)| (g.take_cursors(), p.take_cursors()))
+            .collect();
+        for_each(exec, cursors, |s, (get_cursors, put_cursors)| {
+            let source = &items[s];
             let Some(uses) = source.method_using_fields() else {
-                continue;
+                return;
             };
+            let mut get_cursors = source_cursors(&gets[s], get_cursors, |row| bound(s, row));
+            let mut put_cursors = source_cursors(&puts[s], put_cursors, |row| bound(s, row));
             for t in source.class_def_types() {
                 for &method in source.class_method_ids(t) {
                     for &field_use in uses.get(method as usize) {
@@ -469,17 +504,21 @@ impl DexKit {
                             dex: source.id(),
                             idx: method,
                         };
-                        let table = if is_getter { &mut gets } else { &mut puts };
-                        write_edge(table, s, field, target, edge);
+                        let (cursors, table) = match is_getter {
+                            true => (&mut get_cursors, &gets),
+                            false => (&mut put_cursors, &puts),
+                        };
+                        write_edge(cursors, field, table.get(target), edge);
                     }
                 }
             }
-        }
-        for (item, (mut get, mut put)) in items.iter().zip(gets.into_iter().zip(puts)) {
-            get.release_build();
-            put.release_build();
+        });
+        let built = items.iter().zip(gets.into_iter().zip(puts));
+        for_each(exec, built, |_, (item, (mut get, mut put))| {
+            get.finish();
+            put.finish();
             item.publish_field_rw(get, put);
-        }
+        });
     }
 
     /// `GetCallMethods`: every method invoking method `id`, as a `MethodMetaArrayHolder`.
@@ -653,7 +692,9 @@ mod tests {
             }],
             Vec::new(),
         ];
-        assert!(!prepare_layout(&mut indexes, &work, |d, _| d == 0));
+        let exec = ScopedExecutor::new(1);
+        indexes.iter_mut().for_each(|i| i.begin_layout());
+        assert!(!prepare_layout(&exec, &mut indexes, &work, |d, _| d == 0));
 
         let empty = empty_rows(3);
         assert_eq!(empty.rows(), 3);

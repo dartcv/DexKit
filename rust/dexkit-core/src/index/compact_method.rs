@@ -25,7 +25,10 @@
 //!    `count` per local edge, `finish_counts`.
 //! 2. Layout phase, run by the cross-ref aggregation (Task 12) on a copy of
 //!    the counted index: `begin_layout`, `empty_row` / `add_row_count`,
-//!    `allocate`, cursors and `write`, then `release_build`.
+//!    `allocate`, cursors and `write`, then `finish`. The slots are written through a shared
+//!    reference, so the rows of one dex can be filled by the jobs of several.
+
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// `MethodReference`: a method of some dex.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -34,12 +37,18 @@ pub struct MethodReference {
     pub idx: u32,
 }
 
-#[derive(Debug, Clone, Default)]
+/// A `MethodReference` while the payload is written: its dex and its idx.
+type Slot = [AtomicU32; 2];
+
+#[derive(Debug, Default)]
 pub struct CompactMethodIndex {
     /// Local counts first, then destination write cursors.
     build: Vec<u32>,
     /// `rows + 1` boundaries once laid out.
     offsets: Vec<u32>,
+    /// The payload in the write phase.
+    slots: Vec<Slot>,
+    /// The payload once finished.
     values: Vec<MethodReference>,
     /// Wide during layout so an overflowing total is caught by `allocate`.
     edges: u64,
@@ -104,6 +113,17 @@ impl CompactMethodIndex {
         }
     }
 
+    /// `BeginLayout` on a copy of a counted index: row sizes start as the local counts.
+    pub fn layout_of(counted: &Self) -> Self {
+        let mut index = CompactMethodIndex {
+            build: counted.build.clone(),
+            edges: counted.edges,
+            ..Self::default()
+        };
+        index.begin_layout();
+        index
+    }
+
     /// `BeginLayout`: row sizes start as the local counts.
     pub fn begin_layout(&mut self) {
         debug_assert_eq!(
@@ -144,7 +164,7 @@ impl CompactMethodIndex {
             *o = sum as u32;
         }
         debug_assert_eq!(sum, self.edges);
-        self.values = vec![MethodReference::default(); self.edges as usize];
+        self.slots.resize_with(self.edges as usize, Slot::default);
         true
     }
 
@@ -176,16 +196,35 @@ impl CompactMethodIndex {
         }
     }
 
+    /// The cursors of all rows, to be given to the one job that writes the edges of this dex.
+    pub fn take_cursors(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.build)
+    }
+
     /// `Write`: stores `(dex, method)` at payload `position`.
-    pub fn write(&mut self, position: usize, dex: u16, idx: u32) {
-        if let Some(v) = self.values.get_mut(position) {
-            *v = MethodReference { dex, idx };
+    ///
+    /// Every edge has a position of its own, and [`finish`](Self::finish) takes the index by a
+    /// unique reference, which the threads that write have to be done for: nothing needs an
+    /// ordering.
+    #[inline]
+    pub fn write(&self, position: usize, dex: u16, idx: u32) {
+        if let Some([d, i]) = self.slots.get(position) {
+            d.store(u32::from(dex), Ordering::Relaxed);
+            i.store(idx, Ordering::Relaxed);
         }
     }
 
-    /// `ReleaseBuild`: drops the counts / cursors.
-    pub fn release_build(&mut self) {
+    /// `ReleaseBuild`: drops the counts / cursors; from now on the rows can be read.
+    pub fn finish(&mut self) {
         self.build = Vec::new();
+        // In place: a slot has the size and alignment of a reference.
+        self.values = std::mem::take(&mut self.slots)
+            .into_iter()
+            .map(|[dex, idx]| MethodReference {
+                dex: dex.into_inner() as u16,
+                idx: idx.into_inner(),
+            })
+            .collect();
     }
 
     /// References of `row`; empty outside the index or before layout.
@@ -229,7 +268,7 @@ mod tests {
         idx.write(1, 1, 8);
         idx.write(2, 0, 9);
         idx.write(3, 0, 10);
-        idx.release_build();
+        idx.finish();
         assert_eq!(idx.get(0), &[MethodReference { dex: 0, idx: 7 }]);
         assert_eq!(idx.get(1), &[MethodReference { dex: 1, idx: 8 }]);
         assert_eq!(idx.get(2).len(), 2);

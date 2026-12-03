@@ -796,17 +796,38 @@ mod tests {
             max_runnable_queue_size: 1,
         };
         assert_eq!(sim.state.metrics, want);
-        let counts = metrics.map(|metrics| {
-            let m = metrics.snapshot();
-            assert!(m.first_dispatch_delay_ns >= 0);
-            assert_eq!(
-                m.first_bonus_dispatch_delay_ns >= 0,
-                m.bonus_dispatched_tasks != 0
-            );
-            let (base, bonus) = (m.base_dispatched_tasks, m.bonus_dispatched_tasks);
-            assert_eq!(m.dispatched_tasks, base + bonus);
-            (base, bonus, m.max_in_flight, m.max_query_share_count)
-        });
-        assert_eq!(counts, [(8, 0, 2, 2), (6, 2, 2, 2)]);
+        let counts = |metrics: &[Arc<QueryMetrics>; 2]| {
+            metrics.each_ref().map(|metrics| {
+                let m = metrics.snapshot();
+                assert!(m.first_dispatch_delay_ns >= 0);
+                assert_eq!(
+                    m.first_bonus_dispatch_delay_ns >= 0,
+                    m.bonus_dispatched_tasks != 0
+                );
+                let (base, bonus) = (m.base_dispatched_tasks, m.bonus_dispatched_tasks);
+                assert_eq!(m.dispatched_tasks, base + bonus);
+                (base, bonus, m.max_in_flight, m.max_query_share_count)
+            })
+        };
+        assert_eq!(counts(&metrics), [(8, 0, 2, 2), (6, 2, 2, 2)]);
+
+        // A query whose only task is dispatched while another one is visible: C++ counts the
+        // shares before the task is in flight, when the query has nothing pending or running and
+        // so is not visible itself. It counts one share, not two.
+        let mut sim = Sim::new(4);
+        let metrics = [Arc::new(QueryMetrics::new()), Arc::new(QueryMetrics::new())];
+        for (id, tasks) in [(1, 8), (2, 1)] {
+            sim.state.attach(id, Normal);
+            sim.state
+                .measure(id, Some(metrics[id as usize - 1].clone()));
+            for _ in 0..tasks {
+                sim.state.submit(id, "t", &mut sim.running);
+            }
+            sim.activate(id);
+        }
+        sim.drain();
+        sim.state.detach(1, &mut sim.running);
+        sim.state.detach(2, &mut sim.running);
+        assert_eq!(counts(&metrics)[1], (1, 0, 1, 1));
     }
 }

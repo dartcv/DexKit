@@ -527,23 +527,36 @@ fn a_panicking_warmup_fails_its_query_and_wakes_the_others() {
 }
 
 /// A merged warm-up that panics fails the query that needs the panicking table, not the one
-/// that happened to run it for both.
+/// that happened to run it for both. Either may start waiting first, and the first waiter
+/// mostly is the one that runs the warm-up.
 #[test]
 fn a_query_does_not_fail_of_a_warmup_it_does_not_need() {
     timeboxed(|| {
-        for _ in 0..50 {
-            let kit = hooked(|flags| assert!(flags & K_USING_NUMBER == 0, "injected"));
-            let holder = kit.enter_query(0);
-            let fails = entering(&kit, K_USING_NUMBER);
-            until("it waits", || waiting(&kit) == 1);
-            let works = entering(&kit, K_OP_SEQUENCE);
-            let nothing = entering(&kit, 0);
-            until("all wait", || waiting(&kit) == 3);
-            drop(holder);
-            assert!(fails.join().is_err());
-            works.join().unwrap();
-            nothing.join().unwrap();
-            assert_idle(&kit);
+        for order in [
+            [K_USING_NUMBER, K_OP_SEQUENCE],
+            [K_OP_SEQUENCE, K_USING_NUMBER],
+        ] {
+            for _ in 0..50 {
+                let kit = hooked(|flags| assert!(flags & K_USING_NUMBER == 0, "injected"));
+                let holder = kit.enter_query(0);
+                let mut queries = vec![];
+                for flags in order {
+                    queries.push((flags, entering(&kit, flags)));
+                    until("it waits", || waiting(&kit) == queries.len());
+                }
+                queries.push((0, entering(&kit, 0)));
+                until("all wait", || waiting(&kit) == 3);
+                drop(holder);
+                for (flags, query) in queries {
+                    let failed = query.join().is_err();
+                    assert_eq!(
+                        failed,
+                        flags == K_USING_NUMBER,
+                        "{order:x?}, flags {flags:#x}"
+                    );
+                }
+                assert_idle(&kit);
+            }
         }
     });
 }

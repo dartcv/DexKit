@@ -22,7 +22,7 @@
 //! `BaseDexClassLoader` and loads the in-memory dex images, falling back to
 //! the file path (`DexFile.mFileName`) when memory images are unusable.
 //!
-//! This is a 1:1 port of the `__ANDROID__` block of `native-bridge.cpp`. The
+//! This is a 1:1 port of the `__ANDROID__` block of `native-bridge.cpp` (see `bridge.rs`). The
 //! C++ desktop build does not compile that block at all (the JNI symbol is
 //! missing there, and `DexKitBridge.create(ClassLoader, Boolean)` fails with
 //! "This method requires Android runtime" before reaching it), so the desktop

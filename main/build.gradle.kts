@@ -32,23 +32,15 @@ dependencies {
 
 
 afterEvaluate {
-    val cmakeBuild = tasks.register("cmakeBuild") {
+    // The Rust JNI library with internal metrics, as :dexkit-dev builds it.
+    val copyLibrary = tasks.register<Copy>("copyLibrary") {
         group = "build"
-        val build = project(":dexkit-dev").tasks.named("cmakeBuild")
-        dependsOn(build)
-        doLast {
-            copy {
-                from(project(":dexkit-dev").layout.buildDirectory.file("cmake").get())
-                into(library)
-                include("**/*.so", "**/*.dll", "**/*.dylib")
-                eachFile {
-                    path = name
-                }
-                includeEmptyDirs = false
-            }
-        }
+        val devLibrary = project(":dexkit-dev").tasks.named("copyLibrary")
+        dependsOn(devLibrary)
+        from(project(":dexkit-dev").layout.buildDirectory.dir("library"))
+        into(library)
     }
-    tasks.jar { dependsOn(cmakeBuild) }
+    tasks.jar { dependsOn(copyLibrary) }
     tasks.named("run") { dependsOn(tasks.jar) }
 }
 

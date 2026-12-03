@@ -19,7 +19,8 @@
 // <https://github.com/LuckyPray/DexKit/blob/master/LICENSE>.
 
 //! `org.luckypray.dexkit.util.NativeReflect`: reflected members looked up through JNI ids, a
-//! port of the same entry points of `dexkit/src/main/cpp/native-bridge.cpp`.
+//! port of the same entry points of `dexkit/src/main/cpp/native-bridge.cpp` (removed after
+//! commit 14166bb).
 
 use std::ffi::CStr;
 

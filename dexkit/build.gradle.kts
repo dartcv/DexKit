@@ -3,7 +3,6 @@ import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 plugins {
     id("java-library")
     alias(libs.plugins.kotlin.jvm)
-    alias(libs.plugins.gradle.cmake)
 }
 
 val enableInternalMetricsApi = providers.gradleProperty("enableInternalMetricsApi")
@@ -11,42 +10,11 @@ val enableInternalMetricsApi = providers.gradleProperty("enableInternalMetricsAp
     .orElse(false)
     .get()
 
-// "cpp" (default) builds Core/ with CMake; "rust" builds rust/dexkit-jni with cargo.
-val nativeBackend = providers.gradleProperty("dexkit.native").orElse("cpp").get()
-if (nativeBackend !in listOf("cpp", "rust")) {
-    throw GradleException("dexkit.native must be 'cpp' or 'rust', got '$nativeBackend'")
-}
-
-// Writes every query and getter input of the tests to build/dexkit-record (Rust library only).
+// Writes every query and getter input of the tests to build/dexkit-record.
 val recordQueries = providers.gradleProperty("dexkit.record")
     .map { it.toBoolean() }
     .orElse(false)
     .get()
-if (recordQueries && nativeBackend != "rust") {
-    throw GradleException("dexkit.record needs dexkit.native=rust")
-}
-
-cmake {
-    targets {
-        create("main") {
-            cmakeLists.set(file("src/main/cpp/CMakeLists.txt"))
-            targetMachines.add(machines.host)
-            // use 'ninja' or 'unixMakefiles'
-            generator.set(generators.ninja)
-            // if you want disable jni log enable it
-            // cmakeArgs.add("-DDISABLE_DEXKIT_LOG=ON")
-            val configFlags = listOf(
-                "-O3",
-                "-DNDEBUG",
-            ).joinToString(" ")
-            cmakeArgs.add("-DCMAKE_BUILD_TYPE=Release")
-            cmakeArgs.add("-DCMAKE_CXX_FLAGS_RELEASE=$configFlags")
-            cmakeArgs.add("-DCMAKE_C_FLAGS_RELEASE=$configFlags")
-            cmakeArgs.add("-DDEXKIT_ENABLE_INTERNAL_METRICS=${if (enableInternalMetricsApi) "ON" else "OFF"}")
-            cmakeArgs.add("-DDEXKIT_ENABLE_INTERNAL_METRICS_API=${if (enableInternalMetricsApi) "ON" else "OFF"}")
-        }
-    }
-}
 
 java {
     sourceCompatibility = JavaVersion.VERSION_11
@@ -99,52 +67,34 @@ dependencies {
 }
 
 afterEvaluate {
-    if (nativeBackend == "rust") {
-        val rustDir = rootProject.file("rust")
-        val cargoHome = System.getenv("CARGO_HOME") ?: "${System.getProperty("user.home")}/.cargo"
-        val cargoBin = File(cargoHome, "bin")
-        val cargoExe = listOf("cargo", "cargo.exe").map { File(cargoBin, it) }.find { it.isFile }
-        tasks.register<Exec>("cargoBuildJni") {
-            group = "build"
-            description = "Builds the Rust JNI library (rust/dexkit-jni)."
-            workingDir = rustDir
-            // Prefer the rustup proxy so rust/rust-toolchain.toml is honored.
-            environment("PATH", cargoBin.absolutePath + File.pathSeparator + System.getenv("PATH"))
-            var cargoArgs = listOf(cargoExe?.absolutePath ?: "cargo", "build", "--release", "-p", "dexkit-jni")
-            val cargoFeatures = listOfNotNull(
-                "internal-metrics".takeIf { enableInternalMetricsApi },
-                "record".takeIf { recordQueries },
-            )
-            if (cargoFeatures.isNotEmpty()) {
-                cargoArgs += listOf("--features", cargoFeatures.joinToString(","))
-            }
-            commandLine(cargoArgs)
+    val rustDir = rootProject.file("rust")
+    val cargoHome = System.getenv("CARGO_HOME") ?: "${System.getProperty("user.home")}/.cargo"
+    val cargoBin = File(cargoHome, "bin")
+    val cargoExe = listOf("cargo", "cargo.exe").map { File(cargoBin, it) }.find { it.isFile }
+    val cargoBuildJni = tasks.register<Exec>("cargoBuildJni") {
+        group = "build"
+        description = "Builds the Rust JNI library (rust/dexkit-jni)."
+        workingDir = rustDir
+        // Prefer the rustup proxy so rust/rust-toolchain.toml is honored.
+        environment("PATH", cargoBin.absolutePath + File.pathSeparator + System.getenv("PATH"))
+        var cargoArgs = listOf(cargoExe?.absolutePath ?: "cargo", "build", "--release", "-p", "dexkit-jni")
+        val cargoFeatures = listOfNotNull(
+            "internal-metrics".takeIf { enableInternalMetricsApi },
+            "record".takeIf { recordQueries },
+        )
+        if (cargoFeatures.isNotEmpty()) {
+            cargoArgs += listOf("--features", cargoFeatures.joinToString(","))
         }
+        commandLine(cargoArgs)
     }
     val copyLibrary = tasks.register("copyLibrary") {
-        if (nativeBackend == "rust") {
-            dependsOn(tasks.named("cargoBuildJni"))
-        } else {
-            dependsOn(tasks.named("cmakeBuild"))
-        }
+        dependsOn(cargoBuildJni)
         doLast {
-            if (nativeBackend == "rust") {
-                copy {
-                    from(rootProject.file("rust/target/release"))
-                    into(layout.buildDirectory.file("library").get())
-                    include("libdexkit.so", "libdexkit.dylib", "dexkit.dll")
-                    rename("dexkit.dll", "libdexkit.dll")
-                }
-            } else {
-                copy {
-                    from(layout.buildDirectory.file("cmake").get())
-                    into(layout.buildDirectory.file("library").get())
-                    include("**/*.so", "**/*.dll", "**/*.dylib")
-                    eachFile {
-                        path = name
-                    }
-                    includeEmptyDirs = false
-                }
+            copy {
+                from(rootProject.file("rust/target/release"))
+                into(layout.buildDirectory.file("library").get())
+                include("libdexkit.so", "libdexkit.dylib", "dexkit.dll")
+                rename("dexkit.dll", "libdexkit.dll")
             }
         }
     }

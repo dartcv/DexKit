@@ -19,7 +19,7 @@
 
 //! Corpus A: the queries and getter calls of the Kotlin suite, replayed on both cores.
 //!
-//! Recorded with `sh ./gradlew :dexkit:test -Pdexkit.native=rust -Pdexkit.record=true` and
+//! Recorded with `sh ./gradlew :dexkit:test -Pdexkit.record=true` and
 //! reduced by `import_recording` (one file per distinct input of the same images, the first one
 //! recorded), which also writes `MANIFEST`. The corpus must match it file by file. `corpus/a/<set>/` holds the inputs that belong to one set of images:
 //! `<seq>-<op>.bin` (see `dexkit-jni/src/record.rs`) and the images as `image-<n>.dex`, except

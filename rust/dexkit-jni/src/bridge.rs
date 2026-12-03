@@ -20,8 +20,9 @@
 
 //! `DexKitBridge` JNI entry points.
 //!
-//! Every symbol and Java signature mirrors `dexkit/src/main/cpp/native-bridge.cpp`
-//! and the `external fun` declarations in `DexKitBridge.kt`.
+//! Every symbol and Java signature mirrors `dexkit/src/main/cpp/native-bridge.cpp` (removed
+//! after commit 14166bb; read it with `git show 14166bb:<path>`) and the `external fun`
+//! declarations in `DexKitBridge.kt`.
 
 use std::collections::HashMap;
 use std::ffi::CString;

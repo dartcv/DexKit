@@ -5,14 +5,12 @@ kotlinRequire = "1.5.0"
 dokka = "1.9.10"
 lint = "31.2.0"
 agp = "8.2.0"
-gradleCmake = "1.2.2"
 mavenPublish = "0.34.0"
 flatbuffers = "23.5.26"
 junit = "4.13.2"
 smali = "2.5.2"
 androidxTestRunner = "1.5.2"
 androidxTestExtJunit = "1.1.5"
-rikkaCxx = "1.2.0"
 xposedApi = "82"
 appcompat = "1.6.1"
 material = "1.10.0"
@@ -24,7 +22,6 @@ junit = { module = "junit:junit", version.ref = "junit" }
 smali = { module = "org.smali:smali", version.ref = "smali" }
 androidx-test-runner = { module = "androidx.test:runner", version.ref = "androidxTestRunner" }
 androidx-test-ext-junit = { module = "androidx.test.ext:junit", version.ref = "androidxTestExtJunit" }
-rikka-cxx = { module = "dev.rikka.ndk.thirdparty:cxx", version.ref = "rikkaCxx" }
 xposed-api = { module = "de.robv.android.xposed:api", version.ref = "xposedApi" }
 androidx-appcompat = { module = "androidx.appcompat:appcompat", version.ref = "appcompat" }
 material = { module = "com.google.android.material:material", version.ref = "material" }
@@ -39,5 +36,4 @@ android-library = { id = "com.android.library", version.ref = "agp" }
 kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
 kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
 dokka = { id = "org.jetbrains.dokka", version.ref = "dokka" }
-gradle-cmake = { id = "io.github.tomtzook.gradle-cmake", version.ref = "gradleCmake" }
 maven-publish = { id = "com.vanniktech.maven.publish", version.ref = "mavenPublish" }

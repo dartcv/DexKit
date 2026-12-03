@@ -32,10 +32,11 @@ fn main() {
     println!("cargo:rerun-if-changed=../../Core/dexkit");
     println!("cargo:rerun-if-changed=../../Core/third_party");
 
-    // The C++ core is always built as `:dexkit:cmakeBuild` ships it, whatever the cargo profile:
-    // debug builds of it are far too slow for the differential runs, and `dexkit-bench` compares
-    // against the shipped code. The flags are those of `dexkit/build.gradle.kts`, without the ones
-    // the `cmake` crate would add (`-ffunction-sections`, `-fdata-sections`, `-march=...`).
+    // The C++ core is always built as `:dexkit:cmakeBuild` shipped it (until commit 14166bb),
+    // whatever the cargo profile: debug builds of it are far too slow for the differential runs,
+    // and `dexkit-bench` compares against that code. The flags are those `dexkit/build.gradle.kts`
+    // used, without the ones the `cmake` crate would add (`-ffunction-sections`,
+    // `-fdata-sections`, `-march=...`).
     let flags = "-O3 -DNDEBUG";
     let dst = cmake::Config::new(&core)
         .profile("Release")

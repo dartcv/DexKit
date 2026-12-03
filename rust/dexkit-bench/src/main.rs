@@ -19,8 +19,8 @@
 
 //! C++ core vs Rust core. [`args::HELP`] describes the method, the cases and the exit codes.
 //!
-//! The C++ core is linked from `dexkit-diff`, whose `build.rs` compiles it with the flags of
-//! `dexkit/build.gradle.kts`. The Rust core has the release profile of the workspace, so build
+//! The C++ core is linked from `dexkit-diff`, whose `build.rs` compiles it with the flags the
+//! desktop library shipped it with. The Rust core has the release profile of the workspace, so build
 //! this with `--release`. To profile one side, whose functions need symbols:
 //!
 //! ```sh

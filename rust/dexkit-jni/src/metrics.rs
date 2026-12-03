@@ -18,8 +18,9 @@
 // <https://www.gnu.org/licenses/>.
 // <https://github.com/LuckyPray/DexKit/blob/master/LICENSE>.
 //! `InternalMetricsBridge` JNI entry points (feature `internal-metrics`): a port of
-//! `dexkit/src/main/cpp/native-bridge-metrics.cpp`. For the zero token the getters return zeros
-//! and the others do nothing; a released one throws like everywhere else.
+//! `dexkit/src/main/cpp/native-bridge-metrics.cpp` (removed after commit 14166bb; read it with
+//! `git show 14166bb:<path>`). For the zero token the getters return zeros and the others do
+//! nothing; a released one throws like everywhere else.
 
 use dexkit_core::metrics::{
     QueryMetricsHistorySnapshot, QueryMetricsSnapshot, QuerySchedulerMetricsSnapshot,

@@ -1388,6 +1388,29 @@ mod tests {
         assert_eq!(item.builds_of(K_USING_NUMBER), 0);
     }
 
+    /// A binding to method or field 0 of dex 0 is a binding: an unbound slot is 0, so the idx
+    /// is stored plus 1.
+    #[test]
+    fn a_binding_to_member_0_of_dex_0_is_kept() {
+        let mut bindings = Bindings::new(4);
+        bindings.set(1, 0, 0);
+        bindings.set(2, u16::MAX, u32::MAX - 1);
+        bindings.set(3, 1, 0);
+        // Out of range: ignored.
+        bindings.set(4, 0, 0);
+        let all: Vec<_> = (0..5).map(|m| bindings.get(m)).collect();
+        assert_eq!(
+            all,
+            [
+                None,
+                Some((0, 0)),
+                Some((u16::MAX, u32::MAX - 1)),
+                Some((1, 0)),
+                None
+            ]
+        );
+    }
+
     /// `ensure_init` publishes `K_USING_STRING` before it builds the inverted string index, as
     /// `InitDexCache` does. If that build panics, the flag stays published and a retry does not
     /// build the index: whatever reads the index builds it when it is missing, and the query

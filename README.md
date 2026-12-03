@@ -62,7 +62,8 @@ DexKit current version: [![Maven Central](https://img.shields.io/maven-central/v
 
 The native core is written in Rust (`rust/`). Building from source needs JDK 17, an Android SDK with
 NDK `26.1.10909125`, [rustup](https://rustup.rs/) (it installs the toolchain pinned in
-`rust/rust-toolchain.toml`) and, for the Android AAR, [cargo-ndk](https://github.com/bbqsrc/cargo-ndk) 4.1.2.
+`rust/rust-toolchain.toml`) and [cargo-ndk](https://github.com/bbqsrc/cargo-ndk) 4.1.2, for the Android AAR
+and for the tests, whose demo APK fixture includes the AAR.
 
 ```shell
 ./gradlew :dexkit:jar                      # desktop library and libdexkit
@@ -461,11 +462,11 @@ stored analyses, and binding nodes to reflection objects.
 
 ## License
 
-Except for the `Core/` directory, this project is licensed under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).  
-The code inside the `Core/` directory is licensed under the [GNU Lesser General Public License v3 (LGPL-3.0)](https://www.gnu.org/licenses/lgpl-3.0.html).
+Except for the `Core/` and `rust/` directories, this project is licensed under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).  
+The code inside the `Core/` and `rust/` directories is licensed under the [GNU Lesser General Public License v3 (LGPL-3.0)](https://www.gnu.org/licenses/lgpl-3.0.html). `rust/` holds the native core that ships, ported from `Core/`.
 
 For details, please refer to:
-- The `LICENSE` file in the project root (Apache 2.0 full text or summary), which applies to everything except `Core/`.
-- The `LICENSE` file within `Core/` (LGPL-3.0 full text or summary), which applies only to the files under `Core/`.
+- The `LICENSE` file in the project root (Apache 2.0 full text or summary), which applies to everything except `Core/` and `rust/`.
+- The `LICENSE` files within `Core/` and `rust/` (LGPL-3.0 full text or summary), which apply only to the files under those directories.
 
 Copyright © LuckyPray

@@ -59,8 +59,8 @@ DexKit 当前版本: [![Maven Central](https://img.shields.io/maven-central/v/or
 ### 从源码构建
 
 底层核心使用 Rust 实现（`rust/`）。从源码构建需要 JDK 17、带 NDK `26.1.10909125` 的 Android SDK、
-[rustup](https://rustup.rs/)（它会安装 `rust/rust-toolchain.toml` 指定的工具链），构建 Android AAR
-还需要 [cargo-ndk](https://github.com/bbqsrc/cargo-ndk) 4.1.2。
+[rustup](https://rustup.rs/)（它会安装 `rust/rust-toolchain.toml` 指定的工具链）以及
+[cargo-ndk](https://github.com/bbqsrc/cargo-ndk) 4.1.2：构建 Android AAR 和运行测试都需要它，因为测试用的 demo APK 包含 AAR。
 
 ```shell
 ./gradlew :dexkit:jar                      # 桌面库与 libdexkit
@@ -451,11 +451,11 @@ val onCreate = repository.resolve(listOf(PlayActivity.onCreate)).getValue(PlayAc
 
 ## 许可证
 
-本项目除 `Core/` 目录外，其它所有代码均采用 [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0) 许可；  
-`Core/` 目录下的代码采用 [GNU Lesser General Public License v3 (LGPL-3.0)](https://www.gnu.org/licenses/lgpl-3.0.html) 许可。
+本项目除 `Core/` 与 `rust/` 目录外，其它所有代码均采用 [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0) 许可；  
+`Core/` 与 `rust/` 目录下的代码采用 [GNU Lesser General Public License v3 (LGPL-3.0)](https://www.gnu.org/licenses/lgpl-3.0.html) 许可。`rust/` 是实际发布的底层核心，由 `Core/` 移植而来。
 
 具体请参见：
-- 项目根目录下的 `LICENSE` 文件（Apache 2.0 全文或简要说明），适用于除 `Core/` 以外的所有内容。
-- `Core/` 目录下的 `LICENSE` 文件（LGPL-3.0 全文或简要说明），仅适用于 `Core/` 下的代码。
+- 项目根目录下的 `LICENSE` 文件（Apache 2.0 全文或简要说明），适用于除 `Core/` 与 `rust/` 以外的所有内容。
+- `Core/` 与 `rust/` 目录下的 `LICENSE` 文件（LGPL-3.0 全文或简要说明），仅适用于这两个目录下的代码。
 
 版权所有 © LuckyPray

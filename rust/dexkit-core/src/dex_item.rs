@@ -1388,6 +1388,62 @@ mod tests {
         assert_eq!(item.builds_of(K_USING_NUMBER), 0);
     }
 
+    /// `ensure_init` publishes `K_USING_STRING` before it builds the inverted string index, as
+    /// `InitDexCache` does. If that build panics, the flag stays published and a retry does not
+    /// build the index: whatever reads the index builds it when it is missing, and the query
+    /// plans, which only look whether it is there, take their way without it.
+    #[test]
+    fn a_missing_inverted_index_is_built_by_its_readers() {
+        use crate::index::inverted_string::Route;
+        use crate::schema::{
+            MethodMatcher, MethodMatcherArgs, StringMatchType, StringMatcher, StringMatcherArgs,
+        };
+
+        let kit = DexKit::open(&demo_apk(), 0).expect("open demo.apk");
+        let item = kit.dex_item(0).unwrap();
+        // What a panic in `ensure_inverted_strings` leaves behind: the table, and no index.
+        let claim = item.init_gate.begin(K_USING_STRING);
+        item.init_cache(claim.flags());
+        claim.finish();
+        item.ensure_init(K_USING_STRING);
+        assert!(item.inverted_strings().is_none());
+
+        let forward = item.method_using_strings().expect("built");
+        let (method, text) = (0..item.dex().method_count())
+            .find_map(|m| {
+                let text = std::str::from_utf8(item.string(*forward.get(m).first()?)).ok()?;
+                (!text.is_empty()).then(|| (m, text.to_owned()))
+            })
+            .expect("a method that uses a string");
+        let mut b = flatbuffers::FlatBufferBuilder::new();
+        let value = Some(b.create_string(&text));
+        let string = StringMatcher::create(
+            &mut b,
+            &StringMatcherArgs {
+                value,
+                match_type: StringMatchType::Equal,
+                ignore_case: false,
+            },
+        );
+        let using_strings = Some(b.create_vector(&[string]));
+        let matcher = MethodMatcher::create(
+            &mut b,
+            &MethodMatcherArgs {
+                using_strings,
+                ..Default::default()
+            },
+        );
+        b.finish(matcher, None);
+        let matcher = flatbuffers::root::<MethodMatcher>(b.finished_data()).unwrap();
+        let using = matcher.using_strings().unwrap();
+
+        let plan = item.plan_root_string_candidates(Some(using), false);
+        assert_eq!((plan.route, plan.index_ready), (Route::Range, false));
+        let hits = item.build_root_string_candidates(using, false, &plan);
+        assert!(hits.expect("the index is built").has(method));
+        assert!(item.inverted_strings().is_some());
+    }
+
     #[test]
     fn caller_counts_match_with_and_without_prebuilt_invoking_rows() {
         let kit = DexKit::open(&demo_apk(), 0).expect("open demo.apk");

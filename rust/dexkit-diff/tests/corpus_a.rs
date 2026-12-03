@@ -309,12 +309,18 @@ fn corpus_a_matches_cpp() {
         failures.extend(report.mismatches);
         // The parallel engines were really set to more than one thread. Not every set makes
         // them create the query pool (a declared class needs none): the demo set does, with
-        // that many workers.
+        // that many workers. `parallelism()` is at least 2; on one CPU those threads take turns.
         let n = parallelism();
+        if std::thread::available_parallelism().map_or(1, usize::from) < 2 {
+            println!(
+                "{name}: one CPU: the parallel engines run {n} threads by turns, so C++ \
+                 nondeterminism that needs threads running at once may not show"
+            );
+        }
         for (core, [serial, parallel]) in [("C++", report.threads), ("Rust", report.rust_threads)] {
             println!("{name}: {core} threads (set, pool) {serial:?} and {parallel:?}");
             let pool_ok = |pool: u32| pool == n || (pool == 0 && !name.starts_with("demo-"));
-            if serial.0 != 1 || serial.1 > 1 || parallel.0 != n || n < 2 || !pool_ok(parallel.1) {
+            if serial.0 != 1 || serial.1 > 1 || parallel.0 != n || !pool_ok(parallel.1) {
                 failures.push(format!(
                     "{name}: the {core} engines ran on {serial:?} and {parallel:?} threads, \
                      want 1 and {n}"

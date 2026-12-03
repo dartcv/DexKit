@@ -96,8 +96,8 @@ pub fn identity(images: &[Vec<u8>]) -> u64 {
 }
 
 /// Why the images stored in `dir` are not the ones its name stands for: an `image-<n>.dex` that
-/// leaves a gap or does not count up from 0, or an identity other than the name. `None` when they
-/// are, or when the directory stores no images.
+/// leaves a gap or does not count up from 0, an identity other than the name, or no images in a
+/// set that is not `demo-<identity>`. `None` when they are, or for a demo set without images.
 pub fn image_problem(dir: &Path) -> Option<String> {
     let set = dir.file_name()?.to_str()?;
     let names: Vec<String> = std::fs::read_dir(dir)
@@ -108,7 +108,8 @@ pub fn image_problem(dir: &Path) -> Option<String> {
         .collect();
     let images = match stored_images(dir) {
         Some(images) => images,
-        None if names.is_empty() => return None,
+        None if names.is_empty() && set.starts_with("demo-") => return None,
+        None if names.is_empty() => return Some(format!("{set}: no images, and no demo set")),
         None => return Some(format!("{set}: image-0.dex is missing")),
     };
     let expected: Vec<String> = (0..images.len())
@@ -129,6 +130,9 @@ pub struct Cores {
     parallel: CppBackend,
     /// `(threads, backend)`, at one thread and at `available_parallelism()` threads.
     rust: [(u32, RustBackend); 2],
+    /// Which C++ engine `cpp_is_deterministic` asked, in order: `true` for the parallel one.
+    #[cfg(test)]
+    asked: std::sync::Mutex<Vec<bool>>,
 }
 
 /// The images of a corpus directory.
@@ -176,6 +180,8 @@ impl Cores {
                 rust.run_on_threads(n);
                 (n, rust)
             }),
+            #[cfg(test)]
+            asked: Default::default(),
         };
         cores.serial.set_thread_num(1);
         cores.parallel.set_thread_num(parallelism());
@@ -197,7 +203,17 @@ impl Cores {
     /// differs from the next ones shows too.
     pub fn cpp_is_deterministic(&self, op: Op, query: &[u8]) -> bool {
         let engines = [&self.serial, &self.parallel, &self.serial, &self.parallel];
-        is_deterministic(op, engines.into_iter().map(|cpp| cpp.query(op, query)))
+        is_deterministic(
+            op,
+            engines.into_iter().map(|cpp| {
+                #[cfg(test)]
+                self.asked
+                    .lock()
+                    .unwrap()
+                    .push(std::ptr::eq(cpp, &self.parallel));
+                cpp.query(op, query)
+            }),
+        )
     }
 
     /// `(set thread number, workers of the query pool)` of the serial and the parallel C++ engine.
@@ -327,6 +343,17 @@ mod tests {
         assert!(!mixed.cpp_is_deterministic(Op::GetClassData, descriptor));
     }
 
+    /// Each engine answers twice, by turns, so that a first answer that differs from the next
+    /// ones shows too.
+    #[test]
+    fn the_determinism_check_asks_each_engine_twice() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus/a/a6cfb2fbd7b0de79");
+        let images = stored_images(&dir).unwrap();
+        let cores = Cores::open(&Source::Images(&images));
+        assert!(cores.cpp_is_deterministic(Op::GetClassData, b"Lfixture/First;"));
+        assert_eq!(*cores.asked.lock().unwrap(), [false, true, false, true]);
+    }
+
     #[test]
     fn the_parallel_engine_runs_on_more_than_one_thread() {
         let images =
@@ -378,6 +405,16 @@ mod tests {
             problem().unwrap().contains("image-0.dex is missing"),
             "no first image"
         );
+        // A set without images must be a demo set.
+        let empty = root.join("0123456789abcdef");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(
+            image_problem(&empty).unwrap().contains("no images"),
+            "no images"
+        );
+        let demo = root.join("demo-0123456789abcdef");
+        std::fs::create_dir_all(&demo).unwrap();
+        assert_eq!(image_problem(&demo), None);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

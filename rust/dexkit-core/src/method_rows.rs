@@ -75,13 +75,26 @@ fn set(buf: &mut [u8], at: usize, n: u32) {
     buf[at..at + 4].copy_from_slice(&n.to_le_bytes());
 }
 
+/// What [`MethodRows::new`] reserves for `space` rows whose vector of offsets takes `vector`
+/// bytes: about 128 bytes a row, and the buffer grows if a row takes more. Where that would be
+/// more than a buffer may hold, or would wrap (on 32-bit targets from 2^25 rows), only the part
+/// before the rows; the buffer then grows as the rows come, and fails like a `FlatBufferBuilder`
+/// once it passes 2 GiB.
+fn reserved(space: usize, vector: usize) -> usize {
+    let head = ROWS_AT + vector + 4 + 2 * FIELDS;
+    space
+        .checked_mul(128)
+        .and_then(|rows| rows.checked_add(head))
+        .filter(|&n| n <= MAX_BYTES)
+        .unwrap_or(head)
+}
+
 impl MethodRows {
     /// For up to `space` rows.
     pub(crate) fn new(space: usize) -> Self {
         let vector = space.checked_mul(4).filter(|&n| n < MAX_BYTES);
         let vector = vector.expect("cannot grow buffer beyond 2 gigabytes");
-        // A row takes about this much; the buffer grows if it is more.
-        let mut buf = Vec::with_capacity(ROWS_AT + vector + 4 + 2 * FIELDS + 128 * space);
+        let mut buf = Vec::with_capacity(reserved(space, vector));
         put(&mut buf, 12);
         for n in HOLDER_VTABLE {
             buf.extend_from_slice(&n.to_le_bytes());
@@ -269,6 +282,20 @@ mod tests {
         let holder = MethodMetaArrayHolder::create(&mut b, &MethodMetaArrayHolderArgs { methods });
         b.finish(holder, None);
         b.finished_data().to_vec()
+    }
+
+    #[test]
+    fn reserves_no_more_than_a_buffer_may_hold() {
+        let head = |space: usize| ROWS_AT + 4 * space + 4 + 2 * FIELDS;
+        assert_eq!(reserved(10, 4 * 10), head(10) + 1280);
+        // 2^25 rows: 128 * 2^25 is 2^32, which wraps to 0 on 32-bit targets.
+        let space = 1 << 25;
+        assert_eq!(reserved(space, 4 * space), head(space));
+        // The largest vector `new` accepts.
+        let space = MAX_BYTES / 4 - 1;
+        assert_eq!(reserved(space, 4 * space), head(space));
+        // A product that wraps on every target.
+        assert_eq!(reserved(usize::MAX / 64, 0), head(0));
     }
 
     #[test]

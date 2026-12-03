@@ -9,7 +9,7 @@ English | [简体中文](https://github.com/LuckyPray/DexKit/blob/master/README_
 
 </div>
 
-A high-performance runtime parsing library for dex implemented in C++, used for lookup of obfuscated classes,
+A high-performance runtime parsing library for dex implemented in Rust, used for lookup of obfuscated classes,
 methods, or properties.
 
 ---
@@ -57,6 +57,20 @@ dependencies {
 > Starting with **DexKit 2.0**, the new ArtifactId has been changed from `DexKit` to `dexkit`.
 
 DexKit current version: [![Maven Central](https://img.shields.io/maven-central/v/org.luckypray/dexkit.svg?label=Maven%20Central)](https://central.sonatype.com/search?q=dexkit&namespace=org.luckypray)
+
+### Build from source
+
+The native core is written in Rust (`rust/`). Building from source needs JDK 17, an Android SDK with
+NDK `26.1.10909125`, [rustup](https://rustup.rs/) (it installs the toolchain pinned in
+`rust/rust-toolchain.toml`) and, for the Android AAR, [cargo-ndk](https://github.com/bbqsrc/cargo-ndk) 4.1.2.
+
+```shell
+./gradlew :dexkit:jar                      # desktop library and libdexkit
+./gradlew :dexkit-android:assembleRelease  # Android AAR
+```
+
+`Core/` holds the former C++ core. No artifact ships it; only the comparison tests in
+`rust/dexkit-diff` build it.
 
 ## Usage Example
 

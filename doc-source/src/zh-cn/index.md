@@ -12,7 +12,7 @@ features:
 - title: 优雅简洁
   details: 完全使用 Kotlin DSL 打造的人性化 API，可以支持嵌套复杂查询，同时对 Java 也提供了良好的支持。
 - title: 性能卓越
-  details: 底层使用 C++ 实现，性能卓越，同时在多线程的基础上使用多种算法对进行优化，能够在极短时间内完成复杂的搜索。
+  details: 底层使用 Rust 实现，性能卓越，同时在多线程的基础上使用多种算法对进行优化，能够在极短时间内完成复杂的搜索。
 - title: 可跨平台
   details: 提供多平台支持，例如在 Windows、Linux 或者 MacOS 中测试后，代码可以直接迁移至 Android 平台。
 footer: LGPL-3.0 License | Copyright © 2022 LuckyPray

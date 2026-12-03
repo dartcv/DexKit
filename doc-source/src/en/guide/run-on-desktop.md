@@ -5,40 +5,17 @@
 
 ## Install environment
 
-The basic runtime environment requires gcc/clang, cmake, and ninja/make.
+The native core of DexKit is written in Rust, so building it on the desktop requires
+[rustup](https://rustup.rs/). Follow the rustup installer's instructions for your platform; the
+first build then installs the Rust toolchain pinned in `rust/rust-toolchain.toml`.
 
-### Windows
+The Gradle build also requires JDK 17 and an Android SDK, because the repository contains
+Android modules.
 
-`Windows` users can use [MSYS2](https://www.msys2.org/) to set up the runtime environment.
-Since all Windows systems are currently 64-bit, we use `mingw64.exe` for dependency installation:
-
-```shell
-pacman -S mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja
-```
-
-After installation, we need to add the `mingw64/bin` directory to the environment variables
-for future use.
-
-::: warning warning
-DexKit will use `ninja` as the default build system by default. If you need to use `make`
-in mingw for building, you need to execute `pacman -S mingw-w64-x86_64-make`, after installation,
-you need to rename `msys64\mingw64\bin\mingw32-make.exe` to `make.exe` or add it as a shortcut,
-otherwise the build will fail due to `gradle-cmake-plugin` not finding the make command.
-Additionally, delete `generator.set(generators.ninja)` in `:dexkit/build.gradle.kts`,
-or modify it to `generator.set(generators.unixMakefiles)`.
+::: tip
+CMake and Ninja/Make are no longer needed. The C++ core in `Core/` is only built by the
+comparison tests in `rust/dexkit-diff`.
 :::
-
-### Linux
-
-On Linux, you normally only need to install `ninja` to use it.
-
-### MacOS
-
-It's recommended to use [HomeBrew](https://brew.sh/) for dependency management.
-
-```shell
-brew install cmake ninja
-```
 
 ## Clone DexKit
 

@@ -9,7 +9,7 @@
 
 </div>
 
-一个使用 C++ 实现的 dex 高性能运行时解析库，用于查找被混淆的类、方法或者属性。
+一个使用 Rust 实现的 dex 高性能运行时解析库，用于查找被混淆的类、方法或者属性。
 
 ---
 
@@ -55,6 +55,19 @@ dependencies {
 > 从 **DexKit 2.0** 开始，新的 ArtifactId 已从 `DexKit` 更改为 `dexkit`。
 
 DexKit 当前版本: [![Maven Central](https://img.shields.io/maven-central/v/org.luckypray/dexkit.svg?label=Maven%20Central)](https://central.sonatype.com/search?q=dexkit&namespace=org.luckypray)
+
+### 从源码构建
+
+底层核心使用 Rust 实现（`rust/`）。从源码构建需要 JDK 17、带 NDK `26.1.10909125` 的 Android SDK、
+[rustup](https://rustup.rs/)（它会安装 `rust/rust-toolchain.toml` 指定的工具链），构建 Android AAR
+还需要 [cargo-ndk](https://github.com/bbqsrc/cargo-ndk) 4.1.2。
+
+```shell
+./gradlew :dexkit:jar                      # 桌面库与 libdexkit
+./gradlew :dexkit-android:assembleRelease  # Android AAR
+```
+
+`Core/` 保存原先的 C++ 核心，不会被打包进任何产物，只由 `rust/dexkit-diff` 中的对比测试构建。
 
 ## 使用样例
 

@@ -12,7 +12,7 @@ features:
 - title: Elegant and Simple
   details: DexKit is built with a user-friendly API entirely using Kotlin DSL, supporting nested complex queries and providing good support for Java as well.
 - title: High-Performance
-  details: Implemented using C++ at its core, DexKit delivers superior performance. It utilizes multiple algorithms on top of multithreading, allowing it to complete complex searches in an extremely short time.
+  details: Implemented using Rust at its core, DexKit delivers superior performance. It utilizes multiple algorithms on top of multithreading, allowing it to complete complex searches in an extremely short time.
 - title: Cross-platform
   details: It offers multi-platform support. After testing on Windows, Linux, or MacOS, the code can be directly migrated to the Android platform.
 footer: LGPL-3.0 License | Copyright © 2022 LuckyPray

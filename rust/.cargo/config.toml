@@ -1,0 +1,15 @@
+# Android targets only (built by cargo-ndk from dexkit-android): 16 KB page alignment of the
+# LOAD segments, as the C++ build's `-Wl,-z,max-page-size=16384`. cargo-ndk 4 passes it as well;
+# this keeps it with other cargo-ndk versions and with plain `cargo build --target`.
+
+[target.aarch64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
+
+[target.armv7-linux-androideabi]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
+
+[target.i686-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
+
+[target.x86_64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]

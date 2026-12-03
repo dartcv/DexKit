@@ -48,13 +48,16 @@
 //!   that both cores have answered the same queries before every other entry.
 //! - **char values**: the annotation getters of C++ throw `std::bad_variant_access` on an
 //!   annotation with a `char` value (`beans.cpp` reads an `int16_t` where `dex_item.cpp` stored
-//!   the `uint16_t`, which the variant keeps as an `int32_t`), so there is no result to compare.
-//!   Only an entry whose annotations have a `char` and on which C++ throws is concerned, and Rust
-//!   must give exactly the `char` values of the dex. The demo APK has none.
+//!   the `uint16_t`, which the variant keeps as an `int32_t`), so there is no result to compare
+//!   (ruling R41). Only an entry whose annotations have a `char` and on which C++ throws is
+//!   concerned. Rust must give exactly the `char` values of the dex, and the rest of its result
+//!   is compared with what C++ answers on the same images where each `char` value is a `short` of
+//!   the same bytes: only a `char` of Rust may be a `short` of C++. The demo APK has none.
 //!
 //! The entries run in child processes (this test binary again, see `worker`), which take turns:
 //! an entry that brings a core down is reported like any other failure, and the rest still runs.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -62,6 +65,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use dexkit_core::dex::leb::read_uleb128;
 use dexkit_diff::backend::{fnv1a64, Backend};
 use dexkit_diff::determinism::{corpus_files, parallelism, row_count};
 use dexkit_diff::gen::spec::Coverage;
@@ -119,6 +123,10 @@ fn schema(file: &str) -> String {
 struct Engines {
     cpp: [CppBackend; 2],
     rust: [RustBackend; 2],
+    apk: PathBuf,
+    /// C++ at one thread on the images of `apk` with `short` values for `char` ones (see
+    /// [`chars_as_shorts`]), opened by the first entry that needs it.
+    shorts: OnceCell<CppBackend>,
     /// The fault of the entry that runs.
     fault: Option<Fault>,
 }
@@ -166,6 +174,8 @@ impl Engines {
                 cpp
             }),
             rust: Engines::open_rust(apk),
+            apk: apk.to_owned(),
+            shorts: OnceCell::new(),
             fault: None,
         }
     }
@@ -275,7 +285,8 @@ impl Engines {
         })
     }
 
-    /// The getter on annotations with these `char` values, on which C++ throws: Rust gives them.
+    /// The getter on annotations with these `char` values, on which C++ throws: Rust gives them,
+    /// and everything else as C++ gives it where the dex has `short` values in their place.
     fn check_chars(&self, op: Op, input: &[u8], chars: &[u16]) -> Result<Outcome, String> {
         let failed = |why: String| format!("Rust, where C++ throws: {why}");
         let [serial, parallel] = &self.rust;
@@ -290,12 +301,128 @@ impl Engines {
         if found != want {
             return Err(failed(format!("chars {found:?}, want {want:?}")));
         }
+        let shorts = self.shorts.get_or_init(|| {
+            let images = chars_as_shorts(&self.apk);
+            let images: Vec<&[u8]> = images.iter().map(Vec::as_slice).collect();
+            let cpp = CppBackend::open_images(&images)
+                .unwrap_or_else(|code| panic!("C++: load error {code}"));
+            cpp.set_thread_num(1);
+            cpp
+        });
+        let cpp = shorts
+            .try_query(op, input)
+            .map_err(|e| format!("{}: C++ with shorts for chars: {e}", op.name()))?;
+        let cpp = decode(op, &cpp).map_err(|e| format!("{}: C++: {e}", op.name()))?;
+        let mut excused = 0;
+        if let Some(why) = differs_but_chars(&value, &cpp, &mut excused, op.name()) {
+            return Err(failed(why));
+        }
+        if excused != chars.len() {
+            return Err(failed(format!(
+                "{excused} short values for {} chars",
+                chars.len()
+            )));
+        }
         Ok(Outcome {
             rows: row_count(&value),
             value,
             raced: false,
             threw: true,
         })
+    }
+}
+
+/// Where `rust` is not `cpp`, the result of C++ on [`chars_as_shorts`]: only a `char` value of
+/// Rust may be a `short` value of C++ (counted in `excused`), its number is checked apart.
+fn differs_but_chars(rust: &Value, cpp: &Value, excused: &mut usize, at: &str) -> Option<String> {
+    let type_is = |fields: &BTreeMap<String, Value>, name: &str| {
+        fields.get("type") == Some(&Value::Scalar(name.to_owned()))
+    };
+    match (rust, cpp) {
+        (Value::Table(r), Value::Table(c)) if r.keys().eq(c.keys()) => {
+            if type_is(r, "CharValue") && type_is(c, "ShortValue") {
+                *excused += 1;
+                return None;
+            }
+            r.iter().zip(c.values()).find_map(|((name, r), c)| {
+                differs_but_chars(r, c, excused, &format!("{at}.{name}"))
+            })
+        }
+        (Value::List(r), Value::List(c)) if r.len() == c.len() => r
+            .iter()
+            .zip(c)
+            .enumerate()
+            .find_map(|(i, (r, c))| differs_but_chars(r, c, excused, &format!("{at}[{i}]"))),
+        _ => (rust != cpp).then(|| format!("{at}: Rust {rust:?}, C++ {cpp:?}")),
+    }
+}
+
+/// The images of `apk` as both cores load them, with each `char` value of an annotation turned
+/// into a `short` of the same bytes (value type 0x03 into 0x02, the size unchanged), which C++
+/// answers. Only the annotation items change: every id stays.
+fn chars_as_shorts(apk: &Path) -> Vec<Vec<u8>> {
+    let rust = RustBackend::open(apk);
+    let mut images: Vec<(*const (), Vec<u8>)> = vec![];
+    for item in rust.kit().dex_items() {
+        let image = std::sync::Arc::as_ptr(item.image()).cast::<()>();
+        let at = match images.iter().position(|(seen, _)| *seen == image) {
+            Some(at) => at,
+            None => {
+                images.push((image, item.image().bytes().to_vec()));
+                images.len() - 1
+            }
+        };
+        let dex = &mut images[at].1[item.header_offset()..];
+        for value in annotation_chars(dex) {
+            dex[value] = dex[value] & 0xe0 | 0x02;
+        }
+    }
+    images.into_iter().map(|(_, bytes)| bytes).collect()
+}
+
+/// The offsets of the `char` values in the annotation items of the dex at the start of `dex`
+/// (`TYPE_ANNOTATION_ITEM` of the map list), nested ones included.
+fn annotation_chars(dex: &[u8]) -> Vec<usize> {
+    let u32_at = |at: usize| u32::from_le_bytes(dex[at..at + 4].try_into().unwrap()) as usize;
+    let (map, mut out) = (u32_at(52), vec![]);
+    for entry in (0..u32_at(map)).map(|i| map + 4 + 12 * i) {
+        if dex[entry..entry + 2] == 0x2004u16.to_le_bytes() {
+            let mut pos = u32_at(entry + 8);
+            for _ in 0..u32_at(entry + 4) {
+                // The visibility.
+                pos += 1;
+                chars_in_annotation(dex, &mut pos, &mut out);
+            }
+        }
+    }
+    out
+}
+
+fn uleb(dex: &[u8], pos: &mut usize) -> usize {
+    read_uleb128(dex, pos).expect("uleb128") as usize
+}
+
+/// An `encoded_annotation`.
+fn chars_in_annotation(dex: &[u8], pos: &mut usize, out: &mut Vec<usize>) {
+    uleb(dex, pos);
+    for _ in 0..uleb(dex, pos) {
+        uleb(dex, pos);
+        chars_in_value(dex, pos, out);
+    }
+}
+
+/// An `encoded_value`.
+fn chars_in_value(dex: &[u8], pos: &mut usize, out: &mut Vec<usize>) {
+    let (arg, kind) = (usize::from(dex[*pos] >> 5), dex[*pos] & 0x1f);
+    if kind == 0x03 {
+        out.push(*pos);
+    }
+    *pos += 1;
+    match kind {
+        0x1c => (0..uleb(dex, pos)).for_each(|_| chars_in_value(dex, pos, out)),
+        0x1d => chars_in_annotation(dex, pos, out),
+        0x1e | 0x1f => {}
+        _ => *pos += arg + 1,
     }
 }
 

@@ -42,35 +42,36 @@ fn first_dex() -> Image {
         .remove(0)
 }
 
-/// Counts taken from `dexdump -f demo.apk` (build-tools 37.0.0).
+/// Counts taken from `dexdump -f demo.apk` (build-tools 37.0.0), for the demo APK built since the
+/// AAR stopped depending on `dev.rikka.ndk.thirdparty:cxx` (one class and one string fewer).
 #[test]
 fn header_counts_match_dexdump() {
     let img = first_dex();
     let dex = DexFile::parse(img.bytes()).expect("parse");
     let h = dex.header();
     assert_eq!(dex.version(), 35);
-    assert_eq!(h.file_size, 8_734_444);
+    assert_eq!(h.file_size, 8_734_320);
     assert_eq!(h.header_size, 112);
-    assert_eq!(h.string_ids_size, 59_424);
+    assert_eq!(h.string_ids_size, 59_423);
     assert_eq!(h.string_ids_off, 112);
-    assert_eq!(h.type_ids_size, 9_054);
-    assert_eq!(h.type_ids_off, 237_808);
+    assert_eq!(h.type_ids_size, 9_053);
+    assert_eq!(h.type_ids_off, 237_804);
     assert_eq!(h.proto_ids_size, 14_132);
-    assert_eq!(h.proto_ids_off, 274_024);
+    assert_eq!(h.proto_ids_off, 274_016);
     assert_eq!(h.field_ids_size, 32_251);
-    assert_eq!(h.field_ids_off, 443_608);
-    assert_eq!(h.method_ids_size, 61_000);
-    assert_eq!(h.method_ids_off, 701_616);
-    assert_eq!(h.class_defs_size, 7_748);
-    assert_eq!(h.class_defs_off, 1_189_616);
-    assert_eq!(h.data_size, 7_296_892);
-    assert_eq!(h.data_off, 1_437_552);
-    assert_eq!(dex.string_count(), 59_424);
-    assert_eq!(dex.type_count(), 9_054);
+    assert_eq!(h.field_ids_off, 443_600);
+    assert_eq!(h.method_ids_size, 60_999);
+    assert_eq!(h.method_ids_off, 701_608);
+    assert_eq!(h.class_defs_size, 7_747);
+    assert_eq!(h.class_defs_off, 1_189_600);
+    assert_eq!(h.data_size, 7_296_816);
+    assert_eq!(h.data_off, 1_437_504);
+    assert_eq!(dex.string_count(), 59_423);
+    assert_eq!(dex.type_count(), 9_053);
     assert_eq!(dex.proto_count(), 14_132);
     assert_eq!(dex.field_count(), 32_251);
-    assert_eq!(dex.method_count(), 61_000);
-    assert_eq!(dex.class_defs().len(), 7_748);
+    assert_eq!(dex.method_count(), 60_999);
+    assert_eq!(dex.class_defs().len(), 7_747);
 }
 
 #[test]
@@ -83,8 +84,8 @@ fn first_class_def_descriptor() {
     assert_eq!(dex.type_desc(c0.superclass_idx), b"Ljava/lang/Object;");
     assert_eq!(c0.access_flags, 0x1011);
     assert_eq!(dex.type_desc(defs.get(1).unwrap().class_idx), b"La/b;");
-    assert!(defs.get(7_748).is_none());
-    assert_eq!(defs.iter().count(), 7_748);
+    assert!(defs.get(7_747).is_none());
+    assert_eq!(defs.iter().count(), 7_747);
 
     // The only method of La/a; is `static int a()` with 5 code units.
     let data = dex.class_data(&c0).expect("class data");
@@ -108,10 +109,10 @@ fn out_of_range_accessors_are_total() {
     let img = first_dex();
     let dex = DexFile::parse(img.bytes()).unwrap();
     assert_eq!(dex.string(NO_INDEX), b"");
-    assert!(dex.try_string(59_424).is_none());
+    assert!(dex.try_string(59_423).is_none());
     assert_eq!(dex.type_desc(NO_INDEX), b"");
     assert_eq!(dex.method(NO_INDEX).name_idx, NO_INDEX);
-    assert!(dex.try_method(61_000).is_none());
+    assert!(dex.try_method(60_999).is_none());
     assert!(dex.try_field(32_251).is_none());
     assert!(dex.try_proto(14_132).is_none());
     assert!(dex.code(0).is_none());
@@ -127,7 +128,7 @@ fn out_of_range_accessors_are_total() {
 fn out_of_range_index_trips_debug_assert() {
     let img = first_dex();
     let dex = DexFile::parse(img.bytes()).unwrap();
-    let _ = dex.string(59_424);
+    let _ = dex.string(59_423);
 }
 
 #[test]
@@ -240,9 +241,9 @@ fn instruction_iter_covers_every_code_item() {
             total_units += sum;
         }
     }
-    // `dexdump -d`: 52874 methods with code, 1226030 code units in total.
-    assert_eq!(methods_with_code, 52_874);
-    assert_eq!(total_units, 1_226_030);
+    // `dexdump -d`: 52873 methods with code, 1226026 code units in total.
+    assert_eq!(methods_with_code, 52_873);
+    assert_eq!(total_units, 1_226_026);
     assert!(insn_count > 500_000);
 }
 
@@ -359,7 +360,7 @@ fn rejects_bad_header_fields_and_sections() {
     );
     // Unaligned class_defs_off.
     assert_eq!(
-        patched(&|v| v[0x64..0x68].copy_from_slice(&1_189_617u32.to_le_bytes())),
+        patched(&|v| v[0x64..0x68].copy_from_slice(&1_189_601u32.to_le_bytes())),
         bad
     );
     // map_off beyond the file.
@@ -390,7 +391,7 @@ fn parse_ignores_magic_and_version_like_cpp() {
         let mut v = img.bytes().to_vec();
         v[..8].copy_from_slice(magic);
         let dex = DexFile::parse(&v).unwrap_or_else(|e| panic!("magic {magic:?}: {e:?}"));
-        assert_eq!(dex.class_defs().len(), 7_748);
+        assert_eq!(dex.class_defs().len(), 7_747);
     }
 }
 
@@ -476,7 +477,7 @@ fn junk_map_items_still_parse() {
     v[item1 + 4..item1 + 8].copy_from_slice(&u32::MAX.to_le_bytes());
     v[item1 + 8..item1 + 12].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
     let dex = DexFile::parse(&v).expect("junk map items must not matter");
-    assert_eq!(dex.class_defs().len(), 7_748);
+    assert_eq!(dex.class_defs().len(), 7_747);
 
     // The map list itself must still be sane: size 0 or an array past the end fails.
     let mut v = good.to_vec();
@@ -502,7 +503,7 @@ fn v41_container_parses_both_dex() {
     let mut c = orig.to_vec();
     c[..8].copy_from_slice(b"dex\n041\0");
     put(&mut c, 36, 0x78); // header_size
-    put(&mut c, 0x38, 59_424 - 2); // string_ids_size
+    put(&mut c, 0x38, 59_423 - 2); // string_ids_size
     put(&mut c, 0x3c, 0x78); // string_ids_off
     put(&mut c, 0x70, total as u32); // container_size
     put(&mut c, 0x74, 0); // container_off
@@ -520,8 +521,8 @@ fn v41_container_parses_both_dex() {
     assert_eq!(bd.header().container_size() as usize, total);
     assert_eq!(a.bytes().len(), total);
     assert_eq!(bd.bytes().len(), total);
-    assert_eq!(bd.class_defs().len(), 7_748);
-    assert_eq!(bd.string_count(), 59_422);
+    assert_eq!(bd.class_defs().len(), 7_747);
+    assert_eq!(bd.string_count(), 59_421);
     assert_eq!(a.string(7), bd.string(7));
     let c0 = bd.class_defs().get(0).unwrap();
     assert_eq!(bd.type_desc(c0.class_idx), a.type_desc(c0.class_idx));
@@ -565,7 +566,7 @@ fn parse_at_handles_concatenated_dex_images() {
         Some(Error::InvalidDexFile)
     );
     // `parse` on the concatenation sees the first image only.
-    assert_eq!(DexFile::parse(&two).unwrap().class_defs().len(), 7_748);
+    assert_eq!(DexFile::parse(&two).unwrap().class_defs().len(), 7_747);
 }
 
 #[test]
@@ -575,7 +576,7 @@ fn layout_round_trips_and_wrong_bytes_stay_safe() {
     let dex = DexFile::parse(bytes).unwrap();
     let layout = dex.layout();
     let again = DexFile::from_layout(bytes, layout);
-    for i in [0u32, 1, 100, 59_423] {
+    for i in [0u32, 1, 100, 59_422] {
         assert_eq!(dex.string(i), again.string(i));
     }
     assert_eq!(dex.class_defs().len(), again.class_defs().len());

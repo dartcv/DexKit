@@ -57,7 +57,7 @@ Do not update only one generated side; query/schema/native changes must stay in 
 
 - JDK 17 and an Android SDK with NDK `26.1.10909125` (the `ndkVersion` of `dexkit-android`).
 - rustup, which installs the toolchain pinned in `rust/rust-toolchain.toml` (with its Android targets) the first time cargo runs in `rust/`. Gradle calls `$CARGO_HOME/bin/cargo` (default `~/.cargo/bin/cargo`) so that the pin applies.
-- cargo-ndk 4.1.2 for the Android AAR (`cargo install cargo-ndk --version 4.1.2 --locked`).
+- cargo-ndk 4.1.2 for the Android AAR, and so also for `:dexkit:test`, whose demo APK fixture includes the AAR (`cargo install cargo-ndk --version 4.1.2 --locked`).
 - CMake and a C++ compiler only for `rust/dexkit-diff` and `rust/dexkit-bench`, which compile `Core/`.
 
 ### Rust core (`rust/`)

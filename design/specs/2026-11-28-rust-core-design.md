@@ -291,3 +291,19 @@ Each milestone ends with its checks green and a commit on `dev`.
 ## 8. Open items
 
 - The large benchmark APK path (`DEXKIT_BENCH_APK`) has to be supplied before M7.
+
+## 9. Changes during implementation
+
+The sections above are the design as approved. These decisions changed it while it was built:
+
+- `Core/` is not deleted. It stays as the dev-only reference that `rust/dexkit-diff` and
+  `rust/dexkit-bench` compile, so the recorded queries and the random corpus keep checking Rust
+  against C++. Every product build (desktop library, AAR, `dexkit-dev`, `main`) uses only Rust, and
+  the `dexkit.native` switch is gone: `-Pdexkit.native=cpp` stops the build with a message.
+- The shared query pool erases the lifetime of non-`'static` tasks with one `unsafe` transmute in
+  `scheduler/executor.rs`, in addition to the categories in section 4. `get_unchecked` is not used.
+- The Android library keeps the release profile (`opt-level = 3`), so it is larger than the C++
+  `-Oz` build. The performance gate held on desktop with that profile.
+- The CI workflow was not changed: it still builds the C++ core, which the product build no longer
+  provides.
+- `DEXKIT_BENCH_APK` was supplied; `rust/dexkit-bench/baseline.json` records the results by label.

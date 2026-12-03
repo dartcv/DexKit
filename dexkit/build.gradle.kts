@@ -77,7 +77,11 @@ afterEvaluate {
         workingDir = rustDir
         // Prefer the rustup proxy so rust/rust-toolchain.toml is honored.
         environment("PATH", cargoBin.absolutePath + File.pathSeparator + System.getenv("PATH"))
-        var cargoArgs = listOf(cargoExe?.absolutePath ?: "cargo", "build", "--release", "-p", "dexkit-jni")
+        // An explicit target dir: copyLibrary reads rust/target/release even if CARGO_TARGET_DIR is set.
+        var cargoArgs = listOf(
+            cargoExe?.absolutePath ?: "cargo", "build", "--release", "-p", "dexkit-jni",
+            "--target-dir", rustDir.resolve("target").absolutePath,
+        )
         val cargoFeatures = listOfNotNull(
             "internal-metrics".takeIf { enableInternalMetricsApi },
             "record".takeIf { recordQueries },

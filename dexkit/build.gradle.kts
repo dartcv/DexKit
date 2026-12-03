@@ -81,6 +81,9 @@ tasks.withType<KotlinCompile>().configureEach {
 tasks.test {
     systemProperty("java.library.path", "${layout.buildDirectory.file("library").get().asFile.absolutePath}")
     systemProperty("apk.path", "${layout.projectDirectory.file("apk").asFile.absolutePath}")
+    // The native library is loaded at run time, not compiled against: declare it, so that a change
+    // to it alone reruns the tests instead of reporting them UP-TO-DATE.
+    inputs.dir(layout.buildDirectory.dir("library")).withPropertyName("nativeLibrary").optional()
     if (recordQueries) {
         val recordDir = layout.buildDirectory.dir("dexkit-record")
         environment("DEXKIT_RECORD_DIR", recordDir.get().asFile.absolutePath)
